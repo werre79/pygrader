@@ -1,0 +1,162 @@
+import sqlite3
+from concurrent.futures import ThreadPoolExecutor
+
+import pytest
+
+from pygrader.models import GradingResult, ScoreBreakdown
+from pygrader.storage import SubmissionStorage
+from pygrader.tasks import InfraConfigError, TaskNotFoundError, list_tasks, load_task
+
+
+def _make_result(
+    sub_id: str,
+    *,
+    task_id: str = "task_01",
+    status: str = "PENDING",
+    score: float | None = None,
+    created_at: str = "2026-12-01T10:00:00+02:00",
+) -> GradingResult:
+    breakdown = (
+        ScoreBreakdown(visible_score=40.0, hidden_score=40.0, static_score=20.0)
+        if status == "PASSED"
+        else None
+    )
+    return GradingResult(
+        submission_id=sub_id,
+        task_id=task_id,
+        student_name="Студент А.",
+        filename="solution.py",
+        created_at=created_at,
+        duration_ms=10,
+        status=status,
+        score=score,
+        max_score=100.0,
+        breakdown=breakdown,
+    )
+
+
+def test_storage_crud_and_filtering(tmp_path):
+    storage = SubmissionStorage(tmp_path / "pygrader.db")
+    storage.init_db()
+
+    pending = _make_result("sub-1", task_id="task_01", created_at="2026-12-01T10:00:00+02:00")
+    passed_other = _make_result(
+        "sub-2",
+        task_id="task_02",
+        status="PASSED",
+        score=100.0,
+        created_at="2026-12-01T10:01:00+02:00",
+    )
+    failed = _make_result(
+        "sub-3",
+        task_id="task_01",
+        status="FAILED",
+        score=10.0,
+        created_at="2026-12-01T10:02:00+02:00",
+    )
+    storage.save_result(pending)
+    storage.save_result(passed_other)
+    storage.save_result(failed)
+
+    updated = pending.model_copy(update={"status": "PASSED", "score": 96.0})
+    storage.update_result(updated)
+
+    loaded = storage.get_submission("sub-1")
+    assert loaded is not None and loaded.status == "PASSED" and loaded.score == 96.0
+    assert storage.get_submission("missing") is None
+
+    by_task = storage.list_submissions(task_id="task_01")
+    assert [r.submission_id for r in by_task] == ["sub-3", "sub-1"]
+
+    by_status = storage.list_submissions(status="PASSED")
+    assert [r.submission_id for r in by_status] == ["sub-2", "sub-1"]
+
+    page_two = storage.list_submissions(limit=1, offset=1)
+    assert len(page_two) == 1 and page_two[0].submission_id == "sub-2"
+
+
+def test_wal_and_concurrent_writes(tmp_path):
+    db_path = tmp_path / "pygrader.db"
+    storage = SubmissionStorage(db_path)
+    storage.init_db()
+
+    with sqlite3.connect(db_path) as conn:
+        mode = conn.execute("PRAGMA journal_mode;").fetchone()[0]
+    assert str(mode).lower() == "wal"
+
+    def _worker(idx: int) -> None:
+        sub_id = f"sub-{idx}"
+        rec = _make_result(sub_id, created_at=f"2026-12-01T10:00:{idx:02d}+02:00")
+        storage.save_result(rec)
+        storage.update_result(rec.model_copy(update={"status": "PASSED", "score": 100.0}))
+        assert storage.get_submission(sub_id) is not None
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(_worker, i) for i in range(10)]
+        for fut in futures:
+            fut.result()
+
+    assert len(storage.list_submissions(limit=20)) == 10
+
+
+def test_recover_interrupted_runs(tmp_path):
+    storage = SubmissionStorage(tmp_path / "pygrader.db")
+    storage.init_db()
+
+    storage.save_result(_make_result("s-pending", status="PENDING", score=None))
+    storage.save_result(_make_result("s-running", status="RUNNING", score=None))
+    storage.save_result(_make_result("s-passed", status="PASSED", score=100.0))
+
+    recovered = storage.recover_interrupted_runs()
+    assert recovered == 2
+
+    for sid in ("s-pending", "s-running"):
+        row = storage.get_submission(sid)
+        assert row is not None
+        assert row.status == "INFRA_ERROR"
+        assert row.score is None
+        assert row.error_reason
+
+    passed = storage.get_submission("s-passed")
+    assert passed is not None and passed.status == "PASSED" and passed.score == 100.0
+
+
+def test_load_task_errors_and_listing(tmp_path):
+    tasks_dir = tmp_path / "tasks"
+    tasks_dir.mkdir()
+
+    with pytest.raises(TaskNotFoundError):
+        load_task("nonexistent", tasks_dir)
+    with pytest.raises(TaskNotFoundError):
+        load_task("../evil", tasks_dir)
+
+    bad_json_dir = tasks_dir / "bad_json"
+    bad_json_dir.mkdir()
+    (bad_json_dir / "task.json").write_text("{not-json", encoding="utf-8")
+    with pytest.raises(InfraConfigError):
+        load_task("bad_json", tasks_dir)
+
+    bad_weights_dir = tasks_dir / "bad_weights"
+    bad_weights_dir.mkdir()
+    (bad_weights_dir / "task.json").write_text(
+        '{"id": "bad_weights", "title": "Bad", "description": "D", "entry_file": "s.py", '
+        '"weights": {"visible_tests": 50, "hidden_tests": 40, "static_analysis": 20}}',
+        encoding="utf-8",
+    )
+    with pytest.raises(InfraConfigError):
+        load_task("bad_weights", tasks_dir)
+
+    good_dir = tasks_dir / "task_01"
+    good_dir.mkdir()
+    (good_dir / "task.json").write_text(
+        '{"id": "task_01", "title": "Good", "description": "D", "entry_file": "solution.py"}',
+        encoding="utf-8",
+    )
+    spec = load_task("task_01", tasks_dir)
+    assert spec.id == "task_01" and spec.weights.total == 100.0
+
+    # list_tasks skips malformed task.json? Wait: load_task raises InfraConfigError if called directly;
+    # clean directory with only good_dir lists cleanly:
+    bad_json_dir.joinpath("task.json").unlink()
+    bad_weights_dir.joinpath("task.json").unlink()
+    assert [t.id for t in list_tasks(tasks_dir)] == ["task_01"]
