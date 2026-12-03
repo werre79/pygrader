@@ -1,0 +1,8 @@
+.venv/
+.git/
+data/
+.pytest_cache/
+.ruff_cache/
+.superpowers/
+**/__pycache__/
+*.egg-info/

@@ -1,0 +1,187 @@
+"""Pydantic domain models for tasks, static analysis, sandbox suites, and grading results."""
+
+from __future__ import annotations
+
+import math
+from typing import Literal
+
+from pydantic import BaseModel, Field, field_validator, model_validator
+
+from pygrader.utils import SAFE_TASK_ID_RE, validate_rel_posix_path
+
+SubmissionStatus = Literal[
+    "PENDING",
+    "RUNNING",
+    "PASSED",
+    "PARTIAL",
+    "FAILED",
+    "SYNTAX_ERROR",
+    "POLICY_VIOLATION",
+    "TIMEOUT",
+    "OOM_KILLED",
+    "SANDBOX_ERROR",
+    "INVALID_SUBMISSION",
+    "INFRA_ERROR",
+]
+
+SuiteVerdict = Literal["OK", "TIMEOUT", "OOM_KILLED", "SANDBOX_ERROR", "INFRA_ERROR"]
+
+
+class TaskLimits(BaseModel):
+    """Resource bounds applied to each container execution of a task."""
+
+    timeout_s: int = Field(default=10, gt=0)
+    memory_mb: int = Field(default=256, gt=0)
+    cpus: float = Field(default=1.0, gt=0, allow_inf_nan=False)
+    pids_limit: int = Field(default=64, gt=0)
+
+
+class TaskWeights(BaseModel):
+    """Score component weights that must sum to 100.0."""
+
+    visible_tests: float = Field(default=40.0, allow_inf_nan=False)
+    hidden_tests: float = Field(default=40.0, allow_inf_nan=False)
+    static_analysis: float = Field(default=20.0, allow_inf_nan=False)
+
+    @property
+    def total(self) -> float:
+        """Return total maximum score configured by weights."""
+        return self.visible_tests + self.hidden_tests + self.static_analysis
+
+    @model_validator(mode="after")
+    def _validate_weights(self) -> TaskWeights:
+        values = (self.visible_tests, self.hidden_tests, self.static_analysis)
+        if not all(math.isfinite(val) for val in values):
+            raise ValueError("Task weights must be finite numbers")
+        if self.visible_tests <= 0 or self.hidden_tests <= 0 or self.static_analysis < 0:
+            raise ValueError("Test weights must be positive and static_analysis non-negative")
+        if abs(self.total - 100.0) >= 1e-6:
+            raise ValueError(f"Task weights must sum to 100.0, got {self.total}")
+        return self
+
+
+class RuffRulesConfig(BaseModel):
+    """Dynamic Ruff rule selection and penalty parameters for a task."""
+
+    select: list[str] = Field(
+        default_factory=lambda: ["E", "F", "W", "B", "I", "C901", "TID251", "S102", "S307"]
+    )
+    max_complexity: int = Field(default=10, ge=1)
+    banned_apis: list[str] = Field(default_factory=lambda: ["socket", "ctypes", "subprocess"])
+    penalty_per_issue: float = Field(default=2.0, ge=0.0, allow_inf_nan=False)
+    block_codes: list[str] = Field(default_factory=lambda: ["TID251", "S102", "S307"])
+    block_on_violation: bool = False
+
+
+class TaskSpec(BaseModel):
+    """Task specification parsed from ``tasks/<task_id>/task.json``."""
+
+    id: str
+    title: str
+    description: str
+    profile: Literal["cs1", "ds"] = "cs1"
+    entry_file: str
+    limits: TaskLimits = Field(default_factory=TaskLimits)
+    weights: TaskWeights = Field(default_factory=TaskWeights)
+    ruff_rules: RuffRulesConfig = Field(default_factory=RuffRulesConfig)
+
+    @field_validator("id")
+    @classmethod
+    def _validate_id(cls, value: str) -> str:
+        if not SAFE_TASK_ID_RE.match(value):
+            raise ValueError(f"Invalid task ID: {value!r}")
+        return value
+
+    @field_validator("entry_file")
+    @classmethod
+    def _validate_entry_file(cls, value: str) -> str:
+        if value.endswith("/"):
+            raise ValueError(f"Task entry_file must name a Python file, not a directory: {value!r}")
+        rel = validate_rel_posix_path(value)
+        if rel.suffix.lower() != ".py":
+            raise ValueError(f"Task entry_file must be a .py file: {value!r}")
+        return rel.as_posix()
+
+
+class RuffIssue(BaseModel):
+    """Normalized Ruff finding tolerant of null locations in Ruff 0.16+."""
+
+    code: str
+    message: str
+    filename: str | None = None
+    location: dict[str, int] | None = None
+    end_location: dict[str, int] | None = None
+    penalty: float = 0.0
+
+
+class SyntaxErrorInfo(BaseModel):
+    """Structured syntax/AST error detected on the host."""
+
+    filename: str
+    line: int | None = None
+    offset: int | None = None
+    message: str
+
+
+class StaticAnalysisResult(BaseModel):
+    """Combined host syntax verification and Ruff analysis result."""
+
+    syntax_valid: bool
+    syntax_error: SyntaxErrorInfo | None = None
+    ruff_issues: list[RuffIssue] = Field(default_factory=list)
+
+
+class TestCaseResult(BaseModel):
+    """Single visible test case outcome."""
+
+    name: str
+    status: Literal["passed", "failed", "error", "skipped"]
+    duration_ms: int = 0
+    message: str | None = None
+
+
+class VisibleSuiteResult(BaseModel):
+    """Detailed execution result of the visible test suite."""
+
+    verdict: SuiteVerdict
+    duration_ms: int
+    passed: int
+    total: int
+    cases: list[TestCaseResult] = Field(default_factory=list)
+
+
+class HiddenSuiteResult(BaseModel):
+    """Sanitized aggregate outcome of the hidden test suite."""
+
+    verdict: SuiteVerdict
+    duration_ms: int
+    passed: int
+    total: int
+
+
+class ScoreBreakdown(BaseModel):
+    """Component score breakdown summing to the overall score."""
+
+    visible_score: float
+    hidden_score: float
+    static_score: float
+
+
+class GradingResult(BaseModel):
+    """Full persisted grading report for a submission."""
+
+    submission_id: str
+    task_id: str
+    student_name: str
+    filename: str
+    created_at: str
+    duration_ms: int
+    status: SubmissionStatus
+    error_reason: str | None = None
+    score: float | None = None
+    max_score: float = 100.0
+    breakdown: ScoreBreakdown | None = None
+    visible_suite: VisibleSuiteResult | None = None
+    hidden_suite: HiddenSuiteResult | None = None
+    static_analysis: StaticAnalysisResult | None = None
+    ai_feedback: str | None = None

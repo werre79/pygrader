@@ -1,0 +1,674 @@
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from pygrader.config import Settings, resolve_ruff_bin
+from pygrader.models import (
+    HiddenSuiteResult,
+    ScoreBreakdown,
+    TaskSpec,
+    VisibleSuiteResult,
+)
+from pygrader.models import TestCaseResult as CaseResult
+from pygrader.storage import SubmissionStorage
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+REPO_TASKS_DIR = REPO_ROOT / "tasks"
+
+
+def _make_settings(tmp_path: Path, *, copy_tasks: bool = True) -> Settings:
+    tasks_dir = tmp_path / "tasks"
+    if copy_tasks:
+        shutil.copytree(REPO_TASKS_DIR, tasks_dir)
+    else:
+        tasks_dir.mkdir(parents=True, exist_ok=True)
+    data_dir = tmp_path / "data"
+    return Settings(
+        base_dir=tmp_path,
+        tasks_dir=tasks_dir,
+        data_dir=data_dir,
+        db_path=data_dir / "pygrader.db",
+        runs_dir=data_dir / "runs",
+        ruff_bin=resolve_ruff_bin(),
+    )
+
+
+def _ok_visible(passed: int = 3, total: int = 3) -> tuple[VisibleSuiteResult, None]:
+    cases = [
+        CaseResult(
+            name=f"test_v_{i}",
+            status="passed" if i < passed else "failed",
+            duration_ms=2,
+            message=None if i < passed else "assertion failed",
+        )
+        for i in range(total)
+    ]
+    return (
+        VisibleSuiteResult(
+            verdict="OK",
+            duration_ms=25,
+            passed=passed,
+            total=total,
+            cases=cases,
+        ),
+        None,
+    )
+
+
+def _ok_hidden(passed: int = 3, total: int = 3) -> tuple[HiddenSuiteResult, None]:
+    return (
+        HiddenSuiteResult(
+            verdict="OK",
+            duration_ms=30,
+            passed=passed,
+            total=total,
+        ),
+        None,
+    )
+
+
+def _valid_solution_code() -> str:
+    return (
+        "def summarize_grades(grades: list[int | float]) -> dict[str, float | int]:\n"
+        "    if not grades:\n"
+        '        raise ValueError("empty grades")\n'
+        "    for grade in grades:\n"
+        "        if grade < 0 or grade > 100:\n"
+        '            raise ValueError("out of bounds")\n'
+        "    return {\n"
+        '        "count": len(grades),\n'
+        '        "average": sum(grades) / len(grades),\n'
+        '        "min": min(grades),\n'
+        '        "max": max(grades),\n'
+        '        "passed": sum(1 for g in grades if g >= 60),\n'
+        "    }\n"
+    )
+
+
+def test_visible_timeout_short_circuits_hidden_and_zeros_score(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pygrader import grader
+
+    settings = _make_settings(tmp_path)
+    calls: list[bool] = []
+
+    def fake_sandbox(*args, include_cases: bool, **kwargs):
+        calls.append(include_cases)
+        return (
+            VisibleSuiteResult(verdict="TIMEOUT", duration_ms=10050, passed=0, total=3, cases=[]),
+            "Execution timed out after 10s",
+        )
+
+    monkeypatch.setattr(grader, "run_sandboxed_pytest", fake_sandbox)
+    result = grader.grade_submission(
+        "task_01_grade_stats",
+        grader.SubmissionInput(student_name="Student", code_text=_valid_solution_code()),
+        settings,
+    )
+
+    assert calls == [True]
+    assert result.status == "TIMEOUT"
+    assert result.score == 0.0
+    assert result.breakdown is None
+    assert result.hidden_suite is None
+
+
+def test_visible_ok_then_hidden_timeout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from pygrader import grader
+
+    settings = _make_settings(tmp_path)
+
+    def fake_sandbox(*args, include_cases: bool, **kwargs):
+        if include_cases:
+            return _ok_visible(3, 3)
+        return (
+            HiddenSuiteResult(verdict="TIMEOUT", duration_ms=10010, passed=0, total=3),
+            "Execution timed out after 10s",
+        )
+
+    monkeypatch.setattr(grader, "run_sandboxed_pytest", fake_sandbox)
+    result = grader.grade_submission(
+        "task_01_grade_stats",
+        grader.SubmissionInput(student_name="Student", code_text=_valid_solution_code()),
+        settings,
+    )
+
+    assert result.status == "TIMEOUT"
+    assert result.score == 0.0
+    assert result.breakdown is None
+    assert result.visible_suite is not None and result.visible_suite.verdict == "OK"
+    assert result.hidden_suite is not None and result.hidden_suite.verdict == "TIMEOUT"
+
+
+def test_visible_zero_passed_ok_still_runs_hidden_and_scores_failed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pygrader import grader
+
+    settings = _make_settings(tmp_path)
+    calls: list[bool] = []
+
+    def fake_sandbox(*args, include_cases: bool, **kwargs):
+        calls.append(include_cases)
+        return _ok_visible(0, 3) if include_cases else _ok_hidden(0, 3)
+
+    monkeypatch.setattr(grader, "run_sandboxed_pytest", fake_sandbox)
+    result = grader.grade_submission(
+        "task_01_grade_stats",
+        grader.SubmissionInput(student_name="Student", code_text=_valid_solution_code()),
+        settings,
+    )
+
+    assert calls == [True, False]
+    assert result.status == "FAILED"
+    assert result.score == 20.0
+    assert result.breakdown == ScoreBreakdown(visible_score=0.0, hidden_score=0.0, static_score=20.0)
+
+
+def test_zero_total_with_ok_verdict_forces_sandbox_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pygrader import grader
+
+    settings = _make_settings(tmp_path)
+    calls: list[bool] = []
+
+    def fake_sandbox(*args, include_cases: bool, **kwargs):
+        calls.append(include_cases)
+        return (
+            VisibleSuiteResult(verdict="OK", duration_ms=10, passed=0, total=0, cases=[]),
+            None,
+        )
+
+    monkeypatch.setattr(grader, "run_sandboxed_pytest", fake_sandbox)
+    result = grader.grade_submission(
+        "task_01_grade_stats",
+        grader.SubmissionInput(student_name="Student", code_text=_valid_solution_code()),
+        settings,
+    )
+
+    assert calls == [True]
+    assert result.status == "SANDBOX_ERROR"
+    assert result.score == 0.0
+    assert result.breakdown is None
+
+
+def test_passed_with_two_ruff_issues_scores_96(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pygrader import grader
+
+    settings = _make_settings(tmp_path)
+    # Two issues: unused import (F401) + unused variable (F841).
+    code_with_two_issues = (
+        "import sys\n\n\n"
+        "def summarize_grades(grades: list[int | float]) -> dict[str, float | int]:\n"
+        "    unused = 1\n"
+        "    return {\n"
+        '        "count": len(grades),\n'
+        '        "average": sum(grades) / len(grades),\n'
+        '        "min": min(grades),\n'
+        '        "max": max(grades),\n'
+        '        "passed": sum(1 for g in grades if g >= 60),\n'
+        "    }\n"
+    )
+
+    monkeypatch.setattr(
+        grader,
+        "run_sandboxed_pytest",
+        lambda *a, include_cases, **kw: _ok_visible(3, 3) if include_cases else _ok_hidden(3, 3),
+    )
+    result = grader.grade_submission(
+        "task_01_grade_stats",
+        grader.SubmissionInput(student_name="Student", code_text=code_with_two_issues),
+        settings,
+    )
+
+    assert result.static_analysis is not None
+    assert len(result.static_analysis.ruff_issues) == 2
+    assert result.status == "PASSED"
+    assert result.score == 96.0
+    assert result.breakdown == ScoreBreakdown(visible_score=40.0, hidden_score=40.0, static_score=16.0)
+
+
+def test_partial_scoring(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from pygrader import grader
+
+    settings = _make_settings(tmp_path)
+    monkeypatch.setattr(
+        grader,
+        "run_sandboxed_pytest",
+        lambda *a, include_cases, **kw: _ok_visible(3, 3) if include_cases else _ok_hidden(1, 3),
+    )
+    result = grader.grade_submission(
+        "task_01_grade_stats",
+        grader.SubmissionInput(student_name="Student", code_text=_valid_solution_code()),
+        settings,
+    )
+
+    assert result.status == "PARTIAL"
+    assert result.score == 73.33
+    assert result.breakdown == ScoreBreakdown(
+        visible_score=40.0, hidden_score=13.33, static_score=20.0
+    )
+
+
+def test_block_on_violation_blocks_s307_but_not_c901(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pygrader import grader
+
+    settings = _make_settings(tmp_path)
+    task_json_path = settings.tasks_dir / "task_01_grade_stats" / "task.json"
+    task_data = json.loads(task_json_path.read_text(encoding="utf-8"))
+    task_data["ruff_rules"]["block_on_violation"] = True
+    task_data["ruff_rules"]["max_complexity"] = 2
+    task_json_path.write_text(json.dumps(task_data), encoding="utf-8")
+
+    sandbox_calls = 0
+
+    def fake_sandbox(*args, include_cases: bool, **kwargs):
+        nonlocal sandbox_calls
+        sandbox_calls += 1
+        return _ok_visible(3, 3) if include_cases else _ok_hidden(3, 3)
+
+    monkeypatch.setattr(grader, "run_sandboxed_pytest", fake_sandbox)
+
+    s307_code = (
+        "def summarize_grades(grades: list[int | float]) -> dict[str, float | int]:\n"
+        '    return eval("grades")\n'
+    )
+    blocked = grader.grade_submission(
+        "task_01_grade_stats",
+        grader.SubmissionInput(student_name="S1", code_text=s307_code),
+        settings,
+    )
+    assert blocked.status == "POLICY_VIOLATION"
+    assert blocked.score == 0.0
+    assert sandbox_calls == 0
+
+    complex_code = (
+        "def summarize_grades(grades: list[int | float]) -> dict[str, float | int]:\n"
+        "    if not grades:\n"
+        '        raise ValueError("empty")\n'
+        "    passed = 0\n"
+        "    for item in grades:\n"
+        "        if item < 0 or item > 100:\n"
+        '            raise ValueError("bounds")\n'
+        "        if item >= 60:\n"
+        "            passed += 1\n"
+        "    return {\n"
+        '        "count": len(grades),\n'
+        '        "average": sum(grades) / len(grades),\n'
+        '        "min": min(grades),\n'
+        '        "max": max(grades),\n'
+        '        "passed": passed,\n'
+        "    }\n"
+    )
+    allowed = grader.grade_submission(
+        "task_01_grade_stats",
+        grader.SubmissionInput(student_name="S2", code_text=complex_code),
+        settings,
+    )
+    assert allowed.status == "PASSED"
+    assert sandbox_calls == 2
+
+
+def test_infra_error_from_sandbox_and_ruff(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pygrader import grader
+    from pygrader.static_analysis import InfraToolError
+
+    settings = _make_settings(tmp_path)
+    monkeypatch.setattr(
+        grader,
+        "run_sandboxed_pytest",
+        lambda *a, include_cases, **kw: (
+            VisibleSuiteResult(verdict="INFRA_ERROR", duration_ms=5, passed=0, total=3, cases=[]),
+            "Docker unavailable",
+        ),
+    )
+    res1 = grader.grade_submission(
+        "task_01_grade_stats",
+        grader.SubmissionInput(student_name="S1", code_text=_valid_solution_code()),
+        settings,
+    )
+    assert res1.status == "INFRA_ERROR"
+    assert res1.score is None
+    assert res1.breakdown is None
+
+    def boom(*args, **kwargs):
+        raise InfraToolError("ruff binary missing")
+
+    monkeypatch.setattr(grader, "analyze_submission", boom)
+    res2 = grader.grade_submission(
+        "task_01_grade_stats",
+        grader.SubmissionInput(student_name="S2", code_text=_valid_solution_code()),
+        settings,
+    )
+    assert res2.status == "INFRA_ERROR"
+    assert res2.score is None
+    assert "ruff binary missing" in (res2.error_reason or "")
+
+
+def test_ds_profile_rejected_as_infra_error_without_docker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pygrader import grader
+
+    settings = _make_settings(tmp_path)
+    ds_dir = settings.tasks_dir / "task_ds_demo"
+    ds_dir.mkdir(parents=True)
+    ds_spec = TaskSpec(
+        id="task_ds_demo",
+        title="DS demo",
+        description="Stage 2 profile",
+        profile="ds",
+        entry_file="solution.py",
+    )
+    (ds_dir / "task.json").write_text(ds_spec.model_dump_json(), encoding="utf-8")
+
+    docker_called = False
+
+    def fail_if_called(*args, **kwargs):
+        nonlocal docker_called
+        docker_called = True
+        return _ok_visible(1, 1)
+
+    monkeypatch.setattr(grader, "run_sandboxed_pytest", fail_if_called)
+    res = grader.grade_submission(
+        "task_ds_demo",
+        grader.SubmissionInput(student_name="S1", code_text=_valid_solution_code()),
+        settings,
+    )
+    assert res.status == "INFRA_ERROR"
+    assert res.score is None
+    assert not docker_called
+
+
+def test_execute_grading_recovers_unexpected_exception_to_infra_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pygrader import grader
+    from pygrader.tasks import load_task
+
+    settings = _make_settings(tmp_path)
+    storage = SubmissionStorage(settings.db_path)
+    storage.init_db()
+    task = load_task("task_01_grade_stats", settings.tasks_dir)
+
+    pending, submission_dir = grader.prepare_submission(
+        task,
+        grader.SubmissionInput(student_name="Crash Test", code_text=_valid_solution_code()),
+        settings,
+        storage,
+    )
+    assert submission_dir is not None and submission_dir.exists()
+
+    def crash(*args, **kwargs):
+        raise RuntimeError("unexpected boom")
+
+    monkeypatch.setattr(grader, "analyze_submission", crash)
+    result = grader.execute_grading(
+        pending.submission_id,
+        task,
+        submission_dir,
+        settings,
+        storage,
+        owner="web",
+    )
+
+    assert result.status == "INFRA_ERROR"
+    assert result.score is None
+    assert "unexpected boom" in (result.error_reason or "")
+    assert not submission_dir.exists()
+
+    stored = storage.get_submission(pending.submission_id)
+    assert stored is not None
+    assert stored.status == "INFRA_ERROR"
+    assert stored.score is None
+
+
+def test_results_json_matches_sqlite_and_sanitizes_hidden_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pygrader import grader
+
+    settings = _make_settings(tmp_path)
+    storage = SubmissionStorage(settings.db_path)
+    storage.init_db()
+
+    monkeypatch.setattr(
+        grader,
+        "run_sandboxed_pytest",
+        lambda *a, include_cases, **kw: _ok_visible(3, 3) if include_cases else _ok_hidden(3, 3),
+    )
+    res = grader.grade_submission(
+        "task_01_grade_stats",
+        grader.SubmissionInput(student_name="Student", code_text=_valid_solution_code()),
+        settings,
+        storage=storage,
+    )
+
+    results_path = settings.runs_dir / res.submission_id / "results.json"
+    assert results_path.is_file()
+    assert not (settings.runs_dir / res.submission_id / "submission").exists()
+
+    stored = storage.get_submission(res.submission_id)
+    assert stored is not None
+    assert json.loads(results_path.read_text(encoding="utf-8")) == json.loads(
+        stored.model_dump_json()
+    )
+
+    def leak_hidden_path(*args, include_cases: bool, **kwargs):
+        if include_cases:
+            return _ok_visible(3, 3)
+        return (
+            HiddenSuiteResult(verdict="SANDBOX_ERROR", duration_ms=10, passed=0, total=3),
+            "Invalid or unsafe JUnit XML: [Errno 2] No such file or directory: '/tmp/pygrader_run_abc123/report/junit.xml'",
+        )
+
+    monkeypatch.setattr(grader, "run_sandboxed_pytest", leak_hidden_path)
+    err_res = grader.grade_submission(
+        "task_01_grade_stats",
+        grader.SubmissionInput(student_name="Student", code_text=_valid_solution_code()),
+        settings,
+        storage=storage,
+    )
+    assert err_res.status == "SANDBOX_ERROR"
+    assert err_res.score == 0.0
+    assert "/tmp/pygrader_run_abc123" not in (err_res.error_reason or "")
+
+
+def test_cli_list_tasks_and_check_error_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from pygrader import cli
+
+    _make_settings(tmp_path)
+    monkeypatch.setenv("PYGRADER_BASE_DIR", str(tmp_path))
+
+    rc_list = cli.main(["list-tasks"])
+    assert rc_list == 0
+    out_list = capsys.readouterr().out
+    assert "task_01_grade_stats" in out_list
+    assert "task_02_mini_package" in out_list
+
+    bad_syntax = tmp_path / "bad_syntax.py"
+    bad_syntax.write_text("def broken(:\n", encoding="utf-8")
+    syntax_json = tmp_path / "syntax.json"
+    rc_syntax = cli.main(
+        ["check", "task_01_grade_stats", str(bad_syntax), "--json-out", str(syntax_json)]
+    )
+    assert rc_syntax == 0
+    syntax_payload = json.loads(syntax_json.read_text(encoding="utf-8"))
+    assert syntax_payload["status"] == "SYNTAX_ERROR"
+    assert syntax_payload["score"] == 0.0
+
+    bad_zip = tmp_path / "broken.zip"
+    bad_zip.write_bytes(b"not-a-zip")
+    zip_json = tmp_path / "bad_zip.json"
+    rc_zip = cli.main(
+        ["check", "task_02_mini_package", str(bad_zip), "--json-out", str(zip_json)]
+    )
+    assert rc_zip == 1
+    zip_payload = json.loads(zip_json.read_text(encoding="utf-8"))
+    assert zip_payload["status"] == "INVALID_SUBMISSION"
+    assert zip_payload["score"] == 0.0
+
+    huge_file = tmp_path / "huge.py"
+    with huge_file.open("wb") as handle:
+        handle.truncate(2 * 1024 * 1024 + 1)
+    huge_json = tmp_path / "huge.json"
+
+    def fail_read_bytes(self: Path) -> bytes:
+        raise AssertionError(f"read_bytes must not be called on oversized file {self}")
+
+    monkeypatch.setattr(Path, "read_bytes", fail_read_bytes)
+    rc_huge = cli.main(
+        ["check", "task_01_grade_stats", str(huge_file), "--json-out", str(huge_json)]
+    )
+    assert rc_huge == 1
+    huge_payload = json.loads(huge_json.read_text(encoding="utf-8"))
+    assert huge_payload["status"] == "INVALID_SUBMISSION"
+    assert huge_payload["score"] == 0.0
+
+
+def test_cli_benchmark_single_and_multi_run_isolated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from pygrader import cli, grader
+
+    settings = _make_settings(tmp_path)
+    monkeypatch.setenv("PYGRADER_BASE_DIR", str(tmp_path))
+
+    sol = tmp_path / "solution.py"
+    sol.write_text(_valid_solution_code(), encoding="utf-8")
+
+    monkeypatch.setattr(
+        grader,
+        "run_sandboxed_pytest",
+        lambda *a, include_cases, **kw: _ok_visible(3, 3) if include_cases else _ok_hidden(3, 3),
+    )
+
+    def fake_subprocess_run(cmd, *args, **kwargs):
+        if len(cmd) >= 2 and cmd[1] == "version":
+            return subprocess.CompletedProcess(cmd, 0, stdout="29.1.3\n", stderr="")
+        if len(cmd) >= 3 and cmd[1] == "image" and cmd[2] == "inspect":
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout='sha256:abc123|["pygrader-cs1@sha256:def456"]\n',
+                stderr="",
+            )
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(cli.subprocess, "run", fake_subprocess_run)
+
+    bench1_json = tmp_path / "bench1.json"
+    rc1 = cli.main(
+        [
+            "benchmark",
+            "task_01_grade_stats",
+            str(sol),
+            "--warmup",
+            "0",
+            "--runs",
+            "1",
+            "--json-out",
+            str(bench1_json),
+        ]
+    )
+    assert rc1 == 0
+    b1 = json.loads(bench1_json.read_text(encoding="utf-8"))
+    assert b1["runs"] == 1
+    assert b1["warmup"] == 0
+    assert b1["cold_ms"] is None
+    assert b1["stdev_ms"] == 0.0
+    assert b1["p95_ms"] >= 0.0
+
+    bench3_json = tmp_path / "bench3.json"
+    rc3 = cli.main(
+        [
+            "benchmark",
+            "task_01_grade_stats",
+            str(sol),
+            "--warmup",
+            "1",
+            "--runs",
+            "3",
+            "--json-out",
+            str(bench3_json),
+        ]
+    )
+    assert rc3 == 0
+    _ = capsys.readouterr()
+    b3 = json.loads(bench3_json.read_text(encoding="utf-8"))
+    assert b3["runs"] == 3
+    assert b3["warmup"] == 1
+    assert isinstance(b3["cold_ms"], (int, float))
+    assert b3["min_ms"] <= b3["mean_ms"] <= b3["max_ms"]
+    assert b3["p95_ms"] >= b3["min_ms"]
+    assert b3["docker_version"] == "29.1.3"
+    assert "sha256:abc123" in b3["image_id"]
+
+    # Benchmark MUST leave main demo DB clean for Step 6 web screenshots.
+    assert not settings.db_path.exists()
+
+
+def test_visible_and_hidden_sandbox_errors_strip_host_paths(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import tempfile
+
+    from pygrader import grader
+
+    settings = _make_settings(tmp_path)
+    tmp_root = tempfile.gettempdir()
+
+    def fake_visible_err(*args, include_cases: bool, **kwargs):
+        return (
+            VisibleSuiteResult(verdict="SANDBOX_ERROR", duration_ms=50, passed=0, total=3, cases=[]),
+            f"Invalid JUnit XML: '{tmp_root}/pygrader_run_abcd1234/report/junit.xml' under {settings.runs_dir}",
+        )
+
+    monkeypatch.setattr(grader, "run_sandboxed_pytest", fake_visible_err)
+    res_vis = grader.grade_submission(
+        "task_01_grade_stats",
+        grader.SubmissionInput(student_name="Student", code_text=_valid_solution_code()),
+        settings,
+    )
+    assert res_vis.status == "SANDBOX_ERROR"
+    assert res_vis.error_reason is not None
+    assert "pygrader_run_" not in res_vis.error_reason
+    assert str(settings.runs_dir) not in res_vis.error_reason
+    assert tmp_root not in res_vis.error_reason
+
+
+def test_bad_task_entry_file_raises_infra_config_error_not_invalid_submission(
+    tmp_path: Path,
+) -> None:
+    from pygrader import grader
+    from pygrader.tasks import InfraConfigError
+
+    settings = _make_settings(tmp_path)
+    task_json_path = settings.tasks_dir / "task_01_grade_stats" / "task.json"
+    task_data = json.loads(task_json_path.read_text(encoding="utf-8"))
+    task_data["entry_file"] = "../evil.py"
+    task_json_path.write_text(json.dumps(task_data), encoding="utf-8")
+
+    with pytest.raises(InfraConfigError):
+        grader.grade_submission(
+            "task_01_grade_stats",
+            grader.SubmissionInput(student_name="Student", code_text=_valid_solution_code()),
+            settings,
+        )
+

@@ -1,0 +1,196 @@
+{% extends "base.html" %}
+{% block head_extra %}
+{% if result.status in ("PENDING", "RUNNING") %}
+<meta http-equiv="refresh" content="2">
+{% endif %}
+{% endblock %}
+
+{% block title %}Звіт {{ result.submission_id[:8] }} — PyGrader{% endblock %}
+
+{% block content %}
+<nav class="breadcrumb" aria-label="Навігація по розділу">
+  <a href="/submissions">Історія перевірок</a>
+  <span aria-hidden="true">/</span>
+  <span aria-current="page">{{ result.submission_id }}</span>
+</nav>
+
+{% if result.status in ("PENDING", "RUNNING") %}
+<div class="banner banner-info" role="status" aria-live="polite">
+  Перевірка виконується у фоновій черзі (<code>{{ result.status }}</code>). Сторінка автоматично оновлюється кожні 2 секунди.
+</div>
+{% endif %}
+
+{% if result.error_reason %}
+<div class="banner banner-error" role="alert">
+  <strong>{{ result.status }}:</strong> {{ result.error_reason }}
+</div>
+{% endif %}
+
+<section class="card">
+  <div class="report-head">
+    <div>
+      <h1>Звіт перевірки</h1>
+      <p class="mono muted">ID: {{ result.submission_id }}</p>
+    </div>
+    <div class="report-actions">
+      <span class="badge status-badge status-{{ result.status.lower().replace('_', '-') }}">{{ result.status }}</span>
+      <a class="btn btn-secondary" href="/api/v1/submissions/{{ result.submission_id }}/download">Завантажити JSON</a>
+    </div>
+  </div>
+
+  <dl class="stats-grid">
+    <div class="stat-box">
+      <dt>Підсумковий бал</dt>
+      <dd class="score-value">
+        {% if result.score is not none %}
+          {{ "%.2f"|format(result.score) }} / {{ "%.2f"|format(result.max_score) }}
+        {% else %}
+          Н/Д
+        {% endif %}
+      </dd>
+    </div>
+    <div class="stat-box">
+      <dt>Задача</dt>
+      <dd>
+        <a href="/tasks/{{ result.task_id }}">{{ task.title if task else result.task_id }}</a>
+      </dd>
+    </div>
+    <div class="stat-box">
+      <dt>Студент / Файл</dt>
+      <dd>{{ result.student_name }} · <code class="mono">{{ result.filename }}</code></dd>
+    </div>
+    <div class="stat-box">
+      <dt>Тривалість / Час створення</dt>
+      <dd>{{ result.duration_ms }} мс · {{ result.created_at }}</dd>
+    </div>
+  </dl>
+</section>
+
+{% if result.breakdown %}
+<section class="card" aria-labelledby="breakdown-heading">
+  <h2 id="breakdown-heading">Розбивка балів</h2>
+  <dl class="stats-grid">
+    <div class="stat-box">
+      <dt>Видимі тести</dt>
+      <dd>{{ "%.2f"|format(result.breakdown.visible_score) }}</dd>
+    </div>
+    <div class="stat-box">
+      <dt>Приховані тести</dt>
+      <dd>{{ "%.2f"|format(result.breakdown.hidden_score) }}</dd>
+    </div>
+    <div class="stat-box">
+      <dt>Статичний аналіз</dt>
+      <dd>{{ "%.2f"|format(result.breakdown.static_score) }}</dd>
+    </div>
+  </dl>
+</section>
+{% endif %}
+
+{% if result.visible_suite %}
+<section class="card" aria-labelledby="visible-heading">
+  <div class="section-head">
+    <h2 id="visible-heading">Видимі тести</h2>
+    <span class="muted">
+      Вердикт: <strong>{{ result.visible_suite.verdict }}</strong> ·
+      Пройдено {{ result.visible_suite.passed }} / {{ result.visible_suite.total }} ·
+      {{ result.visible_suite.duration_ms }} мс
+    </span>
+  </div>
+  {% if result.visible_suite.cases %}
+  <div class="table-wrap" role="region" aria-label="Таблиця видимих тестів" tabindex="0">
+    <table class="data-table">
+      <thead>
+        <tr>
+          <th scope="col">Тест</th>
+          <th scope="col">Статус</th>
+          <th scope="col">Час</th>
+          <th scope="col">Повідомлення</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for case in result.visible_suite.cases %}
+        <tr>
+          <td class="mono">{{ case.name }}</td>
+          <td><span class="badge case-{{ case.status }}">{{ case.status }}</span></td>
+          <td>{{ case.duration_ms }} мс</td>
+          <td class="msg-cell">{{ case.message or "—" }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+</section>
+{% endif %}
+
+{% if result.hidden_suite %}
+<section class="card" aria-labelledby="hidden-heading">
+  <div class="section-head">
+    <h2 id="hidden-heading">Приховані тести (агреговано)</h2>
+    <span class="muted">Деталі окремих тест-кейсів та трасування приховано політикою перевірки.</span>
+  </div>
+  <dl class="stats-grid">
+    <div class="stat-box">
+      <dt>Вердикт</dt>
+      <dd>{{ result.hidden_suite.verdict }}</dd>
+    </div>
+    <div class="stat-box">
+      <dt>Пройдено</dt>
+      <dd>{{ result.hidden_suite.passed }} / {{ result.hidden_suite.total }}</dd>
+    </div>
+    <div class="stat-box">
+      <dt>Тривалість</dt>
+      <dd>{{ result.hidden_suite.duration_ms }} мс</dd>
+    </div>
+  </dl>
+</section>
+{% endif %}
+
+{% if result.static_analysis %}
+<section class="card" aria-labelledby="static-heading">
+  <div class="section-head">
+    <h2 id="static-heading">Статичний аналіз (AST + Ruff)</h2>
+    <span class="muted">
+      Синтаксис: <strong>{{ "Валідний" if result.static_analysis.syntax_valid else "Помилка синтаксису" }}</strong>
+      · Зауважень Ruff: {{ result.static_analysis.ruff_issues | length }}
+    </span>
+  </div>
+
+  {% if result.static_analysis.syntax_error %}
+  <div class="banner banner-error">
+    <code>{{ result.static_analysis.syntax_error.filename }}{% if result.static_analysis.syntax_error.line %}:{{ result.static_analysis.syntax_error.line }}{% endif %}{% if result.static_analysis.syntax_error.offset %}:{{ result.static_analysis.syntax_error.offset }}{% endif %}</code>
+    — {{ result.static_analysis.syntax_error.message }}
+  </div>
+  {% endif %}
+
+  {% if result.static_analysis.ruff_issues %}
+  <div class="table-wrap" role="region" aria-label="Зауваження лінтера Ruff" tabindex="0">
+    <table class="data-table">
+      <thead>
+        <tr>
+          <th scope="col">Код</th>
+          <th scope="col">Файл і рядок</th>
+          <th scope="col">Опис</th>
+          <th scope="col">Штраф</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for issue in result.static_analysis.ruff_issues %}
+        <tr>
+          <td class="mono">{{ issue.code }}</td>
+          <td class="mono">
+            {{ issue.filename or "—" }}{% if issue.location and issue.location.get("row") %}:{{ issue.location.get("row") }}{% if issue.location.get("column") %}:{{ issue.location.get("column") }}{% endif %}{% endif %}
+          </td>
+          <td>{{ issue.message }}</td>
+          <td>−{{ "%.1f"|format(issue.penalty) }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% elif result.static_analysis.syntax_valid %}
+  <p class="muted">Зауважень статичного аналізу не виявлено.</p>
+  {% endif %}
+</section>
+{% endif %}
+{% endblock %}

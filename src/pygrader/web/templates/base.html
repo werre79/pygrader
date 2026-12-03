@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="uk">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  {% block head_extra %}{% endblock %}
+  <title>{% block title %}PyGrader{% endblock %}</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <a class="skip-link" href="#main-content">Перейти до основного вмісту</a>
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="/">
+        <span class="brand-mark" aria-hidden="true">PG</span>
+        <span class="brand-text">PyGrader</span>
+      </a>
+      <nav class="main-nav" aria-label="Основна навігація">
+        <a href="/" class="nav-link{% if active_nav == 'tasks' %} is-active{% endif %}">Задачі</a>
+        <a href="/submissions" class="nav-link{% if active_nav == 'history' %} is-active{% endif %}">Історія перевірок</a>
+        <a href="/docs" class="nav-link">API (Swagger)</a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main-content" class="container page-main">
+    {% block content %}{% endblock %}
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <span>PyGrader MVP — ізольована перевірка Python-завдань (Docker cgroup v2, Ruff, SQLite WAL)</span>
+    </div>
+  </footer>
+</body>
+</html>
