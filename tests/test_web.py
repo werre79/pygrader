@@ -684,3 +684,25 @@ def test_web_edge_cases_disconnect_executor_none_surrogates_bom_and_urlencode(
         assert hist.status_code == 200
         assert "task_id=a%26b" in hist.text
 
+        # Extreme offset returns clean 422 rather than SQLite OverflowError 500
+        huge_offset = client.get("/submissions?offset=9999999999999999999999")
+        assert huge_offset.status_code == 422
+
+        # Zip containing only uppercase .PY is rejected as INVALID_SUBMISSION
+        import io
+        import zipfile
+
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr("SOLUTION.PY", "def broken(:\n")
+        upper_zip_resp = client.post(
+            "/tasks/task_01_grade_stats/submit",
+            data={"student_name": "UpperZip"},
+            files={"file": ("upper.zip", buf.getvalue(), "application/zip")},
+            follow_redirects=False,
+        )
+        assert upper_zip_resp.status_code == 303
+        upper_page = client.get(upper_zip_resp.headers["location"])
+        assert "INVALID_SUBMISSION" in upper_page.text
+        assert "0.0" in upper_page.text
+

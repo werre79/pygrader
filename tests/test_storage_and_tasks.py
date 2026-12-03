@@ -290,3 +290,14 @@ def test_recover_interrupted_runs_cleans_chmod000_submission_dir(tmp_path):
     assert recovered == 1
     assert not sub_dir.exists()
 
+
+def test_list_submissions_clamps_extreme_offset_and_limit(tmp_path):
+    storage = SubmissionStorage(tmp_path / "pygrader.db")
+    storage.init_db()
+    storage.save_result(_make_result("sub-clamp", status="PASSED", score=100.0))
+
+    assert storage.list_submissions(limit=10**20, offset=2**100) == []
+    assert [r.submission_id for r in storage.list_submissions(limit=10**20, offset=-5)] == [
+        "sub-clamp"
+    ]
+

@@ -28,7 +28,7 @@ from pygrader.models import (
     TestCaseResult,
     VisibleSuiteResult,
 )
-from pygrader.utils import cleanup_tree
+from pygrader.utils import cleanup_tree, sanitize_utf8_text
 
 MAX_STREAM_BYTES = 64 * 1024
 MAX_JUNIT_BYTES = 1024 * 1024
@@ -316,15 +316,15 @@ def _check_report_dir_limits(report_dir: Path) -> str | None:
 def _extract_case_outcome(tc: ET.Element) -> tuple[str, str | None]:
     failure = tc.find("failure")
     if failure is not None:
-        msg = (failure.attrib.get("message") or (failure.text or "")).strip()
+        msg = sanitize_utf8_text((failure.attrib.get("message") or (failure.text or "")).strip())
         return "failed", msg[:500] if msg else "Assertion failed"
     error = tc.find("error")
     if error is not None:
-        msg = (error.attrib.get("message") or (error.text or "")).strip()
+        msg = sanitize_utf8_text((error.attrib.get("message") or (error.text or "")).strip())
         return "error", msg[:500] if msg else "Test execution error"
     skipped = tc.find("skipped")
     if skipped is not None:
-        msg = (skipped.attrib.get("message") or (skipped.text or "")).strip()
+        msg = sanitize_utf8_text((skipped.attrib.get("message") or (skipped.text or "")).strip())
         return "skipped", msg[:500] if msg else "Skipped"
     return "passed", None
 
@@ -368,8 +368,12 @@ def parse_and_verify_junit(
         if err_el is not None and "collection failure" in (
             err_el.attrib.get("message", "").lower()
         ):
-            detail = (err_el.text or err_el.attrib.get("message") or "Collection error").strip()
-            label = f"{tc_name} (collection error)" if tc_name else "collection error"
+            detail = sanitize_utf8_text(
+                (err_el.text or err_el.attrib.get("message") or "Collection error").strip()
+            )
+            label = sanitize_utf8_text(
+                f"{tc_name} (collection error)" if tc_name else "collection error"
+            )
             collection_errors.append(
                 TestCaseResult(
                     name=label,
@@ -751,9 +755,42 @@ def _run_container_with_watchdog(
     )
 
 
+def _probe_image_pytest(docker_bin: str, image: str) -> bool:
+    """Verify whether the runtime image itself can execute pytest without student mounts."""
+    try:
+        proc = subprocess.run(
+            [
+                docker_bin,
+                "run",
+                "--rm",
+                "--pull=never",
+                "--log-driver=none",
+                "--network=none",
+                "--read-only",
+                "--cap-drop=ALL",
+                "--security-opt=no-new-privileges:true",
+                "--user",
+                "1000:1000",
+                image,
+                "pytest",
+                "--version",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return proc.returncode == 0
+
+
 def _is_runtime_infra_failure(
     execution: _ContainerExecution,
     stderr_text: str,
+    *,
+    docker_bin: str,
+    image: str,
 ) -> bool:
     """Distinguish container startup/exec failure from student os._exit(125/126/127)."""
     state = execution.container_state
@@ -765,11 +802,15 @@ def _is_runtime_infra_failure(
         or state.started_at.startswith("0001-01-01")
     ):
         return True
-    return (
+    if (
         execution.returncode in (126, 127)
         and not execution.stdout_bytes
         and stderr_text.lstrip().startswith("[FATAL tini (")
-    )
+    ):
+        # Confirm via clean unmounted image probe so student sitecustomize.py/pytest.py
+        # cannot spoof tini's startup error into an unearned INFRA_ERROR.
+        return not _probe_image_pytest(docker_bin, image)
+    return False
 
 
 def run_sandboxed_pytest(
@@ -886,7 +927,12 @@ def run_sandboxed_pytest(
         junit_path = report_dir / "junit.xml"
         if not junit_path.exists() and outcome.returncode in (125, 126, 127):
             stderr_text = outcome.stderr_bytes.decode("utf-8", errors="replace").strip()[:400]
-            if _is_runtime_infra_failure(outcome, stderr_text):
+            if _is_runtime_infra_failure(
+                outcome,
+                stderr_text,
+                docker_bin=docker_bin,
+                image=image,
+            ):
                 infra_msg = (
                     stderr_text
                     if (

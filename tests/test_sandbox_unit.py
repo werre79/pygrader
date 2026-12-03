@@ -488,6 +488,13 @@ def test_live_watchdog_kills_active_run_and_recovers_chmod000(tmp_path, monkeypa
             active_procs[-1].returncode = 137
         if len(cmd) >= 2 and cmd[1] == "inspect":
             return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="false\n", stderr="")
+        if len(cmd) >= 2 and cmd[1] == "run" and "--version" in cmd:
+            return subprocess.CompletedProcess(
+                args=cmd,
+                returncode=127,
+                stdout="",
+                stderr="[FATAL tini (7)] exec pytest failed: No such file or directory\n",
+            )
         return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
 
     monkeypatch.setattr(sandbox_mod.subprocess, "Popen", fake_popen)
@@ -706,14 +713,22 @@ def test_student_os_exit_125_126_127_junit_inf_time_hidden_privacy_and_dir_flood
             return _MockExitProc(126, b"=== test session starts ===\n", b"LEAK_SECRET\n")
         if kind == "student_127":
             return _MockExitProc(127, b"=== test session starts ===\n", b"LEAK_SECRET\n")
+        if kind in ("spoof_tini_126", "real_tini_126"):
+            return _MockExitProc(126, b"", b"[FATAL tini (7)] exec pytest failed: LEAK_SPOOF\n")
         if kind == "docker_125":
             return _MockExitProc(125, b"", b"docker: Error response from daemon: No such image\n")
         return _MockExitProc(127, b"", b"docker: OCI runtime create failed\n")
 
     def fake_run(cmd, **kwargs):
+        if len(cmd) >= 2 and cmd[1] == "run" and "--version" in cmd:
+            if scenario["kind"] == "spoof_tini_126":
+                return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="pytest 9.2.0\n", stderr="")
+            return subprocess.CompletedProcess(
+                args=cmd, returncode=127, stdout="", stderr="[FATAL tini (7)] exec pytest failed\n"
+            )
         if len(cmd) >= 2 and cmd[1] == "inspect":
             kind = scenario["kind"]
-            if kind in ("student_125", "student_126", "student_127"):
+            if kind in ("student_125", "student_126", "student_127", "spoof_tini_126", "real_tini_126"):
                 return subprocess.CompletedProcess(
                     args=cmd,
                     returncode=0,
@@ -735,18 +750,23 @@ def test_student_os_exit_125_126_127_junit_inf_time_hidden_privacy_and_dir_flood
     monkeypatch.setattr(sandbox_mod.subprocess, "Popen", fake_popen)
     monkeypatch.setattr(sandbox_mod.subprocess, "run", fake_run)
 
-    for code_kind in ("student_125", "student_126", "student_127"):
+    for code_kind in ("student_125", "student_126", "student_127", "spoof_tini_126"):
         scenario["kind"] = code_kind
         res, err = run_sandboxed_pytest(
             sub_dir, tests_dir, TaskLimits(), "pygrader-cs1:latest", include_cases=False
         )
         assert res.verdict == "SANDBOX_ERROR"
-        assert err is not None and "LEAK_SECRET" not in err
+        assert err is not None and "LEAK_SECRET" not in err and "LEAK_SPOOF" not in err
 
-    for infra_kind in ("docker_125", "docker_127"):
+    for infra_kind in ("docker_125", "docker_127", "real_tini_126"):
         scenario["kind"] = infra_kind
         res, err = run_sandboxed_pytest(
             sub_dir, tests_dir, TaskLimits(), "pygrader-cs1:latest", include_cases=True
         )
         assert res.verdict == "INFRA_ERROR"
+
+    from pygrader.utils import sanitize_display_filename
+
+    assert sanitize_display_filename("evil\r\nname.py", "fallback.py") == "evilname.py"
+    assert sanitize_display_filename("\n\t", "fallback.py") == "fallback.py"
 

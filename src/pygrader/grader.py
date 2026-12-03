@@ -96,7 +96,9 @@ def _format_syntax_error(static_result: StaticAnalysisResult) -> str:
     if err.offset is not None:
         location.append(f"col {err.offset}")
     loc_text = f" ({', '.join(location)})" if location else ""
-    return f"SyntaxError in {err.filename}{loc_text}: {err.message}"[:MAX_ERROR_REASON_LENGTH]
+    return sanitize_utf8_text(f"SyntaxError in {err.filename}{loc_text}: {err.message}")[
+        :MAX_ERROR_REASON_LENGTH
+    ]
 
 
 def _persist_terminal_result(
@@ -224,7 +226,9 @@ def prepare_submission(
             created_at=_now_iso(),
             duration_ms=elapsed_ms(),
             status="INFRA_ERROR",
-            error_reason=f"Failed to stage submission: {exc}"[:MAX_ERROR_REASON_LENGTH],
+            error_reason=sanitize_utf8_text(f"Failed to stage submission: {exc}")[
+                :MAX_ERROR_REASON_LENGTH
+            ],
             score=None,
             max_score=max_score,
         )

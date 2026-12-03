@@ -443,7 +443,7 @@ def create_app(
         task_id: str | None = None,
         status: str | None = None,
         limit: int = Query(default=20, ge=1, le=100),
-        offset: int = Query(default=0, ge=0),
+        offset: int = Query(default=0, ge=0, le=1_000_000_000),
     ) -> HTMLResponse:
         task_filter = task_id.strip() or None if task_id else None
         status_filter = status.strip() or None if status else None

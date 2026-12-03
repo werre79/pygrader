@@ -263,6 +263,7 @@ def test_ingest_rejects_bom_only_whitespace_and_strips_pycache_pyc(tmp_path):
             ("solution.py", b"x = 1\n", None),
             ("__pycache__/solution.cpython-314.pyc", b"stale-bytecode", None),
             ("calc/__pycache__/metrics.cpython-314.pyc", b"stale-bytecode", None),
+            ("calc/__MACOSX/._metrics.py", b"junk", None),
         ]
     )
     res = ingest_submission(
@@ -274,4 +275,48 @@ def test_ingest_rejects_bom_only_whitespace_and_strips_pycache_pyc(tmp_path):
     assert (res.submission_dir / "solution.py").is_file()
     assert not (res.submission_dir / "__pycache__").exists()
     assert not (res.submission_dir / "calc" / "__pycache__").exists()
+    assert not (res.submission_dir / "calc" / "__MACOSX").exists()
+
+
+def test_ingest_zip_rejects_uppercase_py_only_and_allows_dotslash_prefix(tmp_path):
+    upper_only_zip = _make_zip([("SOLUTION.PY", b"def broken(:\n", None)])
+    with pytest.raises(InvalidSubmissionError):
+        ingest_submission(
+            tmp_path / "upper_only",
+            "solution.py",
+            file_name="upper.zip",
+            file_bytes=upper_only_zip,
+        )
+
+    # Single-file upload with .PY still renames to task.entry_file safely.
+    single_upper = ingest_submission(
+        tmp_path / "single_upper",
+        "solution.py",
+        file_name="MyHw.PY",
+        file_bytes=b"x = 1\n",
+    )
+    assert (single_upper.submission_dir / "solution.py").is_file()
+
+    dotslash_zip = _make_zip(
+        [
+            ("./", b"", (stat.S_IFDIR | 0o755) << 16),
+            ("./calc/__init__.py", b"x = 1\n", None),
+        ]
+    )
+    dotslash_res = ingest_submission(
+        tmp_path / "dotslash",
+        "calc/__init__.py",
+        file_name="dotslash.zip",
+        file_bytes=dotslash_zip,
+    )
+    assert (dotslash_res.submission_dir / "calc" / "__init__.py").is_file()
+
+    dotslash_traversal = _make_zip([("./../../evil.py", b"x = 1\n", None)])
+    with pytest.raises(InvalidSubmissionError):
+        ingest_submission(
+            tmp_path / "dotslash_trav",
+            "solution.py",
+            file_name="trav.zip",
+            file_bytes=dotslash_traversal,
+        )
 

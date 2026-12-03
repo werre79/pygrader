@@ -17,6 +17,8 @@ from pygrader.models import (
     SyntaxErrorInfo,
 )
 
+MAX_REPORTED_RUFF_ISSUES = 200
+
 
 class InfraToolError(Exception):
     """Raised when an external static-analysis binary fails or times out."""
@@ -25,6 +27,10 @@ class InfraToolError(Exception):
 def check_syntax(submission_dir: Path) -> SyntaxErrorInfo | None:
     """Parse every Python file under submission_dir using host AST without executing code."""
     for py_file in sorted(submission_dir.rglob("*.py")):
+        if py_file.is_symlink():
+            raise InvalidSubmissionError(
+                f"Symlinks are forbidden in submission: {py_file.relative_to(submission_dir).as_posix()}"
+            )
         if not py_file.is_file():
             continue
         rel = py_file.relative_to(submission_dir).as_posix()
@@ -86,15 +92,19 @@ def write_ruff_config(rules: RuffRulesConfig, path: Path) -> None:
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def _normalize_issue_filename(raw_name: object, submission_dir: Path) -> str | None:
+def _normalize_issue_filename(
+    raw_name: object,
+    submission_dir: Path,
+    resolved_root: Path | None = None,
+) -> str | None:
     if not isinstance(raw_name, str) or not raw_name:
         return None
     candidate = Path(raw_name)
-    resolved_root = submission_dir.resolve()
+    root = resolved_root if resolved_root is not None else submission_dir.resolve()
     try:
         if candidate.is_absolute():
-            return candidate.resolve().relative_to(resolved_root).as_posix()
-        return (submission_dir / candidate).resolve().relative_to(resolved_root).as_posix()
+            return candidate.resolve().relative_to(root).as_posix()
+        return (submission_dir / candidate).resolve().relative_to(root).as_posix()
     except ValueError:
         return candidate.as_posix()
 
@@ -108,6 +118,52 @@ def _normalize_location(raw_loc: object) -> dict[str, int] | None:
         if isinstance(val, int):
             normalized[key] = val
     return normalized or None
+
+
+def _select_bounded_ruff_items(
+    items: list[dict[str, object]],
+    block_codes: list[str],
+    cap: int,
+) -> tuple[list[dict[str, object]], int]:
+    if len(items) <= cap:
+        return items, 0
+
+    kept_cap = max(1, cap - 1)
+    blocked_set = set(block_codes)
+    selected: list[dict[str, object]] = []
+    selected_ids: set[int] = set()
+    seen_blocked: set[str] = set()
+
+    # Keep one sample of each distinct blocked rule so POLICY_VIOLATION reporting stays complete.
+    for item in items:
+        code = str(item.get("code") or "UNKNOWN")
+        if code in blocked_set and code not in seen_blocked:
+            seen_blocked.add(code)
+            selected.append(item)
+            selected_ids.add(id(item))
+            if len(selected) >= kept_cap:
+                break
+
+    if len(selected) < kept_cap:
+        for item in items:
+            if id(item) in selected_ids:
+                continue
+            if str(item.get("code") or "UNKNOWN") in blocked_set:
+                selected.append(item)
+                selected_ids.add(id(item))
+                if len(selected) >= kept_cap:
+                    break
+
+    if len(selected) < kept_cap:
+        for item in items:
+            if id(item) in selected_ids:
+                continue
+            selected.append(item)
+            selected_ids.add(id(item))
+            if len(selected) >= kept_cap:
+                break
+
+    return selected, len(items) - len(selected)
 
 
 def run_ruff(
@@ -157,18 +213,45 @@ def run_ruff(
     if not isinstance(decoded, list):
         raise InfraToolError("Unexpected Ruff JSON payload: expected list")
 
+    dict_items = [item for item in decoded if isinstance(item, dict)]
+    selected_items, omitted = _select_bounded_ruff_items(
+        dict_items,
+        rules.block_codes,
+        MAX_REPORTED_RUFF_ISSUES,
+    )
+
+    resolved_root = submission_dir.resolve()
+    filename_cache: dict[str, str | None] = {}
     issues: list[RuffIssue] = []
-    for item in decoded:
-        if not isinstance(item, dict):
-            continue
+    for item in selected_items:
+        raw_name = item.get("filename")
+        if isinstance(raw_name, str) and raw_name:
+            if raw_name not in filename_cache:
+                filename_cache[raw_name] = _normalize_issue_filename(
+                    raw_name, submission_dir, resolved_root
+                )
+            norm_name = filename_cache[raw_name]
+        else:
+            norm_name = None
         issues.append(
             RuffIssue(
                 code=str(item.get("code") or "UNKNOWN"),
                 message=str(item.get("message") or ""),
-                filename=_normalize_issue_filename(item.get("filename"), submission_dir),
+                filename=norm_name,
                 location=_normalize_location(item.get("location")),
                 end_location=_normalize_location(item.get("end_location")),
                 penalty=rules.penalty_per_issue,
+            )
+        )
+    if omitted > 0:
+        issues.append(
+            RuffIssue(
+                code="TRUNCATED",
+                message=f"{omitted} additional Ruff issue(s) omitted",
+                filename=None,
+                location=None,
+                end_location=None,
+                penalty=omitted * rules.penalty_per_issue,
             )
         )
     return issues

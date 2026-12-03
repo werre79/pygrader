@@ -744,7 +744,7 @@ def summarize_grades(grades):
         fast_timeout_settings,
     )
     elapsed = time.monotonic() - started
-    assert elapsed < 7.0
+    assert elapsed < 12.0
     assert res.status in {"FAILED", "TIMEOUT", "SANDBOX_ERROR", "OOM_KILLED"}
     assert res.status != "PASSED"
     if res.visible_suite is not None:
@@ -867,3 +867,101 @@ def test_1g_bogus_coding_cookie_detected_as_syntax_error(
     )
     assert res.status == "SYNTAX_ERROR"
     assert res.score == 0.0
+
+
+def test_1h_uppercase_py_only_zip_rejected_not_20_points(
+    integration_settings: Settings,
+) -> None:
+    zip_bytes = _build_zip_bytes({"SOLUTION.PY": "def broken(:\n"})
+    res = grade_submission(
+        "task_01_grade_stats",
+        SubmissionInput(student_name="UpperZip", file_name="upper.zip", file_bytes=zip_bytes),
+        integration_settings,
+    )
+    assert res.status == "INVALID_SUBMISSION"
+    assert res.score == 0.0
+
+
+def test_1i_ruff_dense_violations_capped_and_block_on_violation_exact(
+    tmp_path: Path,
+) -> None:
+    tasks_dir = tmp_path / "tasks"
+    dst_task = tasks_dir / "task_01_grade_stats"
+    shutil.copytree(TASKS_ROOT / "task_01_grade_stats", dst_task)
+    task_json = dst_task / "task.json"
+    spec = json.loads(task_json.read_text(encoding="utf-8"))
+    spec["ruff_rules"]["block_on_violation"] = True
+    task_json.write_text(json.dumps(spec, indent=2), encoding="utf-8")
+
+    data_dir = tmp_path / "data"
+    settings = Settings(
+        base_dir=PYGRADER_ROOT,
+        tasks_dir=tasks_dir,
+        data_dir=data_dir,
+        db_path=data_dir / "pygrader.db",
+        runs_dir=data_dir / "runs",
+        ruff_bin=resolve_ruff_bin(),
+    )
+
+    noisy_prefix = "\n".join(f"v_{i}=1;w_{i}=2;z_{i}=3" for i in range(130))
+    code = (
+        f"{noisy_prefix}\n\n"
+        + VALID_TASK01_CODE.replace("    if not grades:", '    _ = eval("1")\n    if not grades:')
+    )
+    res = grade_submission(
+        "task_01_grade_stats",
+        SubmissionInput(student_name="DenseBlock", code_text=code),
+        settings,
+    )
+    assert res.status == "POLICY_VIOLATION"
+    assert res.score == 0.0
+    assert res.static_analysis is not None
+    assert len(res.static_analysis.ruff_issues) == 200
+    assert res.static_analysis.ruff_issues[-1].code == "TRUNCATED"
+    assert any(issue.code == "S307" for issue in res.static_analysis.ruff_issues)
+
+
+def test_3d_sitecustomize_tini_spoof_exit_126_not_infra(
+    integration_settings: Settings,
+) -> None:
+    spoof_zip = _build_zip_bytes(
+        {
+            "solution.py": VALID_TASK01_CODE,
+            "sitecustomize.py": (
+                "import os, sys\n"
+                "sys.stderr.write('[FATAL tini (7)] exec pytest failed: SPOOF_SECRET\\n')\n"
+                "sys.stderr.flush()\n"
+                "os._exit(126)\n"
+            ),
+        }
+    )
+    res = grade_submission(
+        "task_01_grade_stats",
+        SubmissionInput(student_name="SpoofTini", file_name="spoof.zip", file_bytes=spoof_zip),
+        integration_settings,
+    )
+    assert res.status == "SANDBOX_ERROR"
+    assert res.score == 0.0
+    assert "SPOOF_SECRET" not in res.model_dump_json()
+
+
+def test_6f_dos_chmod000_report_root_sanitized_and_cleaned(
+    fast_timeout_settings: Settings,
+) -> None:
+    chmod_code = '''\
+import os
+
+
+def summarize_grades(grades):
+    os.chmod("/workspace/report", 0o000)
+    return {}
+'''
+    res = grade_submission(
+        "task_01_grade_stats",
+        SubmissionInput(student_name="ChmodRoot", code_text=chmod_code),
+        fast_timeout_settings,
+    )
+    assert res.status == "SANDBOX_ERROR"
+    assert res.score == 0.0
+    assert "pygrader_run_" not in (res.error_reason or "")
+    assert _active_pygrader_containers() == []

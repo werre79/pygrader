@@ -134,7 +134,9 @@ class SubmissionStorage:
             clauses.append("status = ?")
             params.append(status)
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        params.extend([max(1, limit), max(0, offset)])
+        safe_limit = min(max(1, limit), 1000)
+        safe_offset = min(max(0, offset), 1 << 62)
+        params.extend([safe_limit, safe_offset])
         query = (
             f"SELECT report_json FROM submissions {where_sql} "
             "ORDER BY created_at DESC, rowid DESC LIMIT ? OFFSET ?"

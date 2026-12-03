@@ -174,3 +174,30 @@ def test_check_syntax_skips_py_named_directories_and_catches_bad_coding_cookie(t
     ascii_res = analyze_submission(ascii_dir, RuffRulesConfig())
     assert ascii_res.syntax_valid is False
     assert ascii_res.syntax_error is not None
+
+
+def test_check_syntax_rejects_symlink_and_ruff_caps_huge_outputs_preserving_penalty_and_blocked(
+    tmp_path,
+):
+    sym_dir = tmp_path / "sym"
+    sym_dir.mkdir()
+    target = tmp_path / "outside.py"
+    target.write_text("x = 1\n", encoding="utf-8")
+    (sym_dir / "solution.py").symlink_to(target)
+    with pytest.raises(InvalidSubmissionError):
+        check_syntax(sym_dir)
+
+    dense_dir = tmp_path / "dense"
+    dense_dir.mkdir()
+    # > 200 issues (2x E702 per line * 130 = 260) followed by trailing S307 (eval)
+    lines = [f"v_{i}=1;w_{i}=2;z_{i}=3" for i in range(130)]
+    lines.append("eval('1 + 1')")
+    (dense_dir / "solution.py").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    rules = RuffRulesConfig(penalty_per_issue=1.5)
+    issues = run_ruff(dense_dir, rules)
+    assert len(issues) == 200
+    assert issues[-1].code == "TRUNCATED"
+    assert any(issue.code == "S307" for issue in issues)
+    # 130 * 2 E702 + 1 S307 = 261 findings -> sum of penalties stays exact
+    assert sum(issue.penalty for issue in issues) == pytest.approx(261 * 1.5)

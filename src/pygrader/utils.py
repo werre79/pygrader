@@ -42,11 +42,12 @@ def validate_rel_posix_path(raw_path: str) -> PurePosixPath:
 
 
 def sanitize_display_filename(raw_name: str | None, fallback: str) -> str:
-    """Return a safe basename for display metadata, stripping directory components and surrogates."""
+    """Return a safe basename for display metadata, stripping directory components, controls, and surrogates."""
     if not raw_name or "\x00" in raw_name:
         return fallback
     candidate = PurePosixPath(raw_name.replace("\\", "/")).name
-    if not candidate or candidate in {".", ".."}:
+    candidate = "".join(ch for ch in candidate if ord(ch) >= 32 and ord(ch) != 127)
+    if not candidate.strip() or candidate in {".", ".."}:
         return fallback
     try:
         candidate.encode("utf-8")

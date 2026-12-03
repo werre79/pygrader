@@ -179,9 +179,14 @@ def _ingest_zip(
         for info in infos:
             if _is_symlink_zipinfo(info):
                 raise InvalidSubmissionError(f"Symlinks are forbidden in archive: {info.filename!r}")
-            rel = _validate_rel_posix_path(info.filename)
+            raw_member = info.filename
+            while raw_member.startswith("./"):
+                raw_member = raw_member[2:]
+            if raw_member in ("", ".") and info.is_dir():
+                continue
+            rel = _validate_rel_posix_path(raw_member)
             if (
-                rel.parts[0] == "__MACOSX"
+                "__MACOSX" in rel.parts
                 or "__pycache__" in rel.parts
                 or rel.suffix.lower() in {".pyc", ".pyo"}
             ):
@@ -215,7 +220,7 @@ def _ingest_zip(
         for info, rel in file_infos:
             payload = _read_zip_entry_bounded(zf, info, remaining)
             remaining -= len(payload)
-            if rel.suffix.lower() == ".py":
+            if rel.suffix == ".py":
                 try:
                     payload = payload.decode("utf-8-sig").encode("utf-8")
                 except UnicodeDecodeError as exc:
@@ -224,7 +229,7 @@ def _ingest_zip(
                     ) from exc
             staged.append((rel, payload))
 
-        if not any(rel.suffix.lower() == ".py" for rel, _ in staged):
+        if not any(rel.suffix == ".py" for rel, _ in staged):
             raise InvalidSubmissionError("Archive must contain at least one Python (.py) file")
 
     final_entries = _maybe_unwrap_top_dir(staged, entry_rel)
@@ -234,7 +239,7 @@ def _ingest_zip(
             written = _write_clean_file(target_dir, rel, payload)
         except OSError as exc:
             raise InvalidSubmissionError(f"Invalid archive entry path {rel}: {exc}") from exc
-        if rel.suffix.lower() == ".py":
+        if rel.suffix == ".py":
             python_files.append(written)
     python_files.sort()
     return IngestedSubmission(
