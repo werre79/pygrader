@@ -25,16 +25,17 @@ from pygrader.grader import (
     MAX_STUDENT_NAME_LENGTH,
     MAX_SUBMISSION_BYTES,
     SubmissionInput,
-    _cleanup_dir,
     _write_results_json,
     execute_grading,
     prepare_submission,
     record_invalid_submission,
+    validate_student_name,
 )
 from pygrader.models import GradingResult, SubmissionStatus, TaskSpec
 from pygrader.sandbox import check_docker_health, cleanup_orphan_containers
 from pygrader.storage import SubmissionStorage
 from pygrader.tasks import InfraConfigError, TaskNotFoundError, list_tasks, load_task
+from pygrader.utils import cleanup_tree, sanitize_utf8_text
 
 MAX_HTTP_BODY_BYTES = 3 * 1024 * 1024
 MAX_CODE_TEXT_BYTES = 512 * 1024
@@ -91,7 +92,10 @@ class MaxBodySizeMiddleware:
         raw_cl = headers.get(b"content-length")
         if raw_cl is not None:
             try:
-                content_length = int(raw_cl.decode("ascii"))
+                decoded_cl = raw_cl.decode("ascii").strip()
+                if not decoded_cl.isdigit():
+                    raise ValueError("non-digit content-length")
+                content_length = int(decoded_cl)
             except (UnicodeDecodeError, ValueError):
                 await self._send_json_error(send, 400, "Invalid Content-Length header")
                 return
@@ -120,7 +124,6 @@ class MaxBodySizeMiddleware:
             message = await receive()
             msg_type = message["type"]
             if msg_type == "http.disconnect":
-                await self.app(scope, receive, send)
                 return
             if msg_type == "http.request":
                 chunk = message.get("body", b"")
@@ -167,15 +170,6 @@ def _validate_uuid(submission_id: str) -> str:
     return str(parsed)
 
 
-def _validate_student_name(raw_name: str) -> tuple[str, str | None]:
-    clean = raw_name.strip()
-    if not clean:
-        return "anonymous", "Student name must not be empty"
-    if len(clean) > MAX_STUDENT_NAME_LENGTH:
-        return clean, f"Student name exceeds {MAX_STUDENT_NAME_LENGTH} characters"
-    return clean, None
-
-
 def _load_task_or_404(task_id: str, settings: Settings) -> TaskSpec:
     try:
         return load_task(task_id, settings.tasks_dir)
@@ -206,7 +200,7 @@ def _enqueue_grading(
     submission_dir: Path,
     settings: Settings,
     storage: SubmissionStorage,
-) -> None:
+) -> GradingResult | None:
     try:
         executor.submit(
             execute_grading,
@@ -218,19 +212,34 @@ def _enqueue_grading(
             owner="web",
         )
     except Exception as exc:  # noqa: BLE001 — guarantee failed queue dispatch leaves no orphan PENDING row
-        _cleanup_dir(submission_dir)
+        cleanup_tree(submission_dir)
         existing = storage.get_submission(submission_id)
+        err_msg = sanitize_utf8_text(f"Failed to enqueue grading task: {exc}")[:500]
         if existing is not None:
             failed = existing.model_copy(
                 update={
                     "status": "INFRA_ERROR",
                     "score": None,
                     "breakdown": None,
-                    "error_reason": f"Failed to enqueue grading task: {exc}",
+                    "error_reason": err_msg,
                 }
             )
             storage.update_result(failed)
             _write_results_json(settings.runs_dir / submission_id, failed)
+            return failed
+        return GradingResult(
+            submission_id=submission_id,
+            task_id=task.id,
+            student_name="unknown",
+            filename=task.entry_file,
+            created_at="",
+            duration_ms=0,
+            status="INFRA_ERROR",
+            error_reason=err_msg,
+            score=None,
+            max_score=round(task.weights.total, 2),
+        )
+    return None
 
 
 def create_app(
@@ -249,7 +258,7 @@ def create_app(
         if active_settings.runs_dir.is_dir():
             for staged_sub in active_settings.runs_dir.glob("*/submission"):
                 if staged_sub.is_dir():
-                    _cleanup_dir(staged_sub)
+                    cleanup_tree(staged_sub)
         cleanup_orphan_containers(active_settings.docker_bin, owner="web")
 
         owns_executor = executor is None
@@ -325,6 +334,7 @@ def create_app(
 
     @fastapi_app.post("/tasks/{task_id}/submit")
     async def submit_html(request: Request, task_id: str) -> RedirectResponse:
+        pool = _active_executor()
         task = _load_task_or_404(task_id, active_settings)
         async with request.form(max_part_size=MAX_HTTP_BODY_BYTES) as form:
             raw_student = form.get("student_name")
@@ -335,11 +345,16 @@ def create_app(
             code_text = raw_code if isinstance(raw_code, str) else ""
             upload = raw_file if isinstance(raw_file, StarletteUploadFile) else None
 
-            clean_student, name_error = _validate_student_name(student_name)
+            clean_student, name_error = validate_student_name(student_name)
             has_file = upload is not None and bool(upload.filename)
             upload_name = upload.filename if has_file and upload is not None else None
-            raw_code_bytes = code_text.encode("utf-8")
-            has_code = bool(code_text.strip())
+            has_code = bool(code_text.lstrip("\ufeff").strip())
+            code_encode_error: str | None = None
+            raw_code_bytes = b""
+            try:
+                raw_code_bytes = code_text.encode("utf-8")
+            except UnicodeEncodeError:
+                code_encode_error = "Submitted code text must be valid UTF-8"
 
             result: GradingResult
             sub_dir: Path | None = None
@@ -350,6 +365,15 @@ def create_app(
                     clean_student,
                     upload_name,
                     name_error,
+                    active_settings,
+                    storage,
+                )
+            elif code_encode_error is not None:
+                result = record_invalid_submission(
+                    task,
+                    clean_student,
+                    upload_name,
+                    code_encode_error,
                     active_settings,
                     storage,
                 )
@@ -403,7 +427,7 @@ def create_app(
 
         if sub_dir is not None:
             _enqueue_grading(
-                _active_executor(),
+                pool,
                 result.submission_id,
                 task,
                 sub_dir,
@@ -502,8 +526,9 @@ def create_app(
 
     @fastapi_app.post("/api/v1/tasks/{task_id}/submissions", status_code=202)
     def api_submit(task_id: str, payload: ApiSubmissionRequest) -> JSONResponse:
+        pool = _active_executor()
         task = _load_task_or_404(task_id, active_settings)
-        clean_student, name_error = _validate_student_name(payload.student_name)
+        clean_student, name_error = validate_student_name(payload.student_name)
         if name_error is not None:
             raise HTTPException(status_code=422, detail=name_error)
 
@@ -516,9 +541,15 @@ def create_app(
             )
 
         if payload.code_text is not None:
-            if not payload.code_text.strip():
+            if not payload.code_text.lstrip("\ufeff").strip():
                 raise HTTPException(status_code=422, detail="Submitted code text is empty")
-            if len(payload.code_text.encode("utf-8")) > MAX_CODE_TEXT_BYTES:
+            try:
+                encoded_code = payload.code_text.encode("utf-8")
+            except UnicodeEncodeError as exc:
+                raise HTTPException(
+                    status_code=422, detail="Submitted code text must be valid UTF-8"
+                ) from exc
+            if len(encoded_code) > MAX_CODE_TEXT_BYTES:
                 raise HTTPException(
                     status_code=422,
                     detail=f"Submitted code text exceeds {MAX_CODE_TEXT_BYTES} bytes limit",
@@ -555,14 +586,19 @@ def create_app(
                 detail=result.error_reason or "Failed to stage submission",
             )
 
-        _enqueue_grading(
-            _active_executor(),
+        enqueue_failed = _enqueue_grading(
+            pool,
             result.submission_id,
             task,
             sub_dir,
             active_settings,
             storage,
         )
+        if enqueue_failed is not None:
+            raise HTTPException(
+                status_code=500,
+                detail=enqueue_failed.error_reason or "Failed to enqueue grading task",
+            )
         return JSONResponse(
             status_code=202,
             content=result.model_dump(),

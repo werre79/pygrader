@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import math
 import os
 import secrets
 import shutil
@@ -27,6 +28,7 @@ from pygrader.models import (
     TestCaseResult,
     VisibleSuiteResult,
 )
+from pygrader.utils import cleanup_tree
 
 MAX_STREAM_BYTES = 64 * 1024
 MAX_JUNIT_BYTES = 1024 * 1024
@@ -266,8 +268,8 @@ def _read_regular_file_bounded(path: Path, max_bytes: int) -> bytes:
 
 
 def _check_report_dir_limits(report_dir: Path) -> str | None:
-    """Verify report directory stays free of symlinks/FIFOs and within file/byte caps."""
-    total_files = 0
+    """Verify report directory stays free of symlinks/FIFOs and within entry/byte caps."""
+    total_entries = 0
     total_bytes = 0
     walk_errors: list[str] = []
 
@@ -284,6 +286,9 @@ def _check_report_dir_limits(report_dir: Path) -> str | None:
             return walk_errors[0]
         cur_dir = Path(dirpath)
         for dname in dirnames:
+            total_entries += 1
+            if total_entries > MAX_REPORT_FILES:
+                return f"Report directory exceeded maximum of {MAX_REPORT_FILES} entries"
             try:
                 dst = os.lstat(cur_dir / dname)
             except OSError:
@@ -291,9 +296,9 @@ def _check_report_dir_limits(report_dir: Path) -> str | None:
             if stat.S_ISLNK(dst.st_mode) or not stat.S_ISDIR(dst.st_mode):
                 return "Unsafe directory or symlink in report output"
         for fname in filenames:
-            total_files += 1
-            if total_files > MAX_REPORT_FILES:
-                return f"Report directory exceeded maximum of {MAX_REPORT_FILES} files"
+            total_entries += 1
+            if total_entries > MAX_REPORT_FILES:
+                return f"Report directory exceeded maximum of {MAX_REPORT_FILES} entries"
             try:
                 fst = os.lstat(cur_dir / fname)
             except OSError:
@@ -351,8 +356,12 @@ def parse_and_verify_junit(
         tc_name = tc.attrib.get("name", "")
         tc_cls = tc.attrib.get("classname", "")
         try:
-            dur_ms = max(0, round(float(tc.attrib.get("time", "0") or 0.0) * 1000))
-        except ValueError:
+            raw_time = float(tc.attrib.get("time", "0") or 0.0)
+            if not math.isfinite(raw_time) or raw_time < 0:
+                dur_ms = 0
+            else:
+                dur_ms = min(86_400_000, round(raw_time * 1000))
+        except (ValueError, OverflowError):
             dur_ms = 0
 
         err_el = tc.find("error")
@@ -386,12 +395,17 @@ def parse_and_verify_junit(
         elif tc_name in expected_counts:
             matched_key = tc_name
         else:
+            reason = (
+                f"Unexpected test case in JUnit report: {tc_cls}::{tc_name}"
+                if include_cases
+                else "Unexpected test case in hidden JUnit report"
+            )
             return (
                 "SANDBOX_ERROR",
                 0,
                 total_expected,
                 [],
-                f"Unexpected test case in JUnit report: {tc_cls}::{tc_name}",
+                reason,
             )
 
         seen_counts[matched_key] += 1
@@ -558,24 +572,7 @@ def _kill_container(docker_bin: str, container_name: str) -> None:
 
 def _cleanup_temp_dir(path: Path, docker_bin: str, image: str) -> None:
     """Remove temporary sandbox directory, recovering chmod 000 entries via helper container if needed."""
-    if not path.exists():
-        return
-
-    def _on_exc(func: object, target: str, exc: BaseException) -> None:
-        if isinstance(exc, PermissionError):
-            try:
-                os.chmod(target, 0o700)
-            except OSError:
-                pass
-
-    for _ in range(4):
-        try:
-            shutil.rmtree(path, onexc=_on_exc)
-        except OSError:
-            pass
-        if not path.exists():
-            return
-
+    cleanup_tree(path, fallback_ignore_errors=False)
     if path.exists():
         report_dir = path / "report"
         if report_dir.exists():
@@ -585,9 +582,13 @@ def _cleanup_temp_dir(path: Path, docker_bin: str, image: str) -> None:
                         docker_bin,
                         "run",
                         "--rm",
+                        "--pull=never",
+                        "--log-driver=none",
+                        "--network=none",
+                        "--cap-drop=ALL",
+                        "--security-opt=no-new-privileges:true",
                         "--user",
                         "1000:1000",
-                        "--network=none",
                         "-v",
                         f"{report_dir}:/workspace/report:rw",
                         image,
@@ -603,23 +604,55 @@ def _cleanup_temp_dir(path: Path, docker_bin: str, image: str) -> None:
                 )
             except (OSError, subprocess.TimeoutExpired):
                 pass
-        shutil.rmtree(path, onexc=_on_exc)
-        if path.exists():
-            shutil.rmtree(path, ignore_errors=True)
+        cleanup_tree(path, fallback_ignore_errors=True, retries=1)
 
 
-def _inspect_oom_killed(docker_bin: str, container_name: str) -> bool:
+@dataclass(slots=True)
+class _ContainerState:
+    oom_killed: bool = False
+    inspect_ok: bool = False
+    has_state_details: bool = False
+    status: str = ""
+    error: str = ""
+    started_at: str = ""
+
+
+def _inspect_container_state(docker_bin: str, container_name: str) -> _ContainerState:
     try:
         proc = subprocess.run(
-            [docker_bin, "inspect", "-f", "{{.State.OOMKilled}}", container_name],
+            [
+                docker_bin,
+                "inspect",
+                "-f",
+                "{{.State.OOMKilled}}|{{.State.Status}}|{{.State.Error}}|{{.State.StartedAt}}",
+                container_name,
+            ],
             capture_output=True,
             text=True,
             timeout=5,
             check=False,
         )
     except (OSError, subprocess.TimeoutExpired):
-        return False
-    return proc.returncode == 0 and proc.stdout.strip().lower() == "true"
+        return _ContainerState()
+    if proc.returncode != 0:
+        return _ContainerState()
+    raw = proc.stdout.strip()
+    parts = raw.split("|", 3)
+    if len(parts) == 4:
+        oom_raw, status, err, started_at = parts
+        return _ContainerState(
+            oom_killed=oom_raw.strip().lower() == "true",
+            inspect_ok=True,
+            has_state_details=True,
+            status=status.strip().lower(),
+            error=err.strip(),
+            started_at=started_at.strip(),
+        )
+    return _ContainerState(
+        oom_killed=raw.lower() == "true",
+        inspect_ok=True,
+        has_state_details=False,
+    )
 
 
 def _force_remove_container(docker_bin: str, container_name: str) -> None:
@@ -633,6 +666,110 @@ def _force_remove_container(docker_bin: str, container_name: str) -> None:
         )
     except (OSError, subprocess.TimeoutExpired):
         pass
+
+
+@dataclass(slots=True)
+class _ContainerExecution:
+    returncode: int | None
+    timed_out: bool
+    watchdog_err: str | None
+    container_state: _ContainerState
+    stdout_bytes: bytes
+    stderr_bytes: bytes
+
+
+def _run_container_with_watchdog(
+    cmd: list[str],
+    *,
+    docker_bin: str,
+    container_name: str,
+    report_dir: Path,
+    timeout_s: int,
+) -> _ContainerExecution | str:
+    """Spawn Docker container, stream-drain outputs, and enforce wall/report-dir limits."""
+    stdout_buf = bytearray()
+    stderr_buf = bytearray()
+    timed_out = False
+    watchdog_err: str | None = None
+    container_state = _ContainerState()
+    returncode: int | None = None
+
+    try:
+        try:
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        except OSError as exc:
+            return f"Failed to invoke Docker: {exc}"
+
+        t_out = threading.Thread(
+            target=_drain_stream_bounded,
+            args=(proc.stdout, stdout_buf, MAX_STREAM_BYTES),
+            daemon=True,
+        )
+        t_err = threading.Thread(
+            target=_drain_stream_bounded,
+            args=(proc.stderr, stderr_buf, MAX_STREAM_BYTES),
+            daemon=True,
+        )
+        t_out.start()
+        t_err.start()
+
+        # Allow +2.0 s beyond task timeout_s for Docker container startup/teardown overhead.
+        deadline = time.monotonic() + timeout_s + 2.0
+        while proc.poll() is None:
+            watchdog_err = _check_report_dir_limits(report_dir)
+            if watchdog_err is not None:
+                _kill_container(docker_bin, container_name)
+                break
+            if time.monotonic() >= deadline:
+                timed_out = True
+                _kill_container(docker_bin, container_name)
+                break
+            time.sleep(0.2)
+
+        try:
+            returncode = proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            returncode = proc.wait(timeout=5)
+
+        t_out.join(timeout=2)
+        t_err.join(timeout=2)
+
+        if watchdog_err is None and not timed_out:
+            # Inspect cgroup/runtime state before rm -f deletes container metadata (hence no --rm).
+            container_state = _inspect_container_state(docker_bin, container_name)
+    finally:
+        _force_remove_container(docker_bin, container_name)
+
+    return _ContainerExecution(
+        returncode=returncode,
+        timed_out=timed_out,
+        watchdog_err=watchdog_err,
+        container_state=container_state,
+        stdout_bytes=bytes(stdout_buf),
+        stderr_bytes=bytes(stderr_buf),
+    )
+
+
+def _is_runtime_infra_failure(
+    execution: _ContainerExecution,
+    stderr_text: str,
+) -> bool:
+    """Distinguish container startup/exec failure from student os._exit(125/126/127)."""
+    state = execution.container_state
+    if not state.inspect_ok:
+        return True
+    if state.has_state_details and (
+        state.status != "exited"
+        or bool(state.error)
+        or state.started_at.startswith("0001-01-01")
+    ):
+        return True
+    return (
+        execution.returncode in (126, 127)
+        and not execution.stdout_bytes
+        and stderr_text.lstrip().startswith("[FATAL tini (")
+    )
 
 
 def run_sandboxed_pytest(
@@ -683,70 +820,22 @@ def run_sandboxed_pytest(
             report_dir,
         )
 
-        stdout_buf = bytearray()
-        stderr_buf = bytearray()
-        timed_out = False
-        oom_killed = False
-        watchdog_err: str | None = None
-
-        try:
-            try:
-                proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-            except OSError as exc:
-                return (
-                    _build_suite_result(
-                        "INFRA_ERROR",
-                        elapsed_ms(),
-                        0,
-                        total_expected,
-                        [],
-                        include_cases=include_cases,
-                    ),
-                    f"Failed to invoke Docker: {exc}",
-                )
-
-            t_out = threading.Thread(
-                target=_drain_stream_bounded,
-                args=(proc.stdout, stdout_buf, MAX_STREAM_BYTES),
-                daemon=True,
+        outcome = _run_container_with_watchdog(
+            cmd,
+            docker_bin=docker_bin,
+            container_name=container_name,
+            report_dir=report_dir,
+            timeout_s=limits.timeout_s,
+        )
+        if isinstance(outcome, str):
+            return (
+                _build_suite_result(
+                    "INFRA_ERROR", elapsed_ms(), 0, total_expected, [], include_cases=include_cases
+                ),
+                outcome,
             )
-            t_err = threading.Thread(
-                target=_drain_stream_bounded,
-                args=(proc.stderr, stderr_buf, MAX_STREAM_BYTES),
-                daemon=True,
-            )
-            t_out.start()
-            t_err.start()
 
-            # Allow +2.0 s beyond task timeout_s for Docker container startup/teardown overhead.
-            deadline = time.monotonic() + limits.timeout_s + 2.0
-            while proc.poll() is None:
-                watchdog_err = _check_report_dir_limits(report_dir)
-                if watchdog_err is not None:
-                    _kill_container(docker_bin, container_name)
-                    break
-                if time.monotonic() >= deadline:
-                    timed_out = True
-                    _kill_container(docker_bin, container_name)
-                    break
-                time.sleep(0.2)
-
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait(timeout=5)
-
-            t_out.join(timeout=2)
-            t_err.join(timeout=2)
-
-            if watchdog_err is None and not timed_out:
-                # Inspect cgroup State.OOMKilled before rm -f deletes container metadata (hence no --rm).
-                oom_killed = _inspect_oom_killed(docker_bin, container_name)
-        finally:
-            _force_remove_container(docker_bin, container_name)
-
-        if watchdog_err is not None:
+        if outcome.watchdog_err is not None:
             return (
                 _build_suite_result(
                     "SANDBOX_ERROR",
@@ -756,18 +845,13 @@ def run_sandboxed_pytest(
                     [],
                     include_cases=include_cases,
                 ),
-                watchdog_err,
+                outcome.watchdog_err,
             )
 
-        if timed_out:
+        if outcome.timed_out:
             return (
                 _build_suite_result(
-                    "TIMEOUT",
-                    elapsed_ms(),
-                    0,
-                    total_expected,
-                    [],
-                    include_cases=include_cases,
+                    "TIMEOUT", elapsed_ms(), 0, total_expected, [], include_cases=include_cases
                 ),
                 f"Execution timed out after {limits.timeout_s}s",
             )
@@ -786,7 +870,7 @@ def run_sandboxed_pytest(
                 dir_err,
             )
 
-        if oom_killed:
+        if outcome.container_state.oom_killed:
             return (
                 _build_suite_result(
                     "OOM_KILLED",
@@ -800,18 +884,40 @@ def run_sandboxed_pytest(
             )
 
         junit_path = report_dir / "junit.xml"
-        if not junit_path.exists() and proc.returncode in (125, 126, 127):
-            err_tail = bytes(stderr_buf).decode("utf-8", errors="replace").strip()[:400]
+        if not junit_path.exists() and outcome.returncode in (125, 126, 127):
+            stderr_text = outcome.stderr_bytes.decode("utf-8", errors="replace").strip()[:400]
+            if _is_runtime_infra_failure(outcome, stderr_text):
+                infra_msg = (
+                    stderr_text
+                    if (
+                        include_cases
+                        or not outcome.container_state.inspect_ok
+                        or stderr_text.lstrip().startswith(("docker:", "[FATAL tini ("))
+                    )
+                    else ""
+                )
+                return (
+                    _build_suite_result(
+                        "INFRA_ERROR",
+                        elapsed_ms(),
+                        0,
+                        total_expected,
+                        [],
+                        include_cases=include_cases,
+                    ),
+                    infra_msg
+                    or f"Docker runtime failed to execute container (exit {outcome.returncode})",
+                )
             return (
                 _build_suite_result(
-                    "INFRA_ERROR",
+                    "SANDBOX_ERROR",
                     elapsed_ms(),
                     0,
                     total_expected,
                     [],
                     include_cases=include_cases,
                 ),
-                err_tail or f"Docker runtime failed to execute container (exit {proc.returncode})",
+                f"Execution aborted abnormally without JUnit report (exit {outcome.returncode})",
             )
 
         verdict, passed, total, cases, reason = parse_and_verify_junit(

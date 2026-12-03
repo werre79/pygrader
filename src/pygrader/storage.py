@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import contextlib
-import shutil
 import sqlite3
 from pathlib import Path
 
 from pygrader.models import GradingResult
+from pygrader.utils import cleanup_tree
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS submissions (
@@ -40,11 +40,15 @@ class SubmissionStorage:
     def _connect(self, *, enable_wal: bool = False) -> sqlite3.Connection:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(self.db_path, timeout=5.0)
-        conn.row_factory = sqlite3.Row
-        if enable_wal:
-            conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute("PRAGMA synchronous=NORMAL;")
-        conn.execute("PRAGMA busy_timeout=5000;")
+        try:
+            conn.row_factory = sqlite3.Row
+            if enable_wal:
+                conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA synchronous=NORMAL;")
+            conn.execute("PRAGMA busy_timeout=5000;")
+        except Exception:
+            conn.close()
+            raise
         return conn
 
     def init_db(self) -> None:
@@ -175,5 +179,5 @@ class SubmissionStorage:
                 )
                 sub_dir = run_dir / "submission"
                 if sub_dir.exists():
-                    shutil.rmtree(sub_dir, ignore_errors=True)
+                    cleanup_tree(sub_dir)
         return len(recovered_records)

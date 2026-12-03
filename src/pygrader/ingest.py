@@ -10,6 +10,8 @@ import zlib
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
+from pygrader.utils import sanitize_display_filename, validate_rel_posix_path
+
 _CHUNK_SIZE = 64 * 1024
 _READABLE_FILE_MODE = 0o644
 _TRAVERSABLE_DIR_MODE = 0o755
@@ -30,20 +32,10 @@ class IngestedSubmission:
 
 def _validate_rel_posix_path(raw_path: str) -> PurePosixPath:
     """Validate an archive or entry relative POSIX path and reject traversal attempts."""
-    if not raw_path or "\x00" in raw_path or "\\" in raw_path or raw_path.startswith("/"):
-        raise InvalidSubmissionError(f"Unsafe submission path: {raw_path!r}")
-    parts = raw_path.split("/")
-    cleaned_parts: list[str] = []
-    for idx, part in enumerate(parts):
-        if part == "" and idx == len(parts) - 1:
-            # Trailing slash marks a directory entry in zip archives.
-            continue
-        if part in ("", ".", "..") or ":" in part:
-            raise InvalidSubmissionError(f"Unsafe submission path segment in {raw_path!r}")
-        cleaned_parts.append(part)
-    if not cleaned_parts:
-        raise InvalidSubmissionError(f"Empty submission path: {raw_path!r}")
-    return PurePosixPath(*cleaned_parts)
+    try:
+        return validate_rel_posix_path(raw_path)
+    except ValueError as exc:
+        raise InvalidSubmissionError(str(exc)) from exc
 
 
 def _is_symlink_zipinfo(info: zipfile.ZipInfo) -> bool:
@@ -124,9 +116,9 @@ def _ingest_code_text(
     code_text: str,
     max_submission_bytes: int,
 ) -> IngestedSubmission:
-    if not code_text.strip():
-        raise InvalidSubmissionError("Submitted code text is empty")
     normalized = code_text.lstrip("\ufeff")
+    if not normalized.strip():
+        raise InvalidSubmissionError("Submitted code text is empty")
     try:
         raw = normalized.encode("utf-8")
     except UnicodeEncodeError as exc:
@@ -153,6 +145,8 @@ def _ingest_single_py(
         decoded = file_bytes.decode("utf-8-sig")
     except UnicodeDecodeError as exc:
         raise InvalidSubmissionError("Uploaded .py file must be valid UTF-8") from exc
+    if not decoded.strip():
+        raise InvalidSubmissionError("Uploaded .py file is empty")
     dest = _write_clean_file(target_dir, entry_rel, decoded.encode("utf-8"))
     return IngestedSubmission(
         submission_dir=target_dir,
@@ -186,7 +180,11 @@ def _ingest_zip(
             if _is_symlink_zipinfo(info):
                 raise InvalidSubmissionError(f"Symlinks are forbidden in archive: {info.filename!r}")
             rel = _validate_rel_posix_path(info.filename)
-            if rel.parts[0] == "__MACOSX":
+            if (
+                rel.parts[0] == "__MACOSX"
+                or "__pycache__" in rel.parts
+                or rel.suffix.lower() in {".pyc", ".pyo"}
+            ):
                 continue
             if info.is_dir():
                 if rel in seen_files:
@@ -276,8 +274,8 @@ def ingest_submission(
     if not file_name or "\x00" in file_name:
         raise InvalidSubmissionError("Uploaded file must include a valid filename")
 
-    safe_name = PurePosixPath(file_name.replace("\\", "/")).name
-    if not safe_name or safe_name in (".", ".."):
+    safe_name = sanitize_display_filename(file_name, "")
+    if not safe_name:
         raise InvalidSubmissionError("Uploaded file must include a valid filename")
     suffix = PurePosixPath(safe_name).suffix.lower()
     if suffix == ".py":

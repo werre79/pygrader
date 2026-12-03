@@ -80,7 +80,7 @@
 
   <nav class="pagination" aria-label="Пагінація історії">
     {% if prev_offset is not none %}
-    <a class="btn btn-secondary" href="/submissions?task_id={{ selected_task_id }}&status={{ selected_status }}&limit={{ limit }}&offset={{ prev_offset }}">Попередня</a>
+    <a class="btn btn-secondary" href="/submissions?task_id={{ selected_task_id | urlencode }}&status={{ selected_status | urlencode }}&limit={{ limit }}&offset={{ prev_offset }}">Попередня</a>
     {% else %}
     <span class="btn btn-disabled" aria-disabled="true">Попередня</span>
     {% endif %}
@@ -88,7 +88,7 @@
     <span class="muted">Зміщення: {{ offset }} · на сторінці: {{ submissions | length }}</span>
 
     {% if next_offset is not none %}
-    <a class="btn btn-secondary" href="/submissions?task_id={{ selected_task_id }}&status={{ selected_status }}&limit={{ limit }}&offset={{ next_offset }}">Наступна</a>
+    <a class="btn btn-secondary" href="/submissions?task_id={{ selected_task_id | urlencode }}&status={{ selected_status | urlencode }}&limit={{ limit }}&offset={{ next_offset }}">Наступна</a>
     {% else %}
     <span class="btn btn-disabled" aria-disabled="true">Наступна</span>
     {% endif %}

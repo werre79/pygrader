@@ -652,3 +652,23 @@ def test_visible_and_hidden_sandbox_errors_strip_host_paths(
     assert str(settings.runs_dir) not in res_vis.error_reason
     assert tmp_root not in res_vis.error_reason
 
+
+def test_bad_task_entry_file_raises_infra_config_error_not_invalid_submission(
+    tmp_path: Path,
+) -> None:
+    from pygrader import grader
+    from pygrader.tasks import InfraConfigError
+
+    settings = _make_settings(tmp_path)
+    task_json_path = settings.tasks_dir / "task_01_grade_stats" / "task.json"
+    task_data = json.loads(task_json_path.read_text(encoding="utf-8"))
+    task_data["entry_file"] = "../evil.py"
+    task_json_path.write_text(json.dumps(task_data), encoding="utf-8")
+
+    with pytest.raises(InfraConfigError):
+        grader.grade_submission(
+            "task_01_grade_stats",
+            grader.SubmissionInput(student_name="Student", code_text=_valid_solution_code()),
+            settings,
+        )
+

@@ -427,8 +427,14 @@ def test_live_watchdog_kills_active_run_and_recovers_chmod000(tmp_path, monkeypa
             self.mode = mode
             self.returncode: int | None = None
             self._polls = 0
-            self.stdout = io.BytesIO(b"A" * (260 * 1024))
-            self.stderr = io.BytesIO(b"")
+            if mode in ("exit_126", "exit_127"):
+                self.stdout = io.BytesIO(b"")
+                self.stderr = io.BytesIO(
+                    b"[FATAL tini (7)] exec pytest failed: No such file or directory\n"
+                )
+            else:
+                self.stdout = io.BytesIO(b"A" * (260 * 1024))
+                self.stderr = io.BytesIO(b"")
 
         def poll(self):
             self._polls += 1
@@ -612,7 +618,135 @@ def test_cleanup_dir_uses_docker_fallback_when_host_chmod_fails(tmp_path, monkey
     sandbox_mod._cleanup_temp_dir(locked, "docker", "pygrader-cs1:latest")
     assert not locked.exists()
     assert any(
-        cmd[:3] == ["docker", "run", "--rm"] and "1000:1000" in cmd and "chmod" in cmd
+        cmd[:3] == ["docker", "run", "--rm"]
+        and "--pull=never" in cmd
+        and "--log-driver=none" in cmd
+        and "1000:1000" in cmd
+        and "chmod" in cmd
         for cmd in docker_cmds
     )
+
+
+def test_student_os_exit_125_126_127_junit_inf_time_hidden_privacy_and_dir_flood(
+    tmp_path, monkeypatch
+):
+    # 1) Empty directory flood (> MAX_REPORT_FILES) must fail report dir limits
+    flood_dir = tmp_path / "dir_flood"
+    flood_dir.mkdir()
+    for i in range(101):
+        (flood_dir / f"empty_dir_{i}").mkdir()
+    dir_err = sandbox_mod._check_report_dir_limits(flood_dir)
+    assert dir_err is not None
+
+    # 2) time="inf" / "nan" / "1e400" must not raise OverflowError
+    canary = "test_canary_deadbeef"
+    inf_xml = tmp_path / "inf.xml"
+    inf_xml.write_text(
+        "<testsuite>"
+        '<testcase classname="test_vis" name="test_one" time="inf" />'
+        '<testcase classname="test_vis" name="test_two" time="nan" />'
+        '<testcase classname="test_vis" name="test_three" time="1e400" />'
+        f'<testcase classname="z" name="{canary}" time="0.001" />'
+        "</testsuite>",
+        encoding="utf-8",
+    )
+    v, passed, total, cases, reason = parse_and_verify_junit(
+        inf_xml, ["test_one", "test_two", "test_three"], canary, include_cases=True
+    )
+    assert v == "OK" and reason is None
+    assert (passed, total) == (3, 3)
+    assert [c.duration_ms for c in cases] == [0, 0, 0]
+
+    # 3) Hidden suite must not leak unexpected testcase names in reason
+    hidden_unexpected = tmp_path / "hidden_unexpected.xml"
+    hidden_unexpected.write_text(
+        "<testsuite>"
+        '<testcase classname="test_hidden" name="secret_case_name" time="0.001" />'
+        f'<testcase classname="z" name="{canary}" time="0.001" />'
+        "</testsuite>",
+        encoding="utf-8",
+    )
+    v_hid, _, _, _, r_hid = parse_and_verify_junit(
+        hidden_unexpected, ["test_one"], canary, include_cases=False
+    )
+    assert v_hid == "SANDBOX_ERROR"
+    assert r_hid is not None
+    assert "secret_case_name" not in r_hid
+    assert "test_hidden" not in r_hid
+
+    # 4) Student os._exit(125/126/127) vs real Docker runtime 125/126/127 failure
+    sub_dir = tmp_path / "sub"
+    sub_dir.mkdir()
+    (sub_dir / "solution.py").write_text("x = 1\n", encoding="utf-8")
+    tests_dir = tmp_path / "tests"
+    _write_test(tests_dir, "test_vis.py", "def test_ok():\n    assert True\n")
+
+    scenario = {"kind": "student_126"}
+
+    class _MockExitProc:
+        def __init__(self, rc: int, out: bytes, err: bytes) -> None:
+            self.returncode = rc
+            self.stdout = io.BytesIO(out)
+            self.stderr = io.BytesIO(err)
+
+        def poll(self):
+            return self.returncode
+
+        def wait(self, timeout=None):
+            return self.returncode
+
+        def kill(self):
+            pass
+
+    def fake_popen(cmd, **kwargs):
+        kind = scenario["kind"]
+        if kind == "student_125":
+            return _MockExitProc(125, b"=== test session starts ===\n", b"LEAK_SECRET\n")
+        if kind == "student_126":
+            return _MockExitProc(126, b"=== test session starts ===\n", b"LEAK_SECRET\n")
+        if kind == "student_127":
+            return _MockExitProc(127, b"=== test session starts ===\n", b"LEAK_SECRET\n")
+        if kind == "docker_125":
+            return _MockExitProc(125, b"", b"docker: Error response from daemon: No such image\n")
+        return _MockExitProc(127, b"", b"docker: OCI runtime create failed\n")
+
+    def fake_run(cmd, **kwargs):
+        if len(cmd) >= 2 and cmd[1] == "inspect":
+            kind = scenario["kind"]
+            if kind in ("student_125", "student_126", "student_127"):
+                return subprocess.CompletedProcess(
+                    args=cmd,
+                    returncode=0,
+                    stdout="false|exited||2026-12-03T21:00:00Z\n",
+                    stderr="",
+                )
+            if kind == "docker_125":
+                return subprocess.CompletedProcess(
+                    args=cmd, returncode=1, stdout="", stderr="No such object"
+                )
+            return subprocess.CompletedProcess(
+                args=cmd,
+                returncode=0,
+                stdout="false|created|exec pytest failed|0001-01-01T00:00:00Z\n",
+                stderr="",
+            )
+        return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(sandbox_mod.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(sandbox_mod.subprocess, "run", fake_run)
+
+    for code_kind in ("student_125", "student_126", "student_127"):
+        scenario["kind"] = code_kind
+        res, err = run_sandboxed_pytest(
+            sub_dir, tests_dir, TaskLimits(), "pygrader-cs1:latest", include_cases=False
+        )
+        assert res.verdict == "SANDBOX_ERROR"
+        assert err is not None and "LEAK_SECRET" not in err
+
+    for infra_kind in ("docker_125", "docker_127"):
+        scenario["kind"] = infra_kind
+        res, err = run_sandboxed_pytest(
+            sub_dir, tests_dir, TaskLimits(), "pygrader-cs1:latest", include_cases=True
+        )
+        assert res.verdict == "INFRA_ERROR"
 

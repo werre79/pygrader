@@ -537,3 +537,150 @@ def test_lifespan_and_enqueue_failure_clean_staged_submission_dirs_and_write_res
         assert not (settings.runs_dir / sub_id / "submission").exists()
         assert (settings.runs_dir / sub_id / "results.json").is_file()
 
+        # 3) API submit must NOT return stale 202 PENDING on enqueue failure
+        api_err = client.post(
+            "/api/v1/tasks/task_01_grade_stats/submissions",
+            json={"student_name": "FailedQueueApi", "code_text": "x = 1\n"},
+        )
+        assert api_err.status_code == 500
+        assert not any(
+            sub.student_name == "FailedQueueApi" and sub.status == "PENDING"
+            for sub in storage.list_submissions(limit=50)
+        )
+
+
+def test_web_edge_cases_disconnect_executor_none_surrogates_bom_and_urlencode(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    import json
+
+    settings = _make_settings(tmp_path)
+    monkeypatch.setattr("pygrader.web.app.cleanup_orphan_containers", lambda *_a, **_kw: 0)
+    monkeypatch.setattr(
+        "pygrader.web.app.check_docker_health",
+        lambda _bin, _img: DockerHealth(available=True, image_present=True, cgroup_version="2"),
+    )
+
+    # 1) MaxBodySizeMiddleware must NOT invoke downstream app on http.disconnect
+    downstream_called = False
+
+    async def dummy_app(scope, receive, send):
+        nonlocal downstream_called
+        downstream_called = True
+
+    mw = MaxBodySizeMiddleware(dummy_app, max_bytes=1024)
+    events = iter(
+        [
+            {"type": "http.request", "body": b"partial", "more_body": True},
+            {"type": "http.disconnect"},
+        ]
+    )
+    sent: list[dict[str, Any]] = []
+
+    async def fake_receive():
+        return next(events)
+
+    async def fake_send(msg):
+        sent.append(msg)
+
+    asyncio.run(
+        mw(
+            {"type": "http", "method": "POST", "headers": []},
+            fake_receive,
+            fake_send,
+        )
+    )
+    assert downstream_called is False
+    assert sent == []
+
+    # 2) Negative Content-Length rejected with 400
+    sent.clear()
+    asyncio.run(
+        mw(
+            {"type": "http", "method": "POST", "headers": [(b"content-length", b"-5")]},
+            fake_receive,
+            fake_send,
+        )
+    )
+    assert sent and sent[0]["status"] == 400
+
+    # 3) Uninitialized executor -> 503 BEFORE creating DB row or staging files
+    app_no_exec = create_app(settings=settings, executor=_DeferredExecutor())
+    storage = SubmissionStorage(settings.db_path)
+    with TestClient(app_no_exec) as client:
+        app_no_exec.state.executor = None
+        r_html = client.post(
+            "/tasks/task_01_grade_stats/submit",
+            data={"student_name": "NoExec", "code_text": "x = 1\n"},
+            follow_redirects=False,
+        )
+        assert r_html.status_code == 503
+        r_api = client.post(
+            "/api/v1/tasks/task_01_grade_stats/submissions",
+            json={"student_name": "NoExec", "code_text": "x = 1\n"},
+        )
+        assert r_api.status_code == 503
+        assert storage.list_submissions() == []
+        assert not settings.runs_dir.exists() or list(settings.runs_dir.iterdir()) == []
+
+    # 4) BOM-only code_text, lone surrogates, XSS escaping, and URL-encoded pagination
+    app = create_app(settings=settings, executor=_DeferredExecutor())
+    with TestClient(app) as client:
+        bom_api = client.post(
+            "/api/v1/tasks/task_01_grade_stats/submissions",
+            json={"student_name": "BomApi", "code_text": "\ufeff   "},
+        )
+        assert bom_api.status_code == 422
+
+        surr_api = client.post(
+            "/api/v1/tasks/task_01_grade_stats/submissions",
+            content=json.dumps({"student_name": "Surr", "code_text": "x='\ud800'"}).encode(
+                "utf-8"
+            ),
+            headers={"Content-Type": "application/json"},
+        )
+        assert surr_api.status_code == 422
+
+        surr_name_api = client.post(
+            "/api/v1/tasks/task_01_grade_stats/submissions",
+            content=json.dumps({"student_name": "Bad\ud800Name", "code_text": "x=1"}).encode(
+                "utf-8"
+            ),
+            headers={"Content-Type": "application/json"},
+        )
+        assert surr_name_api.status_code == 422
+
+        bom_html = client.post(
+            "/tasks/task_01_grade_stats/submit",
+            data={"student_name": "<script>alert(1)</script>", "code_text": "\ufeff  \n"},
+            follow_redirects=False,
+        )
+        assert bom_html.status_code == 303
+        bom_page = client.get(bom_html.headers["location"])
+        assert "INVALID_SUBMISSION" in bom_page.text
+        assert "<script>alert(1)</script>" not in bom_page.text
+        assert "&lt;script&gt;alert(1)&lt;/script&gt;" in bom_page.text
+
+        # Seed two rows to inspect pagination links for URL encoding
+        _seed_result(
+            storage,
+            "dddd4444-4444-4444-8444-444444444444",
+            task_id="a&b",
+            status="PASSED",
+            score=100.0,
+            created_at="2026-12-03T13:00:00+02:00",
+        )
+        _seed_result(
+            storage,
+            "eeee5555-5555-4555-8555-555555555555",
+            task_id="a&b",
+            status="PASSED",
+            score=90.0,
+            created_at="2026-12-03T14:00:00+02:00",
+        )
+        hist = client.get("/submissions?task_id=a%26b&status=PASSED&limit=1&offset=0")
+        assert hist.status_code == 200
+        assert "task_id=a%26b" in hist.text
+

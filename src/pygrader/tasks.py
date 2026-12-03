@@ -2,14 +2,12 @@
 
 from __future__ import annotations
 
-import re
 from pathlib import Path
 
 from pydantic import ValidationError
 
 from pygrader.models import TaskSpec
-
-_SAFE_TASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
+from pygrader.utils import SAFE_TASK_ID_RE
 
 
 class TaskNotFoundError(Exception):
@@ -21,7 +19,7 @@ class InfraConfigError(Exception):
 
 
 def _resolve_task_dir(task_id: str, tasks_dir: Path) -> Path:
-    if not _SAFE_TASK_ID_RE.match(task_id):
+    if not SAFE_TASK_ID_RE.match(task_id):
         raise TaskNotFoundError(f"Unknown task: {task_id}")
     base = tasks_dir.resolve()
     candidate = (base / task_id).resolve()

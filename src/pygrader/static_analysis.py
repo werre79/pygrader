@@ -25,22 +25,27 @@ class InfraToolError(Exception):
 def check_syntax(submission_dir: Path) -> SyntaxErrorInfo | None:
     """Parse every Python file under submission_dir using host AST without executing code."""
     for py_file in sorted(submission_dir.rglob("*.py")):
+        if not py_file.is_file():
+            continue
         rel = py_file.relative_to(submission_dir).as_posix()
         try:
             raw_bytes = py_file.read_bytes()
-            source = raw_bytes.decode("utf-8-sig")
+            raw_bytes.decode("utf-8-sig")
         except UnicodeDecodeError as exc:
             raise InvalidSubmissionError(f"File {rel} is not valid UTF-8: {exc}") from exc
         except OSError as exc:
             raise InvalidSubmissionError(f"Failed to read {rel}: {exc}") from exc
 
         try:
-            ast.parse(source, filename=rel)
+            # Parse raw bytes so PEP 263 coding-cookie mismatches match Python's runtime compiler.
+            ast.parse(raw_bytes, filename=rel)
         except SyntaxError as exc:
+            line = exc.lineno if exc.lineno and exc.lineno > 0 else None
+            offset = exc.offset if exc.offset and exc.offset > 0 else None
             return SyntaxErrorInfo(
                 filename=rel,
-                line=exc.lineno,
-                offset=exc.offset,
+                line=line,
+                offset=offset,
                 message=exc.msg or str(exc),
             )
         except (RecursionError, MemoryError) as exc:

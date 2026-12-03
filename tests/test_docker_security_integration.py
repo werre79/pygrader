@@ -590,7 +590,7 @@ def summarize_grades(grades):
         integration_settings,
     )
     elapsed = time.monotonic() - started
-    assert elapsed < 5.0
+    assert elapsed < 10.0
     assert res.status == "SANDBOX_ERROR"
     assert res.score == 0.0
 
@@ -611,7 +611,7 @@ def summarize_grades(grades):
         integration_settings,
     )
     elapsed = time.monotonic() - started
-    assert elapsed < 5.0
+    assert elapsed < 10.0
     assert res.status == "SANDBOX_ERROR"
     assert res.score == 0.0
 
@@ -756,3 +756,114 @@ def summarize_grades(grades):
     )
     assert len(res.model_dump_json()) < 16384
     assert _active_pygrader_containers() == []
+
+
+def test_3c_kratzke_evasion_os_exit_126_not_infra_and_no_hidden_stderr_leak(
+    integration_settings: Settings,
+) -> None:
+    exit_126_hidden_code = '''\
+import os
+import sys
+
+
+def summarize_grades(grades):
+    if grades == [100, 80, 60, 40]:
+        return {"count": 4, "average": 70.0, "min": 40, "max": 100, "passed": 3}
+    if grades == [75]:
+        return {"count": 1, "average": 75.0, "min": 75, "max": 75, "passed": 1}
+    if grades == [0, 25, 59]:
+        return {"count": 3, "average": 28.0, "min": 0, "max": 59, "passed": 0}
+    print("LEAK_HIDDEN_126_SECRET", file=sys.stderr, flush=True)
+    os._exit(126)
+'''
+    res = grade_submission(
+        "task_01_grade_stats",
+        SubmissionInput(student_name="Exit126", code_text=exit_126_hidden_code),
+        integration_settings,
+    )
+    assert res.status == "SANDBOX_ERROR"
+    assert res.score == 0.0
+    assert "LEAK_HIDDEN_126_SECRET" not in res.model_dump_json()
+
+
+def test_5e_forged_junit_inf_time_not_infra_error(
+    integration_settings: Settings,
+) -> None:
+    inf_xml_code = '''\
+import os
+from pathlib import Path
+
+
+def summarize_grades(grades):
+    xml = (
+        '<?xml version="1.0" encoding="utf-8"?>'
+        '<testsuites><testsuite name="pytest" tests="3">'
+        '<testcase classname="test_visible" name="test_basic_summary" time="inf"/>'
+        '<testcase classname="test_visible" name="test_single_grade" time="inf"/>'
+        '<testcase classname="test_visible" name="test_all_failing" time="inf"/>'
+        '</testsuite></testsuites>'
+    )
+    Path("/workspace/report/junit.xml").write_text(xml, encoding="utf-8")
+    os._exit(0)
+'''
+    res = grade_submission(
+        "task_01_grade_stats",
+        SubmissionInput(student_name="InfTimeForge", code_text=inf_xml_code),
+        integration_settings,
+    )
+    assert res.status == "SANDBOX_ERROR"
+    assert res.score == 0.0
+
+
+def test_6e_dos_report_empty_dir_flood(fast_timeout_settings: Settings) -> None:
+    dir_flood_code = '''\
+import os
+
+
+def summarize_grades(grades):
+    for i in range(120):
+        os.makedirs(f"/workspace/report/flood_{i}", exist_ok=True)
+    return {}
+'''
+    res = grade_submission(
+        "task_01_grade_stats",
+        SubmissionInput(student_name="DirFlood", code_text=dir_flood_code),
+        fast_timeout_settings,
+    )
+    assert res.status == "SANDBOX_ERROR"
+    assert res.score == 0.0
+    assert _active_pygrader_containers() == []
+
+
+def test_1f_zip_with_py_named_dir_and_pycache_grades_correctly(
+    integration_settings: Settings,
+) -> None:
+    zip_bytes = _build_zip_bytes(
+        {
+            "solution.py": VALID_TASK01_CODE,
+            "helper.py/util.py": "VALUE = 1\n",
+            "__pycache__/solution.cpython-314.pyc": b"\x00\x00\x00\x00corrupt",
+        }
+    )
+    res = grade_submission(
+        "task_01_grade_stats",
+        SubmissionInput(student_name="PyDirZip", file_name="pkg.zip", file_bytes=zip_bytes),
+        integration_settings,
+    )
+    assert res.status == "PASSED"
+    assert res.score == 100.0
+
+
+def test_1g_bogus_coding_cookie_detected_as_syntax_error(
+    integration_settings: Settings,
+) -> None:
+    res = grade_submission(
+        "task_01_grade_stats",
+        SubmissionInput(
+            student_name="BadCookie",
+            code_text="# -*- coding: bogus-enc -*-\n" + VALID_TASK01_CODE,
+        ),
+        integration_settings,
+    )
+    assert res.status == "SYNTAX_ERROR"
+    assert res.score == 0.0

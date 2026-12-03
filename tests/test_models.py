@@ -51,3 +51,24 @@ def test_resolve_ruff_bin_falls_back_to_python_sibling(monkeypatch):
     expected = Path(sys.executable).with_name("ruff")
     assert Path(resolved) == expected
     assert resolve_ruff_bin("/custom/missing/ruff") == "/custom/missing/ruff"
+
+
+def test_task_spec_rejects_unsafe_entry_file_and_nonfinite_numbers():
+    for bad_entry in ("", "../evil.py", "/abs.py", "pkg\\mod.py", "notes.txt", "calc/"):
+        with pytest.raises(ValidationError):
+            TaskSpec(id="t1", title="T1", description="D", entry_file=bad_entry)
+
+    for bad_id in ("", "../bad", "bad/id", "bad id"):
+        with pytest.raises(ValidationError):
+            TaskSpec(id=bad_id, title="T1", description="D", entry_file="solution.py")
+
+    with pytest.raises(ValidationError):
+        TaskWeights(visible_tests=float("nan"), hidden_tests=40.0, static_analysis=60.0)
+    with pytest.raises(ValidationError):
+        TaskSpec(
+            id="t1",
+            title="T1",
+            description="D",
+            entry_file="solution.py",
+            limits={"cpus": float("inf")},
+        )

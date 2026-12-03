@@ -221,3 +221,72 @@ def test_storage_closes_connections_and_skips_wal_pragma_on_reads(tmp_path, monk
     for _, sqls in tracked[1:]:
         assert not any("journal_mode=WAL" in s for s in sqls)
 
+
+def test_storage_closes_connection_when_pragma_fails(tmp_path, monkeypatch):
+    real_connect = sqlite3.connect
+    created: list[object] = []
+
+    class _FailingPragmaConn:
+        def __init__(self, inner: sqlite3.Connection) -> None:
+            self._inner = inner
+            self.closed = False
+            created.append(self)
+
+        def execute(self, sql: str, *args, **kwargs):
+            if "PRAGMA synchronous" in sql:
+                raise sqlite3.OperationalError("database is locked")
+            return self._inner.execute(sql, *args, **kwargs)
+
+        def close(self) -> None:
+            self.closed = True
+            self._inner.close()
+
+        def __setattr__(self, name: str, value: object) -> None:
+            if name in {"_inner", "closed"}:
+                object.__setattr__(self, name, value)
+            else:
+                setattr(self._inner, name, value)
+
+    monkeypatch.setattr(
+        "pygrader.storage.sqlite3.connect",
+        lambda *args, **kwargs: _FailingPragmaConn(real_connect(*args, **kwargs)),
+    )
+
+    storage = SubmissionStorage(tmp_path / "fail_pragma.db")
+    with pytest.raises(sqlite3.OperationalError):
+        storage.init_db()
+    assert len(created) == 1
+    assert created[0].closed is True  # type: ignore[attr-defined]
+
+
+def test_load_task_rejects_bad_entry_file_as_infra_config_error(tmp_path):
+    tasks_dir = tmp_path / "tasks"
+    bad_dir = tasks_dir / "bad_entry"
+    bad_dir.mkdir(parents=True)
+    (bad_dir / "task.json").write_text(
+        '{"id": "bad_entry", "title": "Bad", "description": "D", "entry_file": "../evil.py"}',
+        encoding="utf-8",
+    )
+    with pytest.raises(InfraConfigError):
+        load_task("bad_entry", tasks_dir)
+
+
+def test_recover_interrupted_runs_cleans_chmod000_submission_dir(tmp_path):
+    import os
+
+    storage = SubmissionStorage(tmp_path / "pygrader.db")
+    storage.init_db()
+    runs_dir = tmp_path / "runs"
+    sub_id = "sub-chmod000"
+    storage.save_result(_make_result(sub_id, status="RUNNING", score=None))
+
+    sub_dir = runs_dir / sub_id / "submission"
+    locked = sub_dir / "locked"
+    locked.mkdir(parents=True)
+    (locked / "secret.py").write_text("x = 1\n", encoding="utf-8")
+    os.chmod(locked, 0o000)
+
+    recovered = storage.recover_interrupted_runs(runs_dir=runs_dir)
+    assert recovered == 1
+    assert not sub_dir.exists()
+

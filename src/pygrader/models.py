@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import math
 from typing import Literal
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
+
+from pygrader.utils import SAFE_TASK_ID_RE, validate_rel_posix_path
 
 SubmissionStatus = Literal[
     "PENDING",
@@ -29,16 +32,16 @@ class TaskLimits(BaseModel):
 
     timeout_s: int = Field(default=10, gt=0)
     memory_mb: int = Field(default=256, gt=0)
-    cpus: float = Field(default=1.0, gt=0)
+    cpus: float = Field(default=1.0, gt=0, allow_inf_nan=False)
     pids_limit: int = Field(default=64, gt=0)
 
 
 class TaskWeights(BaseModel):
     """Score component weights that must sum to 100.0."""
 
-    visible_tests: float = 40.0
-    hidden_tests: float = 40.0
-    static_analysis: float = 20.0
+    visible_tests: float = Field(default=40.0, allow_inf_nan=False)
+    hidden_tests: float = Field(default=40.0, allow_inf_nan=False)
+    static_analysis: float = Field(default=20.0, allow_inf_nan=False)
 
     @property
     def total(self) -> float:
@@ -47,6 +50,9 @@ class TaskWeights(BaseModel):
 
     @model_validator(mode="after")
     def _validate_weights(self) -> TaskWeights:
+        values = (self.visible_tests, self.hidden_tests, self.static_analysis)
+        if not all(math.isfinite(val) for val in values):
+            raise ValueError("Task weights must be finite numbers")
         if self.visible_tests <= 0 or self.hidden_tests <= 0 or self.static_analysis < 0:
             raise ValueError("Test weights must be positive and static_analysis non-negative")
         if abs(self.total - 100.0) >= 1e-6:
@@ -62,7 +68,7 @@ class RuffRulesConfig(BaseModel):
     )
     max_complexity: int = Field(default=10, ge=1)
     banned_apis: list[str] = Field(default_factory=lambda: ["socket", "ctypes", "subprocess"])
-    penalty_per_issue: float = Field(default=2.0, ge=0.0)
+    penalty_per_issue: float = Field(default=2.0, ge=0.0, allow_inf_nan=False)
     block_codes: list[str] = Field(default_factory=lambda: ["TID251", "S102", "S307"])
     block_on_violation: bool = False
 
@@ -78,6 +84,23 @@ class TaskSpec(BaseModel):
     limits: TaskLimits = Field(default_factory=TaskLimits)
     weights: TaskWeights = Field(default_factory=TaskWeights)
     ruff_rules: RuffRulesConfig = Field(default_factory=RuffRulesConfig)
+
+    @field_validator("id")
+    @classmethod
+    def _validate_id(cls, value: str) -> str:
+        if not SAFE_TASK_ID_RE.match(value):
+            raise ValueError(f"Invalid task ID: {value!r}")
+        return value
+
+    @field_validator("entry_file")
+    @classmethod
+    def _validate_entry_file(cls, value: str) -> str:
+        if value.endswith("/"):
+            raise ValueError(f"Task entry_file must name a Python file, not a directory: {value!r}")
+        rel = validate_rel_posix_path(value)
+        if rel.suffix.lower() != ".py":
+            raise ValueError(f"Task entry_file must be a .py file: {value!r}")
+        return rel.as_posix()
 
 
 class RuffIssue(BaseModel):

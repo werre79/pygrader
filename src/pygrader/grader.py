@@ -1,8 +1,6 @@
 from __future__ import annotations
 
-import os
 import re
-import shutil
 import tempfile
 import time
 import uuid
@@ -27,6 +25,7 @@ from pygrader.sandbox import run_sandboxed_pytest
 from pygrader.static_analysis import InfraToolError, analyze_submission
 from pygrader.storage import SubmissionStorage
 from pygrader.tasks import InfraConfigError, load_task
+from pygrader.utils import cleanup_tree, sanitize_display_filename, sanitize_utf8_text
 
 MAX_STUDENT_NAME_LENGTH = 120
 MAX_ERROR_REASON_LENGTH = 500
@@ -51,36 +50,20 @@ def _now_iso() -> str:
     return datetime.now().astimezone().isoformat(timespec="seconds")
 
 
-def _sanitize_display_filename(raw_name: str | None, fallback: str) -> str:
-    if not raw_name:
-        return fallback
-    candidate = Path(raw_name).name
-    if candidate in {"", ".", ".."}:
-        return fallback
-    return candidate
-
-
-def _cleanup_dir(path: Path) -> None:
-    """Remove unpacked submission staging files, recovering from read-only modes."""
-    if not path.exists():
-        return
-
-    def _on_exc(func: object, target: str, exc: BaseException) -> None:
-        if isinstance(exc, PermissionError):
-            try:
-                os.chmod(target, 0o700)
-            except OSError:
-                pass
-
-    for _ in range(4):
-        try:
-            shutil.rmtree(path, onexc=_on_exc)
-        except OSError:
-            pass
-        if not path.exists():
-            return
-    if path.exists():
-        shutil.rmtree(path, ignore_errors=True)
+def validate_student_name(raw_name: str) -> tuple[str, str | None]:
+    """Trim and validate student identifier against emptiness, control bytes, surrogates, and length."""
+    clean = raw_name.strip()
+    if not clean:
+        return "anonymous", "Student name must not be empty"
+    if "\x00" in clean:
+        return "anonymous", "Student name contains invalid null byte"
+    try:
+        clean.encode("utf-8")
+    except UnicodeEncodeError:
+        return "anonymous", "Student name must be valid UTF-8"
+    if len(clean) > MAX_STUDENT_NAME_LENGTH:
+        return clean, f"Student name exceeds {MAX_STUDENT_NAME_LENGTH} characters"
+    return clean, None
 
 
 def _write_results_json(run_dir: Path, result: GradingResult) -> None:
@@ -97,7 +80,7 @@ def _sanitize_sandbox_error(
     """Strip host filesystem paths from sandbox diagnostics shown to students."""
     if not message:
         return fallback
-    cleaned = _TMP_SANDBOX_PATH_RE.sub("<sandbox>", message)
+    cleaned = _TMP_SANDBOX_PATH_RE.sub("<sandbox>", sanitize_utf8_text(message))
     for root in (settings.runs_dir, settings.tasks_dir, settings.base_dir):
         cleaned = cleaned.replace(str(root), "<host>")
     return cleaned[:MAX_ERROR_REASON_LENGTH]
@@ -149,8 +132,11 @@ def record_invalid_submission(
 ) -> GradingResult:
     """Persist an ``INVALID_SUBMISSION`` report to both SQLite and ``results.json``."""
     sub_id = submission_id or str(uuid.uuid4())
-    clean_student = student_name.strip()[:MAX_STUDENT_NAME_LENGTH] or "anonymous"
-    safe_filename = _sanitize_display_filename(filename, task.entry_file)
+    clean_student = (
+        sanitize_utf8_text(student_name).replace("\x00", "").strip()[:MAX_STUDENT_NAME_LENGTH]
+        or "anonymous"
+    )
+    safe_filename = sanitize_display_filename(filename, task.entry_file)
     result = GradingResult(
         submission_id=sub_id,
         task_id=task.id,
@@ -159,7 +145,7 @@ def record_invalid_submission(
         created_at=_now_iso(),
         duration_ms=max(0, duration_ms),
         status="INVALID_SUBMISSION",
-        error_reason=reason[:MAX_ERROR_REASON_LENGTH],
+        error_reason=sanitize_utf8_text(reason)[:MAX_ERROR_REASON_LENGTH],
         score=0.0,
         max_score=round(task.weights.total, 2),
         breakdown=None,
@@ -189,24 +175,13 @@ def prepare_submission(
     def elapsed_ms() -> int:
         return max(0, round((time.monotonic() - started) * 1000))
 
-    clean_student = submission.student_name.strip()
-    if not clean_student:
-        result = record_invalid_submission(
-            task,
-            "anonymous",
-            submission.file_name,
-            "Student name must not be empty",
-            settings,
-            storage,
-            duration_ms=elapsed_ms(),
-        )
-        return result, None
-    if len(clean_student) > MAX_STUDENT_NAME_LENGTH:
+    clean_student, name_error = validate_student_name(submission.student_name)
+    if name_error is not None:
         result = record_invalid_submission(
             task,
             clean_student,
             submission.file_name,
-            f"Student name exceeds {MAX_STUDENT_NAME_LENGTH} characters",
+            name_error,
             settings,
             storage,
             duration_ms=elapsed_ms(),
@@ -227,7 +202,7 @@ def prepare_submission(
             file_bytes=submission.file_bytes,
         )
     except InvalidSubmissionError as exc:
-        _cleanup_dir(submission_dir)
+        cleanup_tree(submission_dir)
         result = record_invalid_submission(
             task,
             clean_student,
@@ -240,12 +215,12 @@ def prepare_submission(
         )
         return result, None
     except OSError as exc:
-        _cleanup_dir(submission_dir)
+        cleanup_tree(submission_dir)
         infra_result = GradingResult(
             submission_id=submission_id,
             task_id=task.id,
             student_name=clean_student,
-            filename=_sanitize_display_filename(submission.file_name, task.entry_file),
+            filename=sanitize_display_filename(submission.file_name, task.entry_file),
             created_at=_now_iso(),
             duration_ms=elapsed_ms(),
             status="INFRA_ERROR",
@@ -353,64 +328,74 @@ def _run_phases(
             )
 
     task_dir = settings.tasks_dir / task.id
-    vis_raw, vis_err = run_sandboxed_pytest(
-        submission_dir,
-        task_dir / "tests_visible",
-        task.limits,
-        settings.cs1_image,
-        include_cases=True,
-        owner=owner,
-        docker_bin=settings.docker_bin,
-    )
-    visible_suite = cast(VisibleSuiteResult, vis_raw)
-    if visible_suite.verdict == "OK" and visible_suite.total <= 0:
-        visible_suite = visible_suite.model_copy(update={"verdict": "SANDBOX_ERROR"})
-        vis_err = vis_err or "Visible test suite returned zero test cases"
 
-    if visible_suite.verdict != "OK":
-        is_infra = visible_suite.verdict == "INFRA_ERROR"
+    def run_suite_step(
+        suite_dir: Path,
+        *,
+        include_cases: bool,
+        label: str,
+        empty_msg: str,
+        infra_fallback: str,
+        sandbox_fallback: str | None,
+    ) -> tuple[VisibleSuiteResult | HiddenSuiteResult, bool, float | None, str | None]:
+        raw_suite, err_msg = run_sandboxed_pytest(
+            submission_dir,
+            suite_dir,
+            task.limits,
+            settings.cs1_image,
+            include_cases=include_cases,
+            owner=owner,
+            docker_bin=settings.docker_bin,
+        )
+        if raw_suite.verdict == "OK" and raw_suite.total <= 0:
+            raw_suite = raw_suite.model_copy(update={"verdict": "SANDBOX_ERROR"})
+            err_msg = err_msg or empty_msg
+        if raw_suite.verdict == "OK":
+            return raw_suite, True, None, None
+        is_infra = raw_suite.verdict == "INFRA_ERROR"
         reason = (
-            (vis_err or "Visible suite infrastructure error")[:MAX_ERROR_REASON_LENGTH]
+            sanitize_utf8_text(err_msg or infra_fallback)[:MAX_ERROR_REASON_LENGTH]
             if is_infra
             else _sanitize_sandbox_error(
-                vis_err, settings, fallback=f"Visible suite verdict: {visible_suite.verdict}"
+                err_msg,
+                settings,
+                fallback=sandbox_fallback or f"{label} verdict: {raw_suite.verdict}",
             )
         )
+        return raw_suite, False, (None if is_infra else 0.0), reason
+
+    vis_raw, vis_ok, vis_score_override, vis_reason = run_suite_step(
+        task_dir / "tests_visible",
+        include_cases=True,
+        label="Visible suite",
+        empty_msg="Visible test suite returned zero test cases",
+        infra_fallback="Visible suite infrastructure error",
+        sandbox_fallback=None,
+    )
+    visible_suite = cast(VisibleSuiteResult, vis_raw)
+    if not vis_ok:
         return make_result(
             visible_suite.verdict,
-            score=None if is_infra else 0.0,
-            error_reason=reason,
+            score=vis_score_override,
+            error_reason=vis_reason,
             visible_suite=visible_suite,
             static_analysis=static_res,
         )
 
-    hid_raw, hid_err = run_sandboxed_pytest(
-        submission_dir,
+    hid_raw, hid_ok, hid_score_override, hid_reason = run_suite_step(
         task_dir / "tests_hidden",
-        task.limits,
-        settings.cs1_image,
         include_cases=False,
-        owner=owner,
-        docker_bin=settings.docker_bin,
+        label="Hidden suite",
+        empty_msg="Hidden test suite returned zero test cases",
+        infra_fallback="Hidden suite infrastructure error",
+        sandbox_fallback="Hidden test suite failed sandbox verification",
     )
     hidden_suite = cast(HiddenSuiteResult, hid_raw)
-    if hidden_suite.verdict == "OK" and hidden_suite.total <= 0:
-        hidden_suite = hidden_suite.model_copy(update={"verdict": "SANDBOX_ERROR"})
-        hid_err = hid_err or "Hidden test suite returned zero test cases"
-
-    if hidden_suite.verdict != "OK":
-        is_infra = hidden_suite.verdict == "INFRA_ERROR"
-        reason = (
-            (hid_err or "Hidden suite infrastructure error")[:MAX_ERROR_REASON_LENGTH]
-            if is_infra
-            else _sanitize_sandbox_error(
-                hid_err, settings, fallback="Hidden test suite failed sandbox verification"
-            )
-        )
+    if not hid_ok:
         return make_result(
             hidden_suite.verdict,
-            score=None if is_infra else 0.0,
-            error_reason=reason,
+            score=hid_score_override,
+            error_reason=hid_reason,
             visible_suite=visible_suite,
             hidden_suite=hidden_suite,
             static_analysis=static_res,
@@ -420,7 +405,7 @@ def _run_phases(
     hidden_score = round(task.weights.hidden_tests * (hidden_suite.passed / hidden_suite.total), 2)
     penalty_sum = sum(issue.penalty for issue in static_res.ruff_issues)
     static_score = round(max(0.0, task.weights.static_analysis - penalty_sum), 2)
-    total_score = round(visible_score + hidden_score + static_score, 2)
+    total_score = min(max_score, round(visible_score + hidden_score + static_score, 2))
 
     dynamic_passed = visible_suite.passed + hidden_suite.passed
     dynamic_total = visible_suite.total + hidden_suite.total
@@ -508,7 +493,7 @@ def execute_grading(
             created_at=created_at,
             duration_ms=elapsed_ms(),
             status="INVALID_SUBMISSION",
-            error_reason=str(exc)[:MAX_ERROR_REASON_LENGTH],
+            error_reason=sanitize_utf8_text(str(exc))[:MAX_ERROR_REASON_LENGTH],
             score=0.0,
             max_score=max_score,
         )
@@ -521,7 +506,7 @@ def execute_grading(
             created_at=created_at,
             duration_ms=elapsed_ms(),
             status="INFRA_ERROR",
-            error_reason=str(exc)[:MAX_ERROR_REASON_LENGTH],
+            error_reason=sanitize_utf8_text(str(exc))[:MAX_ERROR_REASON_LENGTH],
             score=None,
             max_score=max_score,
         )
@@ -534,14 +519,14 @@ def execute_grading(
             created_at=created_at,
             duration_ms=elapsed_ms(),
             status="INFRA_ERROR",
-            error_reason=f"Unexpected grading error: {type(exc).__name__}: {exc}"[
-                :MAX_ERROR_REASON_LENGTH
-            ],
+            error_reason=sanitize_utf8_text(
+                f"Unexpected grading error: {type(exc).__name__}: {exc}"
+            )[:MAX_ERROR_REASON_LENGTH],
             score=None,
             max_score=max_score,
         )
     finally:
-        _cleanup_dir(submission_dir)
+        cleanup_tree(submission_dir)
 
     return _persist_terminal_result(
         final_result,

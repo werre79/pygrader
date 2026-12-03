@@ -227,3 +227,51 @@ def test_ingest_rejects_zip_duplicate_paths_file_dir_collisions_and_overlong_nam
             file_bytes=overlong_zip,
         )
 
+
+def test_ingest_rejects_bom_only_whitespace_and_strips_pycache_pyc(tmp_path):
+    for bad_text in ("\ufeff", "\ufeff   \n", "\ufeff\t"):
+        with pytest.raises(InvalidSubmissionError):
+            ingest_submission(tmp_path / "bom_text", "solution.py", code_text=bad_text)
+
+    for bad_bytes in (b"\xef\xbb\xbf", b"\xef\xbb\xbf   \n", b"   \n"):
+        with pytest.raises(InvalidSubmissionError):
+            ingest_submission(
+                tmp_path / "bom_py",
+                "solution.py",
+                file_name="solution.py",
+                file_bytes=bad_bytes,
+            )
+
+    with pytest.raises(InvalidSubmissionError):
+        ingest_submission(
+            tmp_path / "surrogate_text",
+            "solution.py",
+            code_text="x = '\ud800'\n",
+        )
+
+    only_pyc_zip = _make_zip([("__pycache__/solution.cpython-314.pyc", b"\x00\x00\x00\x00", None)])
+    with pytest.raises(InvalidSubmissionError):
+        ingest_submission(
+            tmp_path / "only_pyc",
+            "solution.py",
+            file_name="only_pyc.zip",
+            file_bytes=only_pyc_zip,
+        )
+
+    mixed_zip = _make_zip(
+        [
+            ("solution.py", b"x = 1\n", None),
+            ("__pycache__/solution.cpython-314.pyc", b"stale-bytecode", None),
+            ("calc/__pycache__/metrics.cpython-314.pyc", b"stale-bytecode", None),
+        ]
+    )
+    res = ingest_submission(
+        tmp_path / "mixed_pyc",
+        "solution.py",
+        file_name="mixed.zip",
+        file_bytes=mixed_zip,
+    )
+    assert (res.submission_dir / "solution.py").is_file()
+    assert not (res.submission_dir / "__pycache__").exists()
+    assert not (res.submission_dir / "calc" / "__pycache__").exists()
+

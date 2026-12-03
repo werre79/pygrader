@@ -144,3 +144,33 @@ def test_ruff_handles_null_locations_and_infra_error(tmp_path, monkeypatch):
     monkeypatch.undo()
     with pytest.raises(InfraToolError):
         run_ruff(sub_dir, RuffRulesConfig(), ruff_bin="/nonexistent/bin/ruff")
+
+
+def test_check_syntax_skips_py_named_directories_and_catches_bad_coding_cookie(tmp_path):
+    sub_dir = tmp_path / "py_dir"
+    (sub_dir / "evil.py").mkdir(parents=True)
+    (sub_dir / "evil.py" / "helper.py").write_text("def helper():\n    return 1\n", encoding="utf-8")
+    (sub_dir / "solution.py").write_text("def solve():\n    return 42\n", encoding="utf-8")
+
+    res = analyze_submission(sub_dir, RuffRulesConfig())
+    assert res.syntax_valid is True
+    assert res.syntax_error is None
+
+    cookie_dir = tmp_path / "bad_cookie"
+    cookie_dir.mkdir()
+    (cookie_dir / "solution.py").write_text(
+        "# -*- coding: bogus-enc -*-\nx = 1\n", encoding="utf-8"
+    )
+    cookie_res = analyze_submission(cookie_dir, RuffRulesConfig())
+    assert cookie_res.syntax_valid is False
+    assert cookie_res.syntax_error is not None
+    assert "bogus-enc" in cookie_res.syntax_error.message
+
+    ascii_dir = tmp_path / "ascii_cookie"
+    ascii_dir.mkdir()
+    (ascii_dir / "solution.py").write_text(
+        "# -*- coding: ascii -*-\n# Привіт\nx = 1\n", encoding="utf-8"
+    )
+    ascii_res = analyze_submission(ascii_dir, RuffRulesConfig())
+    assert ascii_res.syntax_valid is False
+    assert ascii_res.syntax_error is not None
