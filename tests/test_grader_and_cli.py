@@ -621,3 +621,34 @@ def test_cli_benchmark_single_and_multi_run_isolated(
 
     # Benchmark MUST leave main demo DB clean for Step 6 web screenshots.
     assert not settings.db_path.exists()
+
+
+def test_visible_and_hidden_sandbox_errors_strip_host_paths(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import tempfile
+
+    from pygrader import grader
+
+    settings = _make_settings(tmp_path)
+    tmp_root = tempfile.gettempdir()
+
+    def fake_visible_err(*args, include_cases: bool, **kwargs):
+        return (
+            VisibleSuiteResult(verdict="SANDBOX_ERROR", duration_ms=50, passed=0, total=3, cases=[]),
+            f"Invalid JUnit XML: '{tmp_root}/pygrader_run_abcd1234/report/junit.xml' under {settings.runs_dir}",
+        )
+
+    monkeypatch.setattr(grader, "run_sandboxed_pytest", fake_visible_err)
+    res_vis = grader.grade_submission(
+        "task_01_grade_stats",
+        grader.SubmissionInput(student_name="Student", code_text=_valid_solution_code()),
+        settings,
+    )
+    assert res_vis.status == "SANDBOX_ERROR"
+    assert res_vis.error_reason is not None
+    assert "pygrader_run_" not in res_vis.error_reason
+    assert str(settings.runs_dir) not in res_vis.error_reason
+    assert tmp_root not in res_vis.error_reason
+

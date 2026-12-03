@@ -160,3 +160,64 @@ def test_load_task_errors_and_listing(tmp_path):
     bad_json_dir.joinpath("task.json").unlink()
     bad_weights_dir.joinpath("task.json").unlink()
     assert [t.id for t in list_tasks(tasks_dir)] == ["task_01"]
+
+
+def test_storage_closes_connections_and_skips_wal_pragma_on_reads(tmp_path, monkeypatch):
+    real_connect = sqlite3.connect
+    tracked: list[tuple[object, list[str]]] = []
+
+    class _ConnProxy:
+        def __init__(self, inner: sqlite3.Connection) -> None:
+            self._inner = inner
+            self.closed = False
+            self.sqls: list[str] = []
+            tracked.append((self, self.sqls))
+
+        def __enter__(self):
+            self._inner.__enter__()
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return self._inner.__exit__(exc_type, exc, tb)
+
+        def execute(self, sql: str, *args, **kwargs):
+            self.sqls.append(sql)
+            return self._inner.execute(sql, *args, **kwargs)
+
+        def executescript(self, sql: str):
+            self.sqls.append(sql)
+            return self._inner.executescript(sql)
+
+        def close(self) -> None:
+            self.closed = True
+            self._inner.close()
+
+        def __getattr__(self, name: str):
+            return getattr(self._inner, name)
+
+        def __setattr__(self, name: str, value: object) -> None:
+            if name in {"_inner", "closed", "sqls"}:
+                object.__setattr__(self, name, value)
+            else:
+                setattr(self._inner, name, value)
+
+    monkeypatch.setattr(
+        "pygrader.storage.sqlite3.connect",
+        lambda *args, **kwargs: _ConnProxy(real_connect(*args, **kwargs)),
+    )
+
+    storage = SubmissionStorage(tmp_path / "closed.db")
+    storage.init_db()
+    rec = _make_result("sub-close", status="PASSED", score=100.0)
+    storage.save_result(rec)
+    storage.update_result(rec)
+    assert storage.get_submission("sub-close") is not None
+    assert len(storage.list_submissions()) == 1
+    assert storage.recover_interrupted_runs() == 0
+
+    assert len(tracked) == 6
+    assert all(proxy.closed for proxy, _ in tracked)  # type: ignore[attr-defined]
+    # PRAGMA journal_mode=WAL belongs only in init_db(), not subsequent CRUD/read calls
+    for _, sqls in tracked[1:]:
+        assert not any("journal_mode=WAL" in s for s in sqls)
+

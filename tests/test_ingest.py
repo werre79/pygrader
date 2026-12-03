@@ -174,3 +174,56 @@ def test_ingest_rejects_traversal_non_utf8_and_non_python_zip(tmp_path):
             file_name="nopy.zip",
             file_bytes=no_py_zip,
         )
+
+
+def test_ingest_rejects_zip_duplicate_paths_file_dir_collisions_and_overlong_names(tmp_path):
+    import warnings
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        dup_zip = _make_zip(
+            [
+                ("solution.py", b"x = 1\n", None),
+                ("solution.py", b"x = 2\n", None),
+            ]
+        )
+    with pytest.raises(InvalidSubmissionError):
+        ingest_submission(tmp_path / "dup", "solution.py", file_name="dup.zip", file_bytes=dup_zip)
+
+    collision_a = _make_zip(
+        [
+            ("calc", b"not a dir", None),
+            ("calc/__init__.py", b"x = 1\n", None),
+        ]
+    )
+    with pytest.raises(InvalidSubmissionError):
+        ingest_submission(
+            tmp_path / "coll_a",
+            "calc/__init__.py",
+            file_name="coll_a.zip",
+            file_bytes=collision_a,
+        )
+
+    collision_b = _make_zip(
+        [
+            ("calc/__init__.py", b"x = 1\n", None),
+            ("calc", b"not a dir", None),
+        ]
+    )
+    with pytest.raises(InvalidSubmissionError):
+        ingest_submission(
+            tmp_path / "coll_b",
+            "calc/__init__.py",
+            file_name="coll_b.zip",
+            file_bytes=collision_b,
+        )
+
+    overlong_zip = _make_zip([(f"{'a' * 260}.py", b"x = 1\n", None)])
+    with pytest.raises(InvalidSubmissionError):
+        ingest_submission(
+            tmp_path / "longname",
+            "solution.py",
+            file_name="longname.zip",
+            file_bytes=overlong_zip,
+        )
+

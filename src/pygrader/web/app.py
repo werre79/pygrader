@@ -25,6 +25,8 @@ from pygrader.grader import (
     MAX_STUDENT_NAME_LENGTH,
     MAX_SUBMISSION_BYTES,
     SubmissionInput,
+    _cleanup_dir,
+    _write_results_json,
     execute_grading,
     prepare_submission,
     record_invalid_submission,
@@ -216,6 +218,7 @@ def _enqueue_grading(
             owner="web",
         )
     except Exception as exc:  # noqa: BLE001 — guarantee failed queue dispatch leaves no orphan PENDING row
+        _cleanup_dir(submission_dir)
         existing = storage.get_submission(submission_id)
         if existing is not None:
             failed = existing.model_copy(
@@ -227,6 +230,7 @@ def _enqueue_grading(
                 }
             )
             storage.update_result(failed)
+            _write_results_json(settings.runs_dir / submission_id, failed)
 
 
 def create_app(
@@ -241,7 +245,11 @@ def create_app(
     @asynccontextmanager
     async def lifespan(fastapi_app: FastAPI) -> AsyncIterator[None]:
         storage.init_db()
-        storage.recover_interrupted_runs()
+        storage.recover_interrupted_runs(runs_dir=active_settings.runs_dir)
+        if active_settings.runs_dir.is_dir():
+            for staged_sub in active_settings.runs_dir.glob("*/submission"):
+                if staged_sub.is_dir():
+                    _cleanup_dir(staged_sub)
         cleanup_orphan_containers(active_settings.docker_bin, owner="web")
 
         owns_executor = executor is None

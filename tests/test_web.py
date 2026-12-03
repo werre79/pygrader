@@ -492,3 +492,48 @@ def test_default_executor_runs_web_owner_and_oversized_upload_rejected(
     assert finished is not None
     assert finished.status == "PASSED"
     assert observed_owners == ["web", "web"]
+
+
+def test_lifespan_and_enqueue_failure_clean_staged_submission_dirs_and_write_results(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = _make_settings(tmp_path)
+    storage = SubmissionStorage(settings.db_path)
+    storage.init_db()
+
+    stuck_id = "33333333-3333-4333-8333-333333333333"
+    _seed_result(storage, stuck_id, status="RUNNING", score=None)
+    stuck_sub_dir = settings.runs_dir / stuck_id / "submission"
+    stuck_sub_dir.mkdir(parents=True)
+    (stuck_sub_dir / "solution.py").write_text("x = 1\n", encoding="utf-8")
+
+    monkeypatch.setattr("pygrader.web.app.cleanup_orphan_containers", lambda *_a, **_kw: 0)
+    monkeypatch.setattr(
+        "pygrader.web.app.check_docker_health",
+        lambda _bin, _img: DockerHealth(available=True, image_present=True, cgroup_version="2"),
+    )
+
+    class _FailingExecutor(Executor):
+        def submit(self, fn: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Future[Any]:
+            raise RuntimeError("executor down")
+
+    app = create_app(settings=settings, executor=_FailingExecutor())
+    with TestClient(app) as client:
+        # 1) Lifespan recovery must purge stuck submission/ dir and write results.json
+        assert not stuck_sub_dir.exists()
+        assert (settings.runs_dir / stuck_id / "results.json").is_file()
+
+        # 2) Failed executor submit must transition to INFRA_ERROR, purge submission/, write results.json
+        resp = client.post(
+            "/tasks/task_01_grade_stats/submit",
+            data={"student_name": "FailedQueue", "code_text": "x = 1\n"},
+            follow_redirects=False,
+        )
+        assert resp.status_code == 303
+        sub_id = resp.headers["location"].rsplit("/", 1)[-1]
+        saved = storage.get_submission(sub_id)
+        assert saved is not None and saved.status == "INFRA_ERROR"
+        assert not (settings.runs_dir / sub_id / "submission").exists()
+        assert (settings.runs_dir / sub_id / "results.json").is_file()
+

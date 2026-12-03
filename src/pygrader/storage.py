@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import shutil
 import sqlite3
 from pathlib import Path
 
@@ -35,24 +37,25 @@ class SubmissionStorage:
     def __init__(self, db_path: Path) -> None:
         self.db_path = db_path
 
-    def _connect(self) -> sqlite3.Connection:
+    def _connect(self, *, enable_wal: bool = False) -> sqlite3.Connection:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(self.db_path, timeout=5.0)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL;")
+        if enable_wal:
+            conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute("PRAGMA synchronous=NORMAL;")
         conn.execute("PRAGMA busy_timeout=5000;")
         return conn
 
     def init_db(self) -> None:
         """Create schema and indexes if absent and enable WAL mode."""
-        with self._connect() as conn:
+        with contextlib.closing(self._connect(enable_wal=True)) as conn, conn:
             conn.executescript(_SCHEMA_SQL)
 
     def save_result(self, result: GradingResult) -> None:
         """Insert a new submission row into SQLite."""
         report_json = result.model_dump_json()
-        with self._connect() as conn:
+        with contextlib.closing(self._connect()) as conn, conn:
             conn.execute(
                 """
                 INSERT INTO submissions (
@@ -77,7 +80,7 @@ class SubmissionStorage:
     def update_result(self, result: GradingResult) -> None:
         """Update an existing submission row with the latest grading report."""
         report_json = result.model_dump_json()
-        with self._connect() as conn:
+        with contextlib.closing(self._connect()) as conn, conn:
             conn.execute(
                 """
                 UPDATE submissions
@@ -101,7 +104,7 @@ class SubmissionStorage:
 
     def get_submission(self, submission_id: str) -> GradingResult | None:
         """Fetch a single grading report by submission UUID, or ``None`` if absent."""
-        with self._connect() as conn:
+        with contextlib.closing(self._connect()) as conn, conn:
             row = conn.execute(
                 "SELECT report_json FROM submissions WHERE id = ?",
                 (submission_id,),
@@ -132,13 +135,14 @@ class SubmissionStorage:
             f"SELECT report_json FROM submissions {where_sql} "
             "ORDER BY created_at DESC, rowid DESC LIMIT ? OFFSET ?"
         )
-        with self._connect() as conn:
+        with contextlib.closing(self._connect()) as conn, conn:
             rows = conn.execute(query, params).fetchall()
         return [GradingResult.model_validate_json(row["report_json"]) for row in rows]
 
-    def recover_interrupted_runs(self) -> int:
+    def recover_interrupted_runs(self, runs_dir: Path | None = None) -> int:
         """Transition unfinished ``PENDING``/``RUNNING`` rows after restart to ``INFRA_ERROR``."""
-        with self._connect() as conn:
+        recovered_records: list[GradingResult] = []
+        with contextlib.closing(self._connect()) as conn, conn:
             rows = conn.execute(
                 "SELECT id, report_json FROM submissions WHERE status IN ('PENDING', 'RUNNING')"
             ).fetchall()
@@ -160,4 +164,16 @@ class SubmissionStorage:
                     """,
                     (recovered.status, recovered.model_dump_json(), row["id"]),
                 )
-            return len(rows)
+                recovered_records.append(recovered)
+
+        if runs_dir is not None:
+            for rec in recovered_records:
+                run_dir = runs_dir / rec.submission_id
+                run_dir.mkdir(parents=True, exist_ok=True)
+                (run_dir / "results.json").write_text(
+                    rec.model_dump_json(indent=2), encoding="utf-8"
+                )
+                sub_dir = run_dir / "submission"
+                if sub_dir.exists():
+                    shutil.rmtree(sub_dir, ignore_errors=True)
+        return len(recovered_records)

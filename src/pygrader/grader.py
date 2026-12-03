@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import tempfile
 import time
 import uuid
 from dataclasses import dataclass
@@ -31,7 +32,9 @@ MAX_STUDENT_NAME_LENGTH = 120
 MAX_ERROR_REASON_LENGTH = 500
 MAX_SUBMISSION_BYTES = 2 * 1024 * 1024
 
-_TMP_SANDBOX_PATH_RE = re.compile(r"/tmp/pygrader_run_[^/\s'\"]+(?:/[^\s'\"]*)?")
+_TMP_SANDBOX_PATH_RE = re.compile(
+    rf"(?:{re.escape(tempfile.gettempdir())}|/tmp)/pygrader_run_[^/\s'\"]+(?:/[^\s'\"]*)?"
+)
 
 
 @dataclass(slots=True)
@@ -66,12 +69,16 @@ def _cleanup_dir(path: Path) -> None:
         if isinstance(exc, PermissionError):
             try:
                 os.chmod(target, 0o700)
-                if callable(func):
-                    func(target)
             except OSError:
                 pass
 
-    shutil.rmtree(path, onexc=_on_exc)
+    for _ in range(4):
+        try:
+            shutil.rmtree(path, onexc=_on_exc)
+        except OSError:
+            pass
+        if not path.exists():
+            return
     if path.exists():
         shutil.rmtree(path, ignore_errors=True)
 
@@ -82,10 +89,14 @@ def _write_results_json(run_dir: Path, result: GradingResult) -> None:
     results_path.write_text(result.model_dump_json(indent=2), encoding="utf-8")
 
 
-def _sanitize_hidden_error(message: str | None, settings: Settings) -> str:
-    """Strip host filesystem paths from hidden-suite diagnostics shown to students."""
+def _sanitize_sandbox_error(
+    message: str | None,
+    settings: Settings,
+    fallback: str = "Test suite failed sandbox verification",
+) -> str:
+    """Strip host filesystem paths from sandbox diagnostics shown to students."""
     if not message:
-        return "Hidden test suite failed sandbox verification"
+        return fallback
     cleaned = _TMP_SANDBOX_PATH_RE.sub("<sandbox>", message)
     for root in (settings.runs_dir, settings.tasks_dir, settings.base_dir):
         cleaned = cleaned.replace(str(root), "<host>")
@@ -357,12 +368,18 @@ def _run_phases(
         vis_err = vis_err or "Visible test suite returned zero test cases"
 
     if visible_suite.verdict != "OK":
+        is_infra = visible_suite.verdict == "INFRA_ERROR"
+        reason = (
+            (vis_err or "Visible suite infrastructure error")[:MAX_ERROR_REASON_LENGTH]
+            if is_infra
+            else _sanitize_sandbox_error(
+                vis_err, settings, fallback=f"Visible suite verdict: {visible_suite.verdict}"
+            )
+        )
         return make_result(
             visible_suite.verdict,
-            score=None if visible_suite.verdict == "INFRA_ERROR" else 0.0,
-            error_reason=(vis_err or f"Visible suite verdict: {visible_suite.verdict}")[
-                :MAX_ERROR_REASON_LENGTH
-            ],
+            score=None if is_infra else 0.0,
+            error_reason=reason,
             visible_suite=visible_suite,
             static_analysis=static_res,
         )
@@ -386,7 +403,9 @@ def _run_phases(
         reason = (
             (hid_err or "Hidden suite infrastructure error")[:MAX_ERROR_REASON_LENGTH]
             if is_infra
-            else _sanitize_hidden_error(hid_err, settings)
+            else _sanitize_sandbox_error(
+                hid_err, settings, fallback="Hidden test suite failed sandbox verification"
+            )
         )
         return make_result(
             hidden_suite.verdict,

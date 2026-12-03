@@ -180,6 +180,8 @@ def _ingest_zip(
             raise InvalidSubmissionError("Archive contains too many entries")
 
         file_infos: list[tuple[zipfile.ZipInfo, PurePosixPath]] = []
+        seen_files: set[PurePosixPath] = set()
+        seen_dirs: set[PurePosixPath] = set()
         for info in infos:
             if _is_symlink_zipinfo(info):
                 raise InvalidSubmissionError(f"Symlinks are forbidden in archive: {info.filename!r}")
@@ -187,7 +189,22 @@ def _ingest_zip(
             if rel.parts[0] == "__MACOSX":
                 continue
             if info.is_dir():
+                if rel in seen_files:
+                    raise InvalidSubmissionError(
+                        f"Path collision between file and directory in archive: {rel}"
+                    )
+                seen_dirs.add(rel)
                 continue
+            if rel in seen_files or rel in seen_dirs:
+                raise InvalidSubmissionError(f"Duplicate or colliding path in archive: {rel}")
+            for parent in rel.parents:
+                if parent != PurePosixPath("."):
+                    if parent in seen_files:
+                        raise InvalidSubmissionError(
+                            f"Path collision between file and directory in archive: {parent}"
+                        )
+                    seen_dirs.add(parent)
+            seen_files.add(rel)
             file_infos.append((info, rel))
 
         if len(file_infos) > max_files:
@@ -215,7 +232,10 @@ def _ingest_zip(
     final_entries = _maybe_unwrap_top_dir(staged, entry_rel)
     python_files: list[Path] = []
     for rel, payload in final_entries:
-        written = _write_clean_file(target_dir, rel, payload)
+        try:
+            written = _write_clean_file(target_dir, rel, payload)
+        except OSError as exc:
+            raise InvalidSubmissionError(f"Invalid archive entry path {rel}: {exc}") from exc
         if rel.suffix.lower() == ".py":
             python_files.append(written)
     python_files.sort()

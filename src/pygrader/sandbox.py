@@ -522,11 +522,13 @@ def _build_docker_cmd(
         "-e",
         "PYTHONDONTWRITEBYTECODE=1",
         "-e",
-        "PYTHONPATH=/workspace/sub",
+        "HOME=/tmp",
+        "-e",
+        "PYTHONPATH=/workspace/submission",
         "-w",
-        "/workspace/sub",
+        "/workspace",
         "-v",
-        f"{submission_dir}:/workspace/sub:ro",
+        f"{submission_dir}:/workspace/submission:ro",
         "-v",
         f"{staging_dir}:/workspace/tests:ro",
         "-v",
@@ -539,6 +541,71 @@ def _build_docker_cmd(
         "-p",
         "no:cacheprovider",
     ]
+
+
+def _kill_container(docker_bin: str, container_name: str) -> None:
+    try:
+        subprocess.run(
+            [docker_bin, "kill", container_name],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
+def _cleanup_temp_dir(path: Path, docker_bin: str, image: str) -> None:
+    """Remove temporary sandbox directory, recovering chmod 000 entries via helper container if needed."""
+    if not path.exists():
+        return
+
+    def _on_exc(func: object, target: str, exc: BaseException) -> None:
+        if isinstance(exc, PermissionError):
+            try:
+                os.chmod(target, 0o700)
+            except OSError:
+                pass
+
+    for _ in range(4):
+        try:
+            shutil.rmtree(path, onexc=_on_exc)
+        except OSError:
+            pass
+        if not path.exists():
+            return
+
+    if path.exists():
+        report_dir = path / "report"
+        if report_dir.exists():
+            try:
+                subprocess.run(
+                    [
+                        docker_bin,
+                        "run",
+                        "--rm",
+                        "--user",
+                        "1000:1000",
+                        "--network=none",
+                        "-v",
+                        f"{report_dir}:/workspace/report:rw",
+                        image,
+                        "chmod",
+                        "-R",
+                        "u+rwx",
+                        "/workspace/report",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    check=False,
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        shutil.rmtree(path, onexc=_on_exc)
+        if path.exists():
+            shutil.rmtree(path, ignore_errors=True)
 
 
 def _inspect_oom_killed(docker_bin: str, container_name: str) -> bool:
@@ -585,8 +652,8 @@ def run_sandboxed_pytest(
         return max(0, round((time.monotonic() - started) * 1000))
 
     # Container runs as UID 1000 inside --read-only rootfs; report_dir needs 0o777 in case host UID != 1000.
-    with tempfile.TemporaryDirectory(prefix="pygrader_run_") as tmp_root:
-        tmp_path = Path(tmp_root)
+    tmp_path = Path(tempfile.mkdtemp(prefix="pygrader_run_"))
+    try:
         staging_dir = tmp_path / "tests"
         report_dir = tmp_path / "report"
         report_dir.mkdir(parents=True, exist_ok=True)
@@ -620,6 +687,7 @@ def run_sandboxed_pytest(
         stderr_buf = bytearray()
         timed_out = False
         oom_killed = False
+        watchdog_err: str | None = None
 
         try:
             try:
@@ -650,34 +718,46 @@ def run_sandboxed_pytest(
             t_out.start()
             t_err.start()
 
+            # Allow +2.0 s beyond task timeout_s for Docker container startup/teardown overhead.
+            deadline = time.monotonic() + limits.timeout_s + 2.0
+            while proc.poll() is None:
+                watchdog_err = _check_report_dir_limits(report_dir)
+                if watchdog_err is not None:
+                    _kill_container(docker_bin, container_name)
+                    break
+                if time.monotonic() >= deadline:
+                    timed_out = True
+                    _kill_container(docker_bin, container_name)
+                    break
+                time.sleep(0.2)
+
             try:
-                proc.wait(timeout=limits.timeout_s)
+                proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
-                timed_out = True
-                try:
-                    subprocess.run(
-                        [docker_bin, "kill", container_name],
-                        capture_output=True,
-                        text=True,
-                        timeout=5,
-                        check=False,
-                    )
-                except (OSError, subprocess.TimeoutExpired):
-                    pass
-                try:
-                    proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait(timeout=5)
+                proc.kill()
+                proc.wait(timeout=5)
 
             t_out.join(timeout=2)
             t_err.join(timeout=2)
 
-            if not timed_out:
+            if watchdog_err is None and not timed_out:
                 # Inspect cgroup State.OOMKilled before rm -f deletes container metadata (hence no --rm).
                 oom_killed = _inspect_oom_killed(docker_bin, container_name)
         finally:
             _force_remove_container(docker_bin, container_name)
+
+        if watchdog_err is not None:
+            return (
+                _build_suite_result(
+                    "SANDBOX_ERROR",
+                    elapsed_ms(),
+                    0,
+                    total_expected,
+                    [],
+                    include_cases=include_cases,
+                ),
+                watchdog_err,
+            )
 
         if timed_out:
             return (
@@ -690,19 +770,6 @@ def run_sandboxed_pytest(
                     include_cases=include_cases,
                 ),
                 f"Execution timed out after {limits.timeout_s}s",
-            )
-
-        if oom_killed:
-            return (
-                _build_suite_result(
-                    "OOM_KILLED",
-                    elapsed_ms(),
-                    0,
-                    total_expected,
-                    [],
-                    include_cases=include_cases,
-                ),
-                f"Execution exceeded memory limit ({limits.memory_mb} MiB)",
             )
 
         dir_err = _check_report_dir_limits(report_dir)
@@ -719,8 +786,21 @@ def run_sandboxed_pytest(
                 dir_err,
             )
 
+        if oom_killed:
+            return (
+                _build_suite_result(
+                    "OOM_KILLED",
+                    elapsed_ms(),
+                    0,
+                    total_expected,
+                    [],
+                    include_cases=include_cases,
+                ),
+                f"Execution exceeded memory limit ({limits.memory_mb} MiB)",
+            )
+
         junit_path = report_dir / "junit.xml"
-        if not junit_path.exists() and proc.returncode == 125:
+        if not junit_path.exists() and proc.returncode in (125, 126, 127):
             err_tail = bytes(stderr_buf).decode("utf-8", errors="replace").strip()[:400]
             return (
                 _build_suite_result(
@@ -731,7 +811,7 @@ def run_sandboxed_pytest(
                     [],
                     include_cases=include_cases,
                 ),
-                err_tail or "Docker runtime failed to start container (exit 125)",
+                err_tail or f"Docker runtime failed to execute container (exit {proc.returncode})",
             )
 
         verdict, passed, total, cases, reason = parse_and_verify_junit(
@@ -746,3 +826,5 @@ def run_sandboxed_pytest(
             ),
             reason,
         )
+    finally:
+        _cleanup_temp_dir(tmp_path, docker_bin, image)

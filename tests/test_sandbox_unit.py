@@ -226,11 +226,13 @@ def test_run_sandboxed_pytest_flags_timeout_oom_and_cleanup(tmp_path, monkeypatc
             proc.stdout = io.BytesIO(b"pytest output\n")
             proc.stderr = io.BytesIO(b"")
             if mode == "timeout":
-                proc.wait.side_effect = [subprocess.TimeoutExpired(cmd=cmd, timeout=5), 137]
-                proc.returncode = 137
+                proc.returncode = None
+                proc.poll.side_effect = lambda: proc.returncode
+                proc.wait.side_effect = lambda timeout=None: proc.returncode if proc.returncode is not None else 137
             else:
-                proc.wait.return_value = 0 if mode == "ok" else 137
                 proc.returncode = 0 if mode == "ok" else 137
+                proc.poll.return_value = proc.returncode
+                proc.wait.return_value = proc.returncode
             return proc
 
         return fake_popen
@@ -294,11 +296,15 @@ def test_run_sandboxed_pytest_flags_timeout_oom_and_cleanup(tmp_path, monkeypatc
 
     # 3) Timeout -> docker kill + docker rm -f -> TIMEOUT
     docker_calls.clear()
-    monkeypatch.setattr(sandbox_mod.subprocess, "Popen", make_fake_popen("timeout"))
-    monkeypatch.setattr(sandbox_mod.subprocess, "run", make_fake_subproc_run("false"))
-    t_res, _ = run_sandboxed_pytest(
-        sub_dir, tests_dir, TaskLimits(timeout_s=5), "pygrader-cs1:latest", include_cases=True
-    )
+    fake_t = {"now": 100.0}
+    with monkeypatch.context() as mp:
+        mp.setattr(sandbox_mod.time, "monotonic", lambda: fake_t["now"])
+        mp.setattr(sandbox_mod.time, "sleep", lambda s: fake_t.__setitem__("now", fake_t["now"] + s))
+        mp.setattr(sandbox_mod.subprocess, "Popen", make_fake_popen("timeout"))
+        mp.setattr(sandbox_mod.subprocess, "run", make_fake_subproc_run("false"))
+        t_res, _ = run_sandboxed_pytest(
+            sub_dir, tests_dir, TaskLimits(timeout_s=5), "pygrader-cs1:latest", include_cases=True
+        )
     assert t_res.verdict == "TIMEOUT"
     assert any(c[1] == "kill" for c in docker_calls)
     assert any(c[1:3] == ["rm", "-f"] for c in docker_calls)
@@ -306,6 +312,7 @@ def test_run_sandboxed_pytest_flags_timeout_oom_and_cleanup(tmp_path, monkeypatc
     # 4) Report directory flood (> 100 files) -> SANDBOX_ERROR + rm -f
     docker_calls.clear()
     monkeypatch.setattr(sandbox_mod.subprocess, "Popen", make_fake_popen("flood"))
+    monkeypatch.setattr(sandbox_mod.subprocess, "run", make_fake_subproc_run("false"))
     f_res, _ = run_sandboxed_pytest(
         sub_dir, tests_dir, TaskLimits(), "pygrader-cs1:latest", include_cases=True
     )
@@ -400,3 +407,212 @@ def test_docker_log_driver_none_smoke(tmp_path):
         check=True,
     )
     assert ps.stdout.strip() == ""
+
+
+def test_live_watchdog_kills_active_run_and_recovers_chmod000(tmp_path, monkeypatch):
+    sub_dir = tmp_path / "sub"
+    sub_dir.mkdir()
+    (sub_dir / "solution.py").write_text("x = 1\n", encoding="utf-8")
+    tests_dir = tmp_path / "tests"
+    _write_test(tests_dir, "test_vis.py", "def test_ok():\n    assert True\n")
+
+    docker_calls: list[list[str]] = []
+    recorded_cmds: list[list[str]] = []
+    created_tmp_roots: list[Path] = []
+
+    class _ActiveReportFloodProc:
+        def __init__(self, report_dir: Path, canary: str, mode: str) -> None:
+            self.report_dir = report_dir
+            self.canary = canary
+            self.mode = mode
+            self.returncode: int | None = None
+            self._polls = 0
+            self.stdout = io.BytesIO(b"A" * (260 * 1024))
+            self.stderr = io.BytesIO(b"")
+
+        def poll(self):
+            self._polls += 1
+            if self.mode == "active_flood" and self._polls == 1:
+                for i in range(105):
+                    (self.report_dir / f"flood_{i}.txt").write_text("x", encoding="utf-8")
+            elif self.mode == "chmod000" and self._polls == 1:
+                locked = self.report_dir / "locked_subdir"
+                locked.mkdir(exist_ok=True)
+                (locked / "secret.txt").write_text("x", encoding="utf-8")
+                os.chmod(locked, 0o000)
+            elif self.mode == "stream_ok":
+                (self.report_dir / "junit.xml").write_text(
+                    "<testsuite>"
+                    '<testcase classname="test_vis" name="test_ok" time="0.002" />'
+                    f'<testcase classname="z" name="{self.canary}" time="0.001" />'
+                    "</testsuite>",
+                    encoding="utf-8",
+                )
+                self.returncode = 0
+                return 0
+            elif self.mode in ("exit_137_no_oom", "exit_126", "exit_127"):
+                self.returncode = 137 if self.mode == "exit_137_no_oom" else int(self.mode.split("_")[1])
+                return self.returncode
+            return self.returncode
+
+        def wait(self, timeout=None):
+            if self.returncode is None:
+                self.returncode = 137
+            return self.returncode
+
+        def kill(self):
+            self.returncode = 137
+
+    active_procs: list[_ActiveReportFloodProc] = []
+
+    def fake_popen(cmd, stdout=None, stderr=None, **kwargs):
+        recorded_cmds.append(list(cmd))
+        report_dir = _extract_report_dir_from_cmd(cmd)
+        created_tmp_roots.append(report_dir.parent)
+        canary = _extract_canary_from_cmd(cmd)
+        proc = _ActiveReportFloodProc(report_dir, canary, fake_popen.mode)
+        active_procs.append(proc)
+        return proc
+
+    fake_popen.mode = "stream_ok"
+
+    def fake_run(cmd, **kwargs):
+        docker_calls.append(list(cmd))
+        if len(cmd) >= 2 and cmd[1] == "kill" and active_procs:
+            active_procs[-1].returncode = 137
+        if len(cmd) >= 2 and cmd[1] == "inspect":
+            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="false\n", stderr="")
+        return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(sandbox_mod.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(sandbox_mod.subprocess, "run", fake_run)
+
+    # 1) Verify -e HOME=/tmp, /workspace/submission, -w /workspace, and 64 KiB stream cap
+    res, err = run_sandboxed_pytest(
+        sub_dir, tests_dir, TaskLimits(timeout_s=3), "pygrader-cs1:latest", include_cases=True
+    )
+    assert res.verdict == "OK" and err is None
+    cmd = recorded_cmds[-1]
+    assert "-e" in cmd and "HOME=/tmp" in cmd
+    assert "PYTHONPATH=/workspace/submission" in cmd
+    assert "-w" in cmd and cmd[cmd.index("-w") + 1] == "/workspace"
+    assert any(tok.endswith(":/workspace/submission:ro") for tok in cmd)
+
+    # 2) Live watchdog kills active run when >100 files appear BEFORE exit -> SANDBOX_ERROR
+    docker_calls.clear()
+    fake_popen.mode = "active_flood"
+    flood_res, flood_err = run_sandboxed_pytest(
+        sub_dir, tests_dir, TaskLimits(timeout_s=5), "pygrader-cs1:latest", include_cases=True
+    )
+    assert flood_res.verdict == "SANDBOX_ERROR"
+    assert flood_err is not None and "100" in flood_err
+    assert any(c[1] == "kill" for c in docker_calls)
+    assert not created_tmp_roots[-1].exists()
+
+    # 3) Live watchdog kills active run on chmod 000 subdir AND cleans up temp dir cleanly
+    docker_calls.clear()
+    fake_popen.mode = "chmod000"
+    chmod_res, chmod_err = run_sandboxed_pytest(
+        sub_dir, tests_dir, TaskLimits(timeout_s=5), "pygrader-cs1:latest", include_cases=True
+    )
+    assert chmod_res.verdict == "SANDBOX_ERROR"
+    assert chmod_err is not None and "locked_subdir" in chmod_err
+    assert any(c[1] == "kill" for c in docker_calls)
+    assert not created_tmp_roots[-1].exists()
+
+    # 4) Exit 137 with OOMKilled=false and missing junit.xml -> SANDBOX_ERROR (not OOM_KILLED)
+    fake_popen.mode = "exit_137_no_oom"
+    r137, _ = run_sandboxed_pytest(
+        sub_dir, tests_dir, TaskLimits(timeout_s=5), "pygrader-cs1:latest", include_cases=True
+    )
+    assert r137.verdict == "SANDBOX_ERROR"
+
+    # 5) Exit 126/127 without junit.xml -> INFRA_ERROR
+    for bad_mode in ("exit_126", "exit_127"):
+        fake_popen.mode = bad_mode
+        r_inf, _ = run_sandboxed_pytest(
+            sub_dir, tests_dir, TaskLimits(timeout_s=5), "pygrader-cs1:latest", include_cases=True
+        )
+        assert r_inf.verdict == "INFRA_ERROR"
+
+
+def test_timeout_uses_cold_start_plus_two_seconds_margin(tmp_path, monkeypatch):
+    sub_dir = tmp_path / "sub"
+    sub_dir.mkdir()
+    (sub_dir / "solution.py").write_text("x = 1\n", encoding="utf-8")
+    tests_dir = tmp_path / "tests"
+    _write_test(tests_dir, "test_vis.py", "def test_ok():\n    assert True\n")
+
+    class _HangingProc:
+        def __init__(self) -> None:
+            self.returncode: int | None = None
+            self.stdout = io.BytesIO(b"")
+            self.stderr = io.BytesIO(b"")
+
+        def poll(self):
+            return self.returncode
+
+        def wait(self, timeout=None):
+            return self.returncode if self.returncode is not None else 137
+
+        def kill(self):
+            self.returncode = 137
+
+    fake_clock = {"t": 100.0}
+    sleep_calls: list[float] = []
+
+    def fake_monotonic() -> float:
+        return fake_clock["t"]
+
+    def fake_sleep(sec: float) -> None:
+        sleep_calls.append(sec)
+        fake_clock["t"] += sec
+
+    monkeypatch.setattr(sandbox_mod.time, "monotonic", fake_monotonic)
+    monkeypatch.setattr(sandbox_mod.time, "sleep", fake_sleep)
+    monkeypatch.setattr(sandbox_mod.subprocess, "Popen", lambda *a, **kw: _HangingProc())
+    monkeypatch.setattr(
+        sandbox_mod.subprocess,
+        "run",
+        lambda cmd, **kw: subprocess.CompletedProcess(args=cmd, returncode=0, stdout="false\n", stderr=""),
+    )
+
+    res, _ = run_sandboxed_pytest(
+        sub_dir, tests_dir, TaskLimits(timeout_s=3), "pygrader-cs1:latest", include_cases=True
+    )
+    assert res.verdict == "TIMEOUT"
+    # Expected deadline = timeout_s + 2.0 = 5.0 s -> elapsed simulated >= 5.0 s
+    assert sum(sleep_calls) >= 5.0
+
+
+def test_cleanup_dir_uses_docker_fallback_when_host_chmod_fails(tmp_path, monkeypatch):
+    locked = tmp_path / "locked_uid"
+    report = locked / "report"
+    target = report / "nested"
+    target.mkdir(parents=True)
+    (target / "f.txt").write_text("x", encoding="utf-8")
+
+    docker_cmds: list[list[str]] = []
+    real_rmtree = sandbox_mod.shutil.rmtree
+    calls = {"count": 0}
+
+    def flaky_rmtree(path, *args, **kwargs):
+        calls["count"] += 1
+        if calls["count"] <= 4:
+            raise PermissionError(13, "Permission denied", str(target))
+        return real_rmtree(path, *args, **kwargs)
+
+    def fake_run(cmd, **kwargs):
+        docker_cmds.append(list(cmd))
+        return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(sandbox_mod.shutil, "rmtree", flaky_rmtree)
+    monkeypatch.setattr(sandbox_mod.subprocess, "run", fake_run)
+
+    sandbox_mod._cleanup_temp_dir(locked, "docker", "pygrader-cs1:latest")
+    assert not locked.exists()
+    assert any(
+        cmd[:3] == ["docker", "run", "--rm"] and "1000:1000" in cmd and "chmod" in cmd
+        for cmd in docker_cmds
+    )
+
