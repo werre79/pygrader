@@ -1,0 +1,26 @@
+{
+  "id": "task_02_mini_package",
+  "title": "Міні-пакет обробки відомості",
+  "description": "Надішліть .zip архів із пакетом calc/ (__init__.py, parser.py, metrics.py), який експортує у calc/__init__.py функцію evaluate_records(lines: list[str]) -> dict[str, float]. Функція розбирає рядки формату 'student:score' (ігнорує порожні рядки, обрізає пробіли), перевіряє валідність імені та оцінки в межах [0, 100], і повертає {'count', 'average', 'min', 'max'}. У разі відсутності валідних записів або некоректного рядка збуджується ValueError.",
+  "profile": "cs1",
+  "entry_file": "calc/__init__.py",
+  "limits": {
+    "timeout_s": 10,
+    "memory_mb": 256,
+    "cpus": 1.0,
+    "pids_limit": 64
+  },
+  "weights": {
+    "visible_tests": 40.0,
+    "hidden_tests": 40.0,
+    "static_analysis": 20.0
+  },
+  "ruff_rules": {
+    "select": ["E", "F", "W", "B", "I", "C901", "TID251", "S102", "S307"],
+    "max_complexity": 10,
+    "banned_apis": ["socket", "ctypes", "subprocess"],
+    "penalty_per_issue": 2.0,
+    "block_codes": ["TID251", "S102", "S307"],
+    "block_on_violation": false
+  }
+}
