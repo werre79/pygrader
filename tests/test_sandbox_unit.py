@@ -348,6 +348,21 @@ def test_docker_health_and_cleanup_orphan_containers(monkeypatch):
     assert removed == 2
 
 
+def test_report_dir_rejects_unreadable_subdir(tmp_path):
+    report_dir = tmp_path / "report"
+    locked_dir = report_dir / "locked"
+    locked_dir.mkdir(parents=True)
+    (locked_dir / "hidden.txt").write_text("hidden", encoding="utf-8")
+    os.chmod(locked_dir, 0o000)
+    try:
+        err = sandbox_mod._check_report_dir_limits(report_dir)
+    finally:
+        os.chmod(locked_dir, 0o755)
+
+    assert err is not None
+    assert "locked" in err or "unreadable" in err.lower()
+
+
 @pytest.mark.integration
 def test_docker_log_driver_none_smoke(tmp_path):
     sub_dir = tmp_path / "sub"

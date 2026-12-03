@@ -240,10 +240,11 @@ def _read_regular_file_bounded(path: Path, max_bytes: int) -> bytes:
     if lstat.st_size <= 0 or lstat.st_size > max_bytes:
         raise OSError("Report file is empty or exceeds size limit")
 
+    # O_NOFOLLOW blocks symlink swap races; O_NONBLOCK prevents hanging if a student replaces junit.xml with a FIFO.
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     fd = os.open(path, flags)
     try:
-        fstat = os.fstat(fd)
+        fstat = os.fstat(fd)  # Re-verify via fd after open to eliminate lstat-to-open TOCTOU races.
         if not stat.S_ISREG(fstat.st_mode) or fstat.st_size <= 0 or fstat.st_size > max_bytes:
             raise OSError("Opened report descriptor failed regular-file bounds check")
         chunks: list[bytes] = []
@@ -268,22 +269,42 @@ def _check_report_dir_limits(report_dir: Path) -> str | None:
     """Verify report directory stays free of symlinks/FIFOs and within file/byte caps."""
     total_files = 0
     total_bytes = 0
-    for dirpath, dirnames, filenames in os.walk(report_dir, followlinks=False):
+    walk_errors: list[str] = []
+
+    def _on_walk_error(exc: OSError) -> None:
+        # os.walk silently skips PermissionError by default, which would let
+        # student code hide oversized files or symlinks inside chmod-000 dirs.
+        target = exc.filename or str(report_dir)
+        walk_errors.append(f"Unreadable report directory entry: {target}")
+
+    for dirpath, dirnames, filenames in os.walk(
+        report_dir, followlinks=False, onerror=_on_walk_error
+    ):
+        if walk_errors:
+            return walk_errors[0]
         cur_dir = Path(dirpath)
         for dname in dirnames:
-            dst = os.lstat(cur_dir / dname)
+            try:
+                dst = os.lstat(cur_dir / dname)
+            except OSError:
+                return f"Unreadable report directory entry: {dname}"
             if stat.S_ISLNK(dst.st_mode) or not stat.S_ISDIR(dst.st_mode):
                 return "Unsafe directory or symlink in report output"
         for fname in filenames:
             total_files += 1
             if total_files > MAX_REPORT_FILES:
                 return f"Report directory exceeded maximum of {MAX_REPORT_FILES} files"
-            fst = os.lstat(cur_dir / fname)
+            try:
+                fst = os.lstat(cur_dir / fname)
+            except OSError:
+                return f"Unreadable report directory entry: {fname}"
             if stat.S_ISLNK(fst.st_mode) or not stat.S_ISREG(fst.st_mode):
                 return f"Unsafe non-regular file in report output: {fname}"
             total_bytes += fst.st_size
             if total_bytes > MAX_REPORT_DIR_BYTES:
                 return f"Report directory exceeded {MAX_REPORT_DIR_BYTES} byte limit"
+    if walk_errors:
+        return walk_errors[0]
     return None
 
 
@@ -563,6 +584,7 @@ def run_sandboxed_pytest(
     def elapsed_ms() -> int:
         return max(0, round((time.monotonic() - started) * 1000))
 
+    # Container runs as UID 1000 inside --read-only rootfs; report_dir needs 0o777 in case host UID != 1000.
     with tempfile.TemporaryDirectory(prefix="pygrader_run_") as tmp_root:
         tmp_path = Path(tmp_root)
         staging_dir = tmp_path / "tests"
@@ -652,6 +674,7 @@ def run_sandboxed_pytest(
             t_err.join(timeout=2)
 
             if not timed_out:
+                # Inspect cgroup State.OOMKilled before rm -f deletes container metadata (hence no --rm).
                 oom_killed = _inspect_oom_killed(docker_bin, container_name)
         finally:
             _force_remove_container(docker_bin, container_name)
