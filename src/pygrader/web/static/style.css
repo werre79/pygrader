@@ -67,7 +67,7 @@ body {
 }
 
 .container {
-  width: min(100% - 2rem, 1080px);
+  width: min(100% - 2rem, 1140px);
   margin-inline: auto;
 }
 
@@ -175,6 +175,10 @@ h2 {
 .mono {
   font-family: var(--font-mono);
   font-size: 0.9em;
+}
+
+.nowrap {
+  white-space: nowrap;
 }
 
 .mono-tag {

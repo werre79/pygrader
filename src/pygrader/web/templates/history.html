@@ -58,20 +58,20 @@
       <tbody>
         {% for sub in submissions %}
         <tr>
-          <td class="mono"><a href="/submissions/{{ sub.submission_id }}">{{ sub.submission_id[:8] }}</a></td>
-          <td>{{ sub.student_name }}</td>
-          <td class="mono"><a href="/tasks/{{ sub.task_id }}">{{ sub.task_id }}</a></td>
-          <td class="mono">{{ sub.filename }}</td>
-          <td><span class="badge status-badge status-{{ sub.status.lower().replace('_', '-') }}">{{ sub.status }}</span></td>
-          <td>
+          <td class="mono nowrap"><a href="/submissions/{{ sub.submission_id }}">{{ sub.submission_id[:8] }}</a></td>
+          <td class="nowrap">{{ sub.student_name }}</td>
+          <td class="mono nowrap"><a href="/tasks/{{ sub.task_id }}">{{ sub.task_id }}</a></td>
+          <td class="mono nowrap">{{ sub.filename }}</td>
+          <td class="nowrap"><span class="badge status-badge status-{{ sub.status.lower().replace('_', '-') }}">{{ sub.status }}</span></td>
+          <td class="nowrap">
             {% if sub.score is not none %}
               {{ "%.2f"|format(sub.score) }}
             {% else %}
               Н/Д
             {% endif %}
           </td>
-          <td>{{ sub.duration_ms }} мс</td>
-          <td class="mono">{{ sub.created_at }}</td>
+          <td class="nowrap">{{ sub.duration_ms }} мс</td>
+          <td class="mono nowrap">{{ sub.created_at }}</td>
         </tr>
         {% endfor %}
       </tbody>
