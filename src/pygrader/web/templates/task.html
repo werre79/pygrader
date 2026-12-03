@@ -1,0 +1,81 @@
+{% extends "base.html" %}
+{% block title %}{{ task.title }} — PyGrader{% endblock %}
+
+{% block content %}
+<nav class="breadcrumb" aria-label="Навігація по розділу">
+  <a href="/">Задачі</a>
+  <span aria-hidden="true">/</span>
+  <span aria-current="page">{{ task.id }}</span>
+</nav>
+
+<section class="card task-detail">
+  <div class="task-card-top">
+    <span class="badge badge-neutral">{{ task.profile }}</span>
+    <code class="mono-tag">Точка входу: {{ task.entry_file }}</code>
+  </div>
+  <h1>{{ task.title }}</h1>
+  <p class="task-desc-full">{{ task.description }}</p>
+
+  <dl class="stats-grid">
+    <div class="stat-box">
+      <dt>Ліміт часу</dt>
+      <dd>{{ task.limits.timeout_s }} с</dd>
+    </div>
+    <div class="stat-box">
+      <dt>Пам’ять / CPU / PIDs</dt>
+      <dd>{{ task.limits.memory_mb }} МБ · {{ task.limits.cpus }} vCPU · {{ task.limits.pids_limit }}</dd>
+    </div>
+    <div class="stat-box">
+      <dt>Розподіл балів (В / П / С)</dt>
+      <dd>{{ "%.0f"|format(task.weights.visible_tests) }} / {{ "%.0f"|format(task.weights.hidden_tests) }} / {{ "%.0f"|format(task.weights.static_analysis) }}</dd>
+    </div>
+    <div class="stat-box">
+      <dt>Політика Ruff</dt>
+      <dd>C901 ≤ {{ task.ruff_rules.max_complexity }}, −{{ "%.1f"|format(task.ruff_rules.penalty_per_issue) }} / зауваження</dd>
+    </div>
+  </dl>
+</section>
+
+<section class="card form-section" aria-labelledby="submit-heading">
+  <h2 id="submit-heading">Надіслати рішення на перевірку</h2>
+  <p class="muted">Вкажіть ім’я та оберіть один зі способів подання: вставка коду в текстове поле або завантаження файлу.</p>
+
+  <form class="form-stack" method="post" action="/tasks/{{ task.id }}/submit" enctype="multipart/form-data">
+    <div class="field">
+      <label for="student_name">ПІБ або ідентифікатор студента <span class="required-mark" aria-hidden="true">*</span></label>
+      <input
+        id="student_name"
+        name="student_name"
+        type="text"
+        maxlength="{{ max_student_name_length }}"
+        required
+        autocomplete="name"
+        placeholder="Наприклад: Олена Коваль"
+      >
+      <p class="field-hint">Від 1 до {{ max_student_name_length }} символів.</p>
+    </div>
+
+    <div class="field">
+      <label for="code_text">Код Python (до {{ max_code_kb }} КБ)</label>
+      <textarea
+        id="code_text"
+        name="code_text"
+        rows="14"
+        spellcheck="false"
+        placeholder="Вставте код модуля {{ task.entry_file }}..."
+      ></textarea>
+    </div>
+
+    <div class="field">
+      <label for="file">Або завантажте файл <code>.py</code> / архів <code>.zip</code> (до {{ max_file_mb }} МБ)</label>
+      <input id="file" name="file" type="file" accept=".py,.zip">
+      <p class="field-hint">Для багатофайлових пакетів використовуйте <code>.zip</code> архів.</p>
+    </div>
+
+    <div class="form-actions">
+      <button type="submit" class="btn btn-primary">Надіслати на перевірку</button>
+      <a class="btn btn-secondary" href="/submissions?task_id={{ task.id }}">Подання по задачі</a>
+    </div>
+  </form>
+</section>
+{% endblock %}

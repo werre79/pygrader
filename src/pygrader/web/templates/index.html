@@ -1,0 +1,53 @@
+{% extends "base.html" %}
+{% block title %}Задачі — PyGrader{% endblock %}
+
+{% block content %}
+<section class="page-head">
+  <div>
+    <h1>Банк навчальних задач</h1>
+    <p class="muted">Оберіть завдання для перегляду умови, обмежень ресурсів та надсилання рішення.</p>
+  </div>
+  <div class="health-pill {% if docker_health.available and docker_health.image_present %}health-ok{% else %}health-warn{% endif %}" role="status">
+    {% if docker_health.available and docker_health.image_present %}
+      Docker готовий{% if docker_health.cgroup_version %} (cgroup v{{ docker_health.cgroup_version }}){% endif %}
+    {% elif docker_health.available %}
+      Образ пісочниці відсутній
+    {% else %}
+      Docker недоступний
+    {% endif %}
+  </div>
+</section>
+
+{% if config_error %}
+<div class="banner banner-error" role="alert">
+  <strong>Помилка конфігурації задач:</strong> {{ config_error }}
+</div>
+{% endif %}
+
+{% if tasks %}
+<div class="card-grid">
+  {% for task in tasks %}
+  <article class="card task-card">
+    <div class="task-card-top">
+      <span class="badge badge-neutral">{{ task.profile }}</span>
+      <code class="mono-tag">{{ task.entry_file }}</code>
+    </div>
+    <h2 class="card-title"><a href="/tasks/{{ task.id }}">{{ task.title }}</a></h2>
+    <p class="task-id mono">{{ task.id }}</p>
+    <p class="task-desc">{{ task.description }}</p>
+    <dl class="compact-meta">
+      <div><dt>Ліміти</dt><dd>{{ task.limits.timeout_s }} с · {{ task.limits.memory_mb }} МБ · {{ task.limits.pids_limit }} PID</dd></div>
+      <div><dt>Ваги</dt><dd>{{ "%.0f"|format(task.weights.visible_tests) }} / {{ "%.0f"|format(task.weights.hidden_tests) }} / {{ "%.0f"|format(task.weights.static_analysis) }}</dd></div>
+    </dl>
+    <div class="card-actions">
+      <a class="btn btn-primary" href="/tasks/{{ task.id }}">Відкрити та надіслати</a>
+    </div>
+  </article>
+  {% endfor %}
+</div>
+{% else %}
+<section class="card empty-state">
+  <p>Задач не знайдено.</p>
+</section>
+{% endif %}
+{% endblock %}

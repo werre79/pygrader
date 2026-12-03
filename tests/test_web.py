@@ -1,0 +1,494 @@
+from __future__ import annotations
+
+from collections.abc import Callable
+from concurrent.futures import Executor, Future
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+
+from pygrader.config import Settings, resolve_ruff_bin
+from pygrader.models import (
+    GradingResult,
+    HiddenSuiteResult,
+    VisibleSuiteResult,
+)
+from pygrader.models import TestCaseResult as CaseResult
+from pygrader.sandbox import DockerHealth
+from pygrader.storage import INTERRUPTED_REASON, SubmissionStorage
+from pygrader.web.app import MaxBodySizeMiddleware, create_app
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+
+
+class _DeferredExecutor(Executor):
+    """Test executor capturing submitted callables so PENDING state can be inspected deterministically."""
+
+    def __init__(self) -> None:
+        self.pending_jobs: list[tuple[Callable[..., Any], tuple[Any, ...], dict[str, Any]]] = []
+
+    def submit(
+        self,
+        fn: Callable[..., Any],
+        /,
+        *args: Any,
+        **kwargs: Any,
+    ) -> Future[Any]:
+        self.pending_jobs.append((fn, args, kwargs))
+        future: Future[Any] = Future()
+        future.set_result(None)
+        return future
+
+    def run_all(self) -> None:
+        while self.pending_jobs:
+            fn, args, kwargs = self.pending_jobs.pop(0)
+            fn(*args, **kwargs)
+
+
+def _make_settings(tmp_path: Path) -> Settings:
+    data_dir = tmp_path / "data"
+    return Settings(
+        base_dir=PROJECT_ROOT,
+        tasks_dir=PROJECT_ROOT / "tasks",
+        data_dir=data_dir,
+        db_path=data_dir / "pygrader.db",
+        runs_dir=data_dir / "runs",
+        ruff_bin=resolve_ruff_bin(),
+        max_workers=1,
+    )
+
+
+def _seed_result(
+    storage: SubmissionStorage,
+    submission_id: str,
+    *,
+    task_id: str = "task_01_grade_stats",
+    student_name: str = "Тестовий Студент",
+    status: str = "PENDING",
+    score: float | None = None,
+    created_at: str = "2026-12-03T12:00:00+02:00",
+) -> None:
+    storage.save_result(
+        GradingResult(
+            submission_id=submission_id,
+            task_id=task_id,
+            student_name=student_name,
+            filename="solution.py",
+            created_at=created_at,
+            duration_ms=0,
+            status=status,  # type: ignore[arg-type]
+            score=score,
+            max_score=100.0,
+        )
+    )
+
+
+def test_lifespan_recovers_stuck_jobs_and_cleans_web_containers(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = _make_settings(tmp_path)
+    storage = SubmissionStorage(settings.db_path)
+    storage.init_db()
+    running_id = "11111111-1111-4111-8111-111111111111"
+    pending_id = "22222222-2222-4222-8222-222222222222"
+    _seed_result(storage, running_id, status="RUNNING", score=None)
+    _seed_result(storage, pending_id, status="PENDING", score=None)
+
+    cleanup_calls: list[tuple[str, str]] = []
+
+    def fake_cleanup(docker_bin: str = "docker", owner: str = "web") -> int:
+        cleanup_calls.append((docker_bin, owner))
+        return 1
+
+    monkeypatch.setattr("pygrader.web.app.cleanup_orphan_containers", fake_cleanup)
+    monkeypatch.setattr(
+        "pygrader.web.app.check_docker_health",
+        lambda _bin, _img: DockerHealth(available=True, image_present=True, cgroup_version="2"),
+    )
+
+    app = create_app(settings=settings, executor=_DeferredExecutor())
+    with TestClient(app) as client:
+        resp = client.get("/api/v1/health")
+        assert resp.status_code == 200
+        assert resp.json()["docker_available"] is True
+
+        page = client.get(f"/submissions/{running_id}")
+        assert page.status_code == 200
+        assert "INFRA_ERROR" in page.text
+        assert '<meta http-equiv="refresh"' not in page.text
+
+    assert cleanup_calls == [(settings.docker_bin, "web")]
+    for sub_id in (running_id, pending_id):
+        recovered = storage.get_submission(sub_id)
+        assert recovered is not None
+        assert recovered.status == "INFRA_ERROR"
+        assert recovered.score is None
+        assert recovered.breakdown is None
+        assert recovered.error_reason == INTERRUPTED_REASON
+
+
+def test_web_submit_empty_invalid_oversized_and_render(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = _make_settings(tmp_path)
+    monkeypatch.setattr("pygrader.web.app.cleanup_orphan_containers", lambda *_a, **_kw: 0)
+    monkeypatch.setattr(
+        "pygrader.web.app.check_docker_health",
+        lambda _bin, _img: DockerHealth(available=True, image_present=True, cgroup_version="2"),
+    )
+
+    def fake_sandbox(
+        submission_dir: Path,
+        tests_dir: Path,
+        limits: Any,
+        image: str,
+        *,
+        include_cases: bool = True,
+        owner: str = "web",
+        docker_bin: str = "docker",
+        expected_tests: list[str] | None = None,
+    ) -> tuple[VisibleSuiteResult | HiddenSuiteResult, str | None]:
+        if include_cases:
+            return (
+                VisibleSuiteResult(
+                    verdict="OK",
+                    duration_ms=42,
+                    passed=3,
+                    total=3,
+                    cases=[
+                        CaseResult(name="test_visible_basic", status="passed", duration_ms=10),
+                        CaseResult(name="test_visible_empty", status="passed", duration_ms=11),
+                        CaseResult(name="test_visible_bounds", status="passed", duration_ms=12),
+                    ],
+                ),
+                None,
+            )
+        return (HiddenSuiteResult(verdict="OK", duration_ms=39, passed=3, total=3), None)
+
+    monkeypatch.setattr("pygrader.grader.run_sandboxed_pytest", fake_sandbox)
+
+    executor = _DeferredExecutor()
+    app = create_app(settings=settings, executor=executor)
+
+    with TestClient(app) as client:
+        index_resp = client.get("/")
+        assert index_resp.status_code == 200
+        assert "task_01_grade_stats" in index_resp.text
+        assert "task_02_mini_package" in index_resp.text
+
+        task_resp = client.get("/tasks/task_01_grade_stats")
+        assert task_resp.status_code == 200
+        assert "/tasks/task_01_grade_stats/submit" in task_resp.text
+        assert "solution.py" in task_resp.text
+
+        assert client.get("/tasks/unknown").status_code == 404
+        assert client.get("/submissions/not-a-uuid").status_code == 404
+        assert client.get("/api/v1/submissions/not-a-uuid/download").status_code == 404
+
+        empty_submit = client.post(
+            "/tasks/task_01_grade_stats/submit",
+            data={"student_name": "Олена Коваль", "code_text": "   "},
+            follow_redirects=False,
+        )
+        assert empty_submit.status_code == 303
+        location = empty_submit.headers["location"]
+        assert location.startswith("/submissions/")
+        empty_page = client.get(location)
+        assert empty_page.status_code == 200
+        assert "INVALID_SUBMISSION" in empty_page.text
+        assert "0.0" in empty_page.text
+        assert '<meta http-equiv="refresh"' not in empty_page.text
+
+        oversized_code = "x = 1\n" * 100_000  # ~600 KB > 512 KB, under 3 MB HTTP limit
+        code_too_big = client.post(
+            "/tasks/task_01_grade_stats/submit",
+            data={"student_name": "Олена Коваль", "code_text": oversized_code},
+            follow_redirects=False,
+        )
+        assert code_too_big.status_code == 303
+        code_too_big_page = client.get(code_too_big.headers["location"])
+        assert code_too_big_page.status_code == 200
+        assert "INVALID_SUBMISSION" in code_too_big_page.text
+        assert "0.0" in code_too_big_page.text
+
+        long_name = "А" * 121
+        name_too_long = client.post(
+            "/tasks/task_01_grade_stats/submit",
+            data={
+                "student_name": long_name,
+                "code_text": "def summarize_grades(grades):\n    return {}\n",
+            },
+            follow_redirects=False,
+        )
+        assert name_too_long.status_code == 303
+        name_page = client.get(name_too_long.headers["location"])
+        assert name_page.status_code == 200
+        assert "INVALID_SUBMISSION" in name_page.text
+        assert "0.0" in name_page.text
+
+        over_http_limit = client.post(
+            "/tasks/task_01_grade_stats/submit",
+            data={"student_name": "Test", "code_text": "a" * (3 * 1024 * 1024 + 64)},
+            follow_redirects=False,
+        )
+        assert over_http_limit.status_code == 413
+
+        valid_code = (
+            "def summarize_grades(grades: list[int | float]) -> dict[str, float | int]:\n"
+            "    if not grades or any(g < 0 or g > 100 for g in grades):\n"
+            "        raise ValueError('invalid')\n"
+            "    return {\n"
+            "        'count': len(grades),\n"
+            "        'average': round(sum(grades) / len(grades), 2),\n"
+            "        'min': min(grades),\n"
+            "        'max': max(grades),\n"
+            "        'passed': sum(1 for g in grades if g >= 60),\n"
+            "    }\n"
+        )
+        api_resp = client.post(
+            "/api/v1/tasks/task_01_grade_stats/submissions",
+            json={"student_name": "Іван Петренко", "code_text": valid_code},
+        )
+        assert api_resp.status_code == 202
+        api_payload = api_resp.json()
+        sub_id = api_payload["submission_id"]
+        assert api_resp.headers["location"] == f"/api/v1/submissions/{sub_id}"
+        assert api_payload["status"] in {"PENDING", "RUNNING", "PASSED", "SYNTAX_ERROR"}
+
+        pending_html = client.get(f"/submissions/{sub_id}")
+        assert pending_html.status_code == 200
+        assert '<meta http-equiv="refresh" content="2">' in pending_html.text
+
+        executor.run_all()
+
+        done_html = client.get(f"/submissions/{sub_id}")
+        assert done_html.status_code == 200
+        assert '<meta http-equiv="refresh"' not in done_html.text
+        assert "PASSED" in done_html.text
+        assert "100.00" in done_html.text
+        assert "test_visible_basic" in done_html.text
+        assert "3 / 3" in done_html.text
+        assert "test_hidden_" not in done_html.text
+        assert str(tmp_path) not in done_html.text
+        assert "Traceback" not in done_html.text
+
+        api_get = client.get(f"/api/v1/submissions/{sub_id}")
+        assert api_get.status_code == 200
+        parsed_report = GradingResult.model_validate(api_get.json())
+        assert parsed_report.status == "PASSED"
+        assert parsed_report.score == 100.0
+        assert api_get.json()["hidden_suite"] == {
+            "verdict": "OK",
+            "duration_ms": 39,
+            "passed": 3,
+            "total": 3,
+        }
+        assert "test_hidden_" not in api_get.text
+        assert str(tmp_path) not in api_get.text
+
+        dl_resp = client.get(f"/api/v1/submissions/{sub_id}/download")
+        assert dl_resp.status_code == 200
+        assert "application/json" in dl_resp.headers["content-type"]
+        assert f"{sub_id}.json" in dl_resp.headers["content-disposition"]
+        assert GradingResult.model_validate_json(dl_resp.text).submission_id == sub_id
+
+
+def test_history_filtering_pagination_and_api_validation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = _make_settings(tmp_path)
+    monkeypatch.setattr("pygrader.web.app.cleanup_orphan_containers", lambda *_a, **_kw: 0)
+    monkeypatch.setattr(
+        "pygrader.web.app.check_docker_health",
+        lambda _bin, _img: DockerHealth(available=False, image_present=False, error="down"),
+    )
+    storage = SubmissionStorage(settings.db_path)
+    storage.init_db()
+    _seed_result(
+        storage,
+        "aaaa1111-1111-4111-8111-111111111111",
+        task_id="task_01_grade_stats",
+        student_name="First",
+        status="PASSED",
+        score=100.0,
+        created_at="2026-12-03T10:00:00+02:00",
+    )
+    _seed_result(
+        storage,
+        "bbbb2222-2222-4222-8222-222222222222",
+        task_id="task_01_grade_stats",
+        student_name="Second",
+        status="PASSED",
+        score=90.0,
+        created_at="2026-12-03T11:00:00+02:00",
+    )
+    _seed_result(
+        storage,
+        "cccc3333-3333-4333-8333-333333333333",
+        task_id="task_02_mini_package",
+        student_name="Third",
+        status="FAILED",
+        score=10.0,
+        created_at="2026-12-03T12:00:00+02:00",
+    )
+
+    app = create_app(settings=settings, executor=_DeferredExecutor())
+    with TestClient(app) as client:
+        page = client.get("/submissions?task_id=task_01_grade_stats&status=PASSED&limit=1&offset=1")
+        assert page.status_code == 200
+        assert "First" in page.text
+        assert "Second" not in page.text
+        assert "Third" not in page.text
+
+        tasks_api = client.get("/api/v1/tasks")
+        assert tasks_api.status_code == 200
+        assert len(tasks_api.json()) == 2
+
+        assert (
+            client.post(
+                "/api/v1/tasks/unknown/submissions",
+                json={"student_name": "X", "code_text": "x=1"},
+            ).status_code
+            == 404
+        )
+        assert (
+            client.post(
+                "/api/v1/tasks/task_01_grade_stats/submissions",
+                json={"student_name": " ", "code_text": "x=1"},
+            ).status_code
+            == 422
+        )
+        assert (
+            client.post(
+                "/api/v1/tasks/task_01_grade_stats/submissions",
+                json={"student_name": "X", "code_text": "a" * (512 * 1024 + 1)},
+            ).status_code
+            == 422
+        )
+
+
+@pytest.mark.anyio
+async def test_max_body_size_middleware_rejects_streamed_body_without_content_length(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = _make_settings(tmp_path)
+    monkeypatch.setattr("pygrader.web.app.cleanup_orphan_containers", lambda *_a, **_kw: 0)
+    app = create_app(settings=settings, executor=_DeferredExecutor())
+
+    # Wrap via ASGI directly using httpx AsyncClient without a Content-Length header
+    async def chunk_stream() -> Any:
+        chunk = b"x" * (512 * 1024)
+        for _ in range(7):  # 3.5 MB > 3 MB
+            yield chunk
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        resp = await client.post(
+            "/tasks/task_01_grade_stats/submit",
+            content=chunk_stream(),
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )
+    assert resp.status_code == 413
+
+    async def multipart_stream() -> Any:
+        yield (
+            b'--b1\r\nContent-Disposition: form-data; name="student_name"\r\n\r\n'
+            b"Alice\r\n"
+            b'--b1\r\nContent-Disposition: form-data; name="file"; filename="big.zip"\r\n'
+            b"Content-Type: application/zip\r\n\r\n"
+        )
+        chunk = b"P" * (512 * 1024)
+        for _ in range(7):
+            yield chunk
+        yield b"\r\n--b1--\r\n"
+
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        mp_resp = await client.post(
+            "/tasks/task_01_grade_stats/submit",
+            content=multipart_stream(),
+            headers={"Content-Type": "multipart/form-data; boundary=b1"},
+        )
+    assert mp_resp.status_code == 413
+    assert MaxBodySizeMiddleware is not None
+
+
+def test_default_executor_runs_web_owner_and_oversized_upload_rejected(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = _make_settings(tmp_path)
+    monkeypatch.setattr("pygrader.web.app.cleanup_orphan_containers", lambda *_a, **_kw: 0)
+    monkeypatch.setattr(
+        "pygrader.web.app.check_docker_health",
+        lambda _bin, _img: DockerHealth(available=True, image_present=True, cgroup_version="2"),
+    )
+    observed_owners: list[str] = []
+
+    def fake_sandbox(
+        submission_dir: Path,
+        tests_dir: Path,
+        limits: Any,
+        image: str,
+        *,
+        include_cases: bool = True,
+        owner: str = "web",
+        docker_bin: str = "docker",
+        expected_tests: list[str] | None = None,
+    ) -> tuple[VisibleSuiteResult | HiddenSuiteResult, str | None]:
+        observed_owners.append(owner)
+        if include_cases:
+            return (
+                VisibleSuiteResult(
+                    verdict="OK",
+                    duration_ms=10,
+                    passed=1,
+                    total=1,
+                    cases=[CaseResult(name="test_one", status="passed", duration_ms=5)],
+                ),
+                None,
+            )
+        return (HiddenSuiteResult(verdict="OK", duration_ms=10, passed=1, total=1), None)
+
+    monkeypatch.setattr("pygrader.grader.run_sandboxed_pytest", fake_sandbox)
+
+    app = create_app(settings=settings)
+    with TestClient(app) as client:
+        oversized_file = b"x" * (2 * 1024 * 1024 + 128)  # > 2 MB upload limit, < 3 MB ASGI limit
+        too_big = client.post(
+            "/tasks/task_01_grade_stats/submit",
+            data={"student_name": "Марія Іванчук"},
+            files={"file": ("solution.py", oversized_file, "text/x-python")},
+            follow_redirects=False,
+        )
+        assert too_big.status_code == 303
+        too_big_page = client.get(too_big.headers["location"])
+        assert too_big_page.status_code == 200
+        assert "INVALID_SUBMISSION" in too_big_page.text
+        assert "0.0" in too_big_page.text
+
+        good = client.post(
+            "/tasks/task_01_grade_stats/submit",
+            data={"student_name": "Марія Іванчук"},
+            files={
+                "file": (
+                    "solution.py",
+                    b"def summarize_grades(grades):\n    return {'count': len(grades)}\n",
+                    "text/x-python",
+                )
+            },
+            follow_redirects=False,
+        )
+        assert good.status_code == 303
+        sub_id = good.headers["location"].rsplit("/", 1)[-1]
+
+    # On lifespan exit, default ThreadPoolExecutor waits for queued grading jobs to complete.
+    finished = SubmissionStorage(settings.db_path).get_submission(sub_id)
+    assert finished is not None
+    assert finished.status == "PASSED"
+    assert observed_owners == ["web", "web"]
