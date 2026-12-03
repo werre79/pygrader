@@ -815,7 +815,7 @@ def summarize_grades(grades):
     assert res.score == 0.0
 
 
-def test_6e_dos_report_empty_dir_flood(fast_timeout_settings: Settings) -> None:
+def test_6e_dos_report_empty_dir_flood(integration_settings: Settings) -> None:
     dir_flood_code = '''\
 import os
 
@@ -828,7 +828,7 @@ def summarize_grades(grades):
     res = grade_submission(
         "task_01_grade_stats",
         SubmissionInput(student_name="DirFlood", code_text=dir_flood_code),
-        fast_timeout_settings,
+        integration_settings,
     )
     assert res.status == "SANDBOX_ERROR"
     assert res.score == 0.0
@@ -946,7 +946,7 @@ def test_3d_sitecustomize_tini_spoof_exit_126_not_infra(
 
 
 def test_6f_dos_chmod000_report_root_sanitized_and_cleaned(
-    fast_timeout_settings: Settings,
+    integration_settings: Settings,
 ) -> None:
     chmod_code = '''\
 import os
@@ -959,7 +959,7 @@ def summarize_grades(grades):
     res = grade_submission(
         "task_01_grade_stats",
         SubmissionInput(student_name="ChmodRoot", code_text=chmod_code),
-        fast_timeout_settings,
+        integration_settings,
     )
     assert res.status == "SANDBOX_ERROR"
     assert res.score == 0.0
