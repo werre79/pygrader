@@ -831,3 +831,38 @@ def test_importing_web_app_builds_no_application_or_settings() -> None:
     )
     proc = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, proc.stderr
+
+
+def test_prepared_and_final_results_carry_task_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pygrader import grader
+    from pygrader.tasks import load_task
+
+    settings = _make_settings(tmp_path)
+    storage = SubmissionStorage(settings.db_path)
+    storage.init_db()
+    task = load_task("task_01_grade_stats", settings.tasks_dir)
+
+    def fake_sandbox(*args, include_cases: bool, **kwargs):
+        if include_cases:
+            return VisibleSuiteResult(verdict="OK", duration_ms=1, passed=1, total=1, cases=[]), None
+        return HiddenSuiteResult(verdict="OK", duration_ms=1, passed=1, total=1), None
+
+    monkeypatch.setattr(grader, "run_sandboxed_pytest", fake_sandbox)
+    pending, sub_dir = grader.prepare_submission(
+        task,
+        grader.SubmissionInput(student_name="Student", code_text=_valid_solution_code()),
+        settings,
+        storage,
+        task_version=3,
+    )
+    assert sub_dir is not None
+    assert pending.task_version == 3
+    final = grader.execute_grading(pending.submission_id, task, sub_dir, settings, storage)
+
+    assert final.task_version == 3
+    assert final.task_title == task.title
+    assert final.weights == task.weights
+    stored = storage.get_submission(pending.submission_id)
+    assert stored is not None and stored.task_version == 3 and stored.weights == task.weights
