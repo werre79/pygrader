@@ -579,46 +579,70 @@ def _kill_container(docker_bin: str, container_name: str) -> None:
         pass
 
 
-def _cleanup_temp_dir(path: Path, docker_bin: str, image: str) -> None:
+def _run_helper_container(
+    docker_bin: str,
+    image: str,
+    owner: str,
+    command: list[str],
+    *,
+    mounts: tuple[str, ...] = (),
+    timeout_s: int,
+) -> subprocess.CompletedProcess[str] | None:
+    """Run a short-lived labeled, resource-limited helper container; force-remove it on timeout."""
+    name = f"pygrader_helper_{uuid.uuid4().hex}"
+    cmd = [
+        docker_bin,
+        "run",
+        "--rm",
+        "--name",
+        name,
+        "--label",
+        "pygrader.managed=1",
+        "--label",
+        f"pygrader.owner={owner}",
+        "--pull=never",
+        "--log-driver=none",
+        "--network=none",
+        "--read-only",
+        "--cap-drop=ALL",
+        "--security-opt=no-new-privileges:true",
+        "--memory=64m",
+        "--pids-limit=16",
+        "--user",
+        SANDBOX_USER,
+    ]
+    for mount in mounts:
+        cmd.extend(["-v", mount])
+    cmd.extend([image, *command])
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s, check=False)
+    except subprocess.TimeoutExpired:
+        # Killing the docker CLI does not stop the container; remove it by name.
+        _force_remove_container(docker_bin, name)
+        return None
+    except OSError:
+        return None
+
+
+def _cleanup_temp_dir(path: Path, docker_bin: str, image: str, *, owner: str = "cli") -> None:
     """Remove temporary sandbox directory, recovering chmod 000 entries via helper container if needed."""
     cleanup_tree(path, fallback_ignore_errors=False)
     if path.exists():
         report_dir = path / "report"
         if report_dir.exists():
-            try:
-                subprocess.run(
-                    [
-                        docker_bin,
-                        "run",
-                        "--rm",
-                        "--pull=never",
-                        "--log-driver=none",
-                        "--network=none",
-                        "--read-only",
-                        "--cap-drop=ALL",
-                        "--security-opt=no-new-privileges:true",
-                        "--memory=64m",
-                        "--pids-limit=16",
-                        "--user",
-                        SANDBOX_USER,
-                        "-v",
-                        f"{report_dir}:/workspace/report:rw",
-                        image,
-                        "sh",
-                        "-c",
-                        # Files created by the sandbox UID can only be unlocked and removed by it.
-                        (
-                            "chmod -R u+rwx /workspace/report; "
-                            "find /workspace/report -mindepth 1 -delete"
-                        ),
-                    ],
-                    capture_output=True,
-                    text=True,
-                    timeout=10,
-                    check=False,
-                )
-            except (OSError, subprocess.TimeoutExpired):
-                pass
+            _run_helper_container(
+                docker_bin,
+                image,
+                owner,
+                [
+                    "sh",
+                    "-c",
+                    # Files created by the sandbox UID can only be unlocked and removed by it.
+                    "chmod -R u+rwx /workspace/report; find /workspace/report -mindepth 1 -delete",
+                ],
+                mounts=(f"{report_dir}:/workspace/report:rw",),
+                timeout_s=10,
+            )
         cleanup_tree(path, fallback_ignore_errors=True, retries=1)
 
 
@@ -766,34 +790,10 @@ def _run_container_with_watchdog(
     )
 
 
-def _probe_image_pytest(docker_bin: str, image: str) -> bool:
+def _probe_image_pytest(docker_bin: str, image: str, *, owner: str = "cli") -> bool:
     """Verify whether the runtime image itself can execute pytest without student mounts."""
-    try:
-        proc = subprocess.run(
-            [
-                docker_bin,
-                "run",
-                "--rm",
-                "--pull=never",
-                "--log-driver=none",
-                "--network=none",
-                "--read-only",
-                "--cap-drop=ALL",
-                "--security-opt=no-new-privileges:true",
-                "--user",
-                SANDBOX_USER,
-                image,
-                "pytest",
-                "--version",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=5,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return False
-    return proc.returncode == 0
+    proc = _run_helper_container(docker_bin, image, owner, ["pytest", "--version"], timeout_s=5)
+    return proc is not None and proc.returncode == 0
 
 
 def _is_runtime_infra_failure(
@@ -802,6 +802,7 @@ def _is_runtime_infra_failure(
     *,
     docker_bin: str,
     image: str,
+    owner: str = "cli",
 ) -> bool:
     """Distinguish container startup/exec failure from student os._exit(125/126/127)."""
     state = execution.container_state
@@ -820,7 +821,7 @@ def _is_runtime_infra_failure(
     ):
         # Confirm via clean unmounted image probe so student sitecustomize.py/pytest.py
         # cannot spoof tini's startup error into an unearned INFRA_ERROR.
-        return not _probe_image_pytest(docker_bin, image)
+        return not _probe_image_pytest(docker_bin, image, owner=owner)
     return False
 
 
@@ -943,6 +944,7 @@ def run_sandboxed_pytest(
                 stderr_text,
                 docker_bin=docker_bin,
                 image=image,
+                owner=owner,
             ):
                 infra_msg = (
                     stderr_text
@@ -990,4 +992,4 @@ def run_sandboxed_pytest(
             reason,
         )
     finally:
-        _cleanup_temp_dir(tmp_path, docker_bin, image)
+        _cleanup_temp_dir(tmp_path, docker_bin, image, owner=owner)

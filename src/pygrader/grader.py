@@ -72,16 +72,16 @@ def _write_results_json(run_dir: Path, result: GradingResult) -> None:
     results_path.write_text(result.model_dump_json(indent=2), encoding="utf-8")
 
 
-def _sanitize_sandbox_error(
+def _sanitize_error_reason(
     message: str | None,
     settings: Settings,
     fallback: str = "Test suite failed sandbox verification",
 ) -> str:
-    """Strip host filesystem paths from sandbox diagnostics shown to students."""
+    """Strip host filesystem paths from any diagnostic stored in reports shown to students."""
     if not message:
         return fallback
     cleaned = _TMP_SANDBOX_PATH_RE.sub("<sandbox>", sanitize_utf8_text(message))
-    for root in (settings.runs_dir, settings.tasks_dir, settings.base_dir):
+    for root in (settings.runs_dir, settings.tasks_dir, settings.data_dir, settings.base_dir):
         cleaned = cleaned.replace(str(root), "<host>")
     return cleaned[:MAX_ERROR_REASON_LENGTH]
 
@@ -226,9 +226,7 @@ def prepare_submission(
             created_at=_now_iso(),
             duration_ms=elapsed_ms(),
             status="INFRA_ERROR",
-            error_reason=sanitize_utf8_text(f"Failed to stage submission: {exc}")[
-                :MAX_ERROR_REASON_LENGTH
-            ],
+            error_reason=_sanitize_error_reason(f"Failed to stage submission: {exc}", settings),
             score=None,
             max_score=max_score,
         )
@@ -357,14 +355,12 @@ def _run_phases(
         if raw_suite.verdict == "OK":
             return raw_suite, True, None, None
         is_infra = raw_suite.verdict == "INFRA_ERROR"
-        reason = (
-            sanitize_utf8_text(err_msg or infra_fallback)[:MAX_ERROR_REASON_LENGTH]
+        reason = _sanitize_error_reason(
+            err_msg,
+            settings,
+            fallback=infra_fallback
             if is_infra
-            else _sanitize_sandbox_error(
-                err_msg,
-                settings,
-                fallback=sandbox_fallback or f"{label} verdict: {raw_suite.verdict}",
-            )
+            else (sandbox_fallback or f"{label} verdict: {raw_suite.verdict}"),
         )
         return raw_suite, False, (None if is_infra else 0.0), reason
 
@@ -514,7 +510,7 @@ def execute_grading(
             created_at=created_at,
             duration_ms=elapsed_ms(),
             status="INFRA_ERROR",
-            error_reason=sanitize_utf8_text(str(exc))[:MAX_ERROR_REASON_LENGTH],
+            error_reason=_sanitize_error_reason(str(exc), settings),
             score=None,
             max_score=max_score,
         )
@@ -527,9 +523,9 @@ def execute_grading(
             created_at=created_at,
             duration_ms=elapsed_ms(),
             status="INFRA_ERROR",
-            error_reason=sanitize_utf8_text(
-                f"Unexpected grading error: {type(exc).__name__}: {exc}"
-            )[:MAX_ERROR_REASON_LENGTH],
+            error_reason=_sanitize_error_reason(
+                f"Unexpected grading error: {type(exc).__name__}: {exc}", settings
+            ),
             score=None,
             max_score=max_score,
         )

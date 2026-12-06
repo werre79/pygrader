@@ -673,3 +673,51 @@ def test_bad_task_entry_file_raises_infra_config_error_not_invalid_submission(
             settings,
         )
 
+
+
+def test_infra_error_reasons_strip_host_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pygrader import grader
+    from pygrader.static_analysis import InfraToolError
+
+    settings = _make_settings(tmp_path)
+    host_markers = (str(tmp_path), str(settings.tasks_dir), str(settings.runs_dir))
+
+    def assert_clean(res) -> None:
+        assert res.status == "INFRA_ERROR"
+        assert res.error_reason is not None and "<host>" in res.error_reason
+        for marker in host_markers:
+            assert marker not in res.error_reason
+        stored = (settings.runs_dir / res.submission_id / "results.json").read_text(encoding="utf-8")
+        assert str(tmp_path) not in stored
+
+    hidden_dir = settings.tasks_dir / "task_01_grade_stats" / "tests_hidden"
+    monkeypatch.setattr(
+        grader,
+        "run_sandboxed_pytest",
+        lambda *a, include_cases, **kw: (
+            VisibleSuiteResult(verdict="INFRA_ERROR", duration_ms=5, passed=0, total=0, cases=[]),
+            f"Test suite validation failed: Tests directory not found: {hidden_dir}",
+        ),
+    )
+    submit = grader.SubmissionInput(student_name="S", code_text=_valid_solution_code())
+    assert_clean(grader.grade_submission("task_01_grade_stats", submit, settings))
+
+    def ruff_missing(*args, **kwargs):
+        raise InfraToolError(f"Ruff execution failed: No such file: '{settings.base_dir}/.venv/bin/ruff'")
+
+    monkeypatch.setattr(grader, "analyze_submission", ruff_missing)
+    assert_clean(grader.grade_submission("task_01_grade_stats", submit, settings))
+
+    def unexpected(*args, **kwargs):
+        raise RuntimeError(f"disk error under {settings.runs_dir}/abc")
+
+    monkeypatch.setattr(grader, "analyze_submission", unexpected)
+    assert_clean(grader.grade_submission("task_01_grade_stats", submit, settings))
+
+    def staging_fails(*args, **kwargs):
+        raise PermissionError(13, "Permission denied", f"{settings.runs_dir}/x/submission")
+
+    monkeypatch.setattr(grader, "ingest_submission", staging_fails)
+    assert_clean(grader.grade_submission("task_01_grade_stats", submit, settings))

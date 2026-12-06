@@ -805,3 +805,62 @@ def test_container_runs_as_dedicated_non_host_uid(tmp_path):
     )
     assert err is None and res.verdict == "OK"
     assert (res.passed, res.total) == (1, 1)
+
+
+def _timeout_on_docker_run(calls: list[list[str]]):
+    def fake_run(cmd, **kwargs):
+        calls.append(list(cmd))
+        if cmd[1] == "run":
+            raise subprocess.TimeoutExpired(cmd, kwargs.get("timeout", 5))
+        return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+    return fake_run
+
+
+def _assert_managed_limited_helper(run_cmd: list[str], owner: str) -> str:
+    for flag in (
+        "pygrader.managed=1",
+        f"pygrader.owner={owner}",
+        "--read-only",
+        "--network=none",
+        "--cap-drop=ALL",
+        "--memory=64m",
+        "--pids-limit=16",
+        sandbox_mod.SANDBOX_USER,
+    ):
+        assert flag in run_cmd, f"missing {flag} in {run_cmd}"
+    name = run_cmd[run_cmd.index("--name") + 1]
+    assert name.startswith("pygrader_")
+    return name
+
+
+def test_probe_helper_container_is_labeled_limited_and_removed_on_timeout(monkeypatch):
+    calls: list[list[str]] = []
+    monkeypatch.setattr(sandbox_mod.subprocess, "run", _timeout_on_docker_run(calls))
+
+    assert sandbox_mod._probe_image_pytest("docker", "pygrader-cs1:latest", owner="web") is False
+    name = _assert_managed_limited_helper(calls[0], "web")
+    assert calls[-1] == ["docker", "rm", "-f", name]
+
+
+def test_cleanup_helper_container_is_labeled_limited_and_removed_on_timeout(tmp_path, monkeypatch):
+    locked = tmp_path / "locked"
+    (locked / "report").mkdir(parents=True)
+    calls: list[list[str]] = []
+    real_rmtree = sandbox_mod.shutil.rmtree
+    attempts = {"n": 0}
+
+    def flaky_rmtree(path, *args, **kwargs):
+        attempts["n"] += 1
+        if attempts["n"] <= 4:
+            raise PermissionError(13, "Permission denied", str(path))
+        return real_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(sandbox_mod.shutil, "rmtree", flaky_rmtree)
+    monkeypatch.setattr(sandbox_mod.subprocess, "run", _timeout_on_docker_run(calls))
+
+    sandbox_mod._cleanup_temp_dir(locked, "docker", "pygrader-cs1:latest", owner="cli")
+    run_cmd = next(c for c in calls if c[1] == "run")
+    name = _assert_managed_limited_helper(run_cmd, "cli")
+    assert ["docker", "rm", "-f", name] in calls
+    assert not locked.exists()
