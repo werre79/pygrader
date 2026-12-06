@@ -938,3 +938,72 @@ def test_task_description_preserves_line_breaks() -> None:
     css = "".join(p.read_text(encoding="utf-8") for p in (PROJECT_ROOT / "src/pygrader/web/static").glob("*.css"))
     rule = css.split(".task-desc", 1)[1].split("}", 1)[0]
     assert "white-space: pre-wrap" in rule
+
+
+def _publish_demo_task(settings: Settings, *, publish: bool = True) -> None:
+    from pygrader.models import TaskSpec
+    from pygrader.task_store import TaskStore
+
+    store = TaskStore.from_settings(settings)
+    store.create_version(
+        "demo_sum",
+        TaskSpec(id="demo_sum", title="Сума", description="d", entry_file="solution.py"),
+        visible={"test_v.py": b"def test_a():\n    assert True\n"},
+        hidden={"test_h.py": b"def test_b():\n    assert True\n"},
+        reference=("solution.py", b"x = 1\n"),
+        base_version=None,
+    )
+    if publish:
+        store.publish("demo_sum", 1)
+
+
+def test_index_survives_one_broken_task(web: SimpleNamespace, tmp_path: Path) -> None:
+    import shutil
+
+    builtin = tmp_path / "builtin"
+    shutil.copytree(PROJECT_ROOT / "tasks/task_01_grade_stats", builtin / "task_01_grade_stats")
+    (builtin / "broken_task").mkdir()
+    (builtin / "broken_task/task.json").write_text("{not json", encoding="utf-8")
+    web.settings.tasks_dir = builtin
+
+    resp = web.client.get("/")
+    assert resp.status_code == 200
+    assert "task_01_grade_stats" in resp.text
+    assert "broken_task" not in resp.text
+
+
+def test_student_submit_uses_published_version_root(
+    web: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _publish_demo_task(web.settings)
+    seen: list[Path] = []
+
+    def recording_sandbox(submission_dir: Path, tests_dir: Path, *args: Any, **kwargs: Any) -> Any:
+        seen.append(Path(tests_dir))
+        return _fake_sandbox_all_pass(submission_dir, tests_dir, *args, **kwargs)
+
+    monkeypatch.setattr("pygrader.grader.run_sandboxed_pytest", recording_sandbox)
+    resp = web.client.post(
+        "/tasks/demo_sum/submit",
+        data={"student_name": "Студент", "code_text": "x = 1\n"},
+        follow_redirects=False,
+    )
+    assert resp.status_code == 303
+    web.executor.run_all()
+
+    version_root = (web.settings.web_tasks_root / "demo_sum/versions/v1").resolve()
+    assert seen and all(p.parent == version_root for p in seen)
+    sub_id = resp.headers["location"].rsplit("/", 1)[1]
+    stored = web.storage.get_submission(sub_id)
+    assert stored is not None and stored.task_version == 1
+
+
+def test_draft_only_task_is_404_for_students_and_api(web: SimpleNamespace) -> None:
+    _publish_demo_task(web.settings, publish=False)
+    assert web.client.get("/tasks/demo_sum").status_code == 404
+    api = web.client.post(
+        "/api/v1/tasks/demo_sum/submissions", json={"student_name": "S", "code_text": "x = 1\n"}
+    )
+    assert api.status_code == 404
+    assert all(t["id"] != "demo_sum" for t in web.client.get("/api/v1/tasks").json())
+    assert "demo_sum" not in web.client.get("/").text

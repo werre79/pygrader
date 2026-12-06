@@ -40,6 +40,17 @@ class Settings:
     max_workers: int = 2
     # Upper bound on submissions queued or running in the web worker pool (excess → HTTP 503).
     max_queued_submissions: int = 20
+    # Web-created tasks (versioned); ``None`` → ``data_dir / "tasks"``.
+    web_tasks_dir: Path | None = None
+    # Teacher login password; ``None`` disables the admin pages.
+    admin_password: str | None = None
+    # Session signing key; ``None`` → generated once into ``data_dir / ".secret_key"``.
+    secret_key: str | None = None
+
+    @property
+    def web_tasks_root(self) -> Path:
+        """Directory holding web-created tasks."""
+        return self.web_tasks_dir if self.web_tasks_dir is not None else self.data_dir / "tasks"
 
 
 def default_base_dir(module_file: Path, *, cwd: Path) -> Path:
@@ -71,7 +82,8 @@ def get_settings() -> Settings:
     """Build settings from ``PYGRADER_*`` environment variables and project defaults.
 
     ``PYGRADER_BASE_DIR`` (else :func:`default_base_dir`), ``PYGRADER_MAX_WORKERS`` (2),
-    ``PYGRADER_MAX_QUEUED`` (20).
+    ``PYGRADER_MAX_QUEUED`` (20), ``PYGRADER_ADMIN_PASSWORD`` and ``PYGRADER_SECRET_KEY``
+    (unset or empty → ``None``).
     """
     env_base = os.environ.get("PYGRADER_BASE_DIR")
     base_dir = (
@@ -89,4 +101,6 @@ def get_settings() -> Settings:
         ruff_bin=resolve_ruff_bin(),
         max_workers=_positive_int_env("PYGRADER_MAX_WORKERS", 2),
         max_queued_submissions=_positive_int_env("PYGRADER_MAX_QUEUED", 20),
+        admin_password=os.environ.get("PYGRADER_ADMIN_PASSWORD") or None,
+        secret_key=os.environ.get("PYGRADER_SECRET_KEY") or None,
     )

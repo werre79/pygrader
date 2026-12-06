@@ -14,7 +14,8 @@ from pygrader import grader
 from pygrader.config import Settings, get_settings
 from pygrader.models import GradingResult
 from pygrader.storage import SubmissionStorage
-from pygrader.tasks import InfraConfigError, TaskNotFoundError, list_tasks, load_task
+from pygrader.task_store import TaskStore
+from pygrader.tasks import InfraConfigError, TaskNotFoundError
 
 
 def _positive_int(raw: str) -> int:
@@ -231,11 +232,10 @@ def _cmd_build_images(args: argparse.Namespace, settings: Settings) -> int:
 
 
 def _cmd_list_tasks(settings: Settings) -> int:
-    try:
-        specs = list_tasks(settings.tasks_dir)
-    except InfraConfigError as exc:
-        print(f"Error loading tasks: {exc}", file=sys.stderr)
-        return 1
+    resolved, errors = TaskStore.from_settings(settings).list_published()
+    for error in errors:
+        print(f"Error loading task {error}", file=sys.stderr)
+    specs = [r.spec for r in resolved]
 
     if not specs:
         print("No tasks found.")
@@ -254,7 +254,7 @@ def _cmd_check(args: argparse.Namespace, settings: Settings) -> int:
         return 2
 
     try:
-        task = load_task(args.task_id, settings.tasks_dir)
+        task = TaskStore.from_settings(settings).resolve_published(args.task_id).spec
     except (TaskNotFoundError, InfraConfigError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
@@ -294,7 +294,7 @@ def _cmd_benchmark(args: argparse.Namespace, settings: Settings) -> int:
         return 2
 
     try:
-        load_task(args.task_id, settings.tasks_dir)
+        TaskStore.from_settings(settings).resolve_published(args.task_id)
     except (TaskNotFoundError, InfraConfigError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
@@ -309,6 +309,7 @@ def _cmd_benchmark(args: argparse.Namespace, settings: Settings) -> int:
         bench_settings = Settings(
             base_dir=settings.base_dir,
             tasks_dir=settings.tasks_dir,
+            web_tasks_dir=settings.web_tasks_root,
             data_dir=bench_dir,
             db_path=bench_dir / "pygrader.db",
             runs_dir=bench_dir / "runs",
