@@ -1,104 +1,80 @@
 {% extends "base.html" %}
+{% import "_status.html" as st %}
 {% block title %}Історія перевірок — PyGrader{% endblock %}
 
 {% block content %}
-<section class="page-head">
-  <div>
-    <h1>Історія перевірок</h1>
-    <p class="muted">Фільтруйте подання за задачею чи статусом виконання та відкривайте детальні звіти.</p>
+{% set titles = {} %}
+{% for t in tasks %}{% set _ = titles.update({t.id: t.title}) %}{% endfor %}
+{% set filtered = selected_task_id or selected_status %}
+
+<h1>Історія перевірок</h1>
+
+<form class="filters" method="get" action="/submissions">
+  <div class="field">
+    <label for="task_id">Задача</label>
+    <select id="task_id" name="task_id">
+      <option value="">Усі задачі</option>
+      {% for task in tasks %}
+      <option value="{{ task.id }}" {% if selected_task_id == task.id %}selected{% endif %}>{{ task.title }}</option>
+      {% endfor %}
+    </select>
   </div>
-  <a class="btn btn-secondary" href="/">До каталогу задач</a>
-</section>
-
-<section class="card">
-  <form class="filter-bar" method="get" action="/submissions">
-    <div class="field">
-      <label for="task_id">Задача</label>
-      <select id="task_id" name="task_id">
-        <option value="">Усі задачі</option>
-        {% for task in tasks %}
-        <option value="{{ task.id }}" {% if selected_task_id == task.id %}selected{% endif %}>{{ task.title }} ({{ task.id }})</option>
-        {% endfor %}
-      </select>
-    </div>
-
-    <div class="field">
-      <label for="status">Статус</label>
-      <select id="status" name="status">
-        <option value="">Усі статуси</option>
-        {% for st in all_statuses %}
-        <option value="{{ st }}" {% if selected_status == st %}selected{% endif %}>{{ st }}</option>
-        {% endfor %}
-      </select>
-    </div>
-
-    <input type="hidden" name="limit" value="{{ limit }}">
-    <div class="filter-actions">
-      <button type="submit" class="btn btn-primary">Застосувати</button>
-      <a class="btn btn-secondary" href="/submissions">Скинути</a>
-    </div>
-  </form>
-</section>
-
-<section class="card">
-  {% if submissions %}
-  <div class="table-wrap" role="region" aria-label="Історія подань" tabindex="0">
-    <table class="data-table">
-      <thead>
-        <tr>
-          <th scope="col">Звіт</th>
-          <th scope="col">Студент</th>
-          <th scope="col">Задача</th>
-          <th scope="col">Файл</th>
-          <th scope="col">Статус</th>
-          <th scope="col">Бал</th>
-          <th scope="col">Час</th>
-          <th scope="col">Створено</th>
-        </tr>
-      </thead>
-      <tbody>
-        {% for sub in submissions %}
-        <tr>
-          <td class="mono nowrap"><a href="/submissions/{{ sub.submission_id }}">{{ sub.submission_id[:8] }} →</a></td>
-          <td class="nowrap">{{ sub.student_name }}</td>
-          <td class="mono nowrap"><a href="/tasks/{{ sub.task_id }}">{{ sub.task_id }}</a></td>
-          <td class="mono nowrap">{{ sub.filename }}</td>
-          <td class="nowrap"><span class="badge status-badge status-{{ sub.status.lower().replace('_', '-') }}">{{ sub.status }}</span></td>
-          <td class="nowrap">
-            {% if sub.score is not none %}
-              <strong>{{ "%.2f"|format(sub.score) }}</strong>
-            {% else %}
-              Н/Д
-            {% endif %}
-          </td>
-          <td class="nowrap">{{ sub.duration_ms }} мс</td>
-          <td class="mono nowrap">{{ sub.created_at }}</td>
-        </tr>
-        {% endfor %}
-      </tbody>
-    </table>
+  <div class="field">
+    <label for="status">Результат</label>
+    <select id="status" name="status">
+      <option value="">Будь-який</option>
+      {% for code in all_statuses %}
+      <option value="{{ code }}" {% if selected_status == code %}selected{% endif %}>{{ st.label(code) }}</option>
+      {% endfor %}
+    </select>
   </div>
+  <input type="hidden" name="limit" value="{{ limit }}">
+  <button type="submit" class="btn">Показати</button>
+  {% if filtered %}<a class="reset" href="/submissions">Скинути</a>{% endif %}
+</form>
 
-  <nav class="pagination" aria-label="Пагінація історії">
-    {% if prev_offset is not none %}
-    <a class="btn btn-secondary" href="/submissions?task_id={{ selected_task_id | urlencode }}&status={{ selected_status | urlencode }}&limit={{ limit }}&offset={{ prev_offset }}">← Попередня</a>
-    {% else %}
-    <span class="btn btn-disabled" aria-disabled="true">← Попередня</span>
-    {% endif %}
+{% if submissions %}
+<div class="table-wrap" role="region" aria-label="Історія перевірок" tabindex="0">
+  <table class="list history">
+    <thead>
+      <tr>
+        <th scope="col">Студент</th>
+        <th scope="col">Задача</th>
+        <th scope="col">Результат</th>
+        <th scope="col" class="num">Бал</th>
+        <th scope="col">Дата</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for sub in submissions %}
+      <tr>
+        <td class="nowrap"><a href="/submissions/{{ sub.submission_id }}">{{ sub.student_name }}</a></td>
+        <td>{{ titles.get(sub.task_id, sub.task_id) }}</td>
+        <td>{{ st.pill(sub.status) }}</td>
+        <td class="num">{% if sub.score is not none %}{{ "%.2f"|format(sub.score) }}{% else %}—{% endif %}</td>
+        <td class="nowrap muted">{{ sub.created_at[:16] | replace("T", " ") }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
 
-    <span class="muted">Зміщення: {{ offset }} · на сторінці: {{ submissions | length }}</span>
-
-    {% if next_offset is not none %}
-    <a class="btn btn-secondary" href="/submissions?task_id={{ selected_task_id | urlencode }}&status={{ selected_status | urlencode }}&limit={{ limit }}&offset={{ next_offset }}">Наступна →</a>
-    {% else %}
-    <span class="btn btn-disabled" aria-disabled="true">Наступна →</span>
-    {% endif %}
-  </nav>
+{% if prev_offset is not none or next_offset is not none %}
+{% set qs = "task_id=" ~ (selected_task_id | urlencode) ~ "&status=" ~ (selected_status | urlencode) ~ "&limit=" ~ limit %}
+<nav class="pager" aria-label="Сторінки історії">
+  {% if prev_offset is not none %}<a href="/submissions?{{ qs }}&offset={{ prev_offset }}">← Новіші</a>{% else %}<span></span>{% endif %}
+  {% if next_offset is not none %}<a href="/submissions?{{ qs }}&offset={{ next_offset }}">Старіші →</a>{% endif %}
+</nav>
+{% endif %}
+{% else %}
+<div class="empty">
+  {% if filtered %}
+  <p>За цим фільтром перевірок немає.</p>
+  <a href="/submissions">Показати всі</a>
   {% else %}
-  <div class="empty-state">
-    <p class="muted">Подань за обраним фільтром не знайдено.</p>
-    <a class="btn btn-secondary" href="/submissions">Показати всі подання</a>
-  </div>
+  <p>Перевірок ще не було.</p>
+  <a class="btn btn-primary" href="/">Обрати задачу</a>
   {% endif %}
-</section>
+</div>
+{% endif %}
 {% endblock %}

@@ -1,0 +1,26 @@
+{%- set STATUS_LABELS = {
+  "PENDING": "У черзі",
+  "RUNNING": "Перевіряється",
+  "PASSED": "Усі тести пройдено",
+  "PARTIAL": "Частково пройдено",
+  "FAILED": "Тести не пройдено",
+  "SYNTAX_ERROR": "Синтаксична помилка",
+  "POLICY_VIOLATION": "Заборонений код",
+  "TIMEOUT": "Перевищено час виконання",
+  "OOM_KILLED": "Перевищено ліміт пам’яті",
+  "SANDBOX_ERROR": "Помилка ізоляції",
+  "INVALID_SUBMISSION": "Подання не прийнято",
+  "INFRA_ERROR": "Технічний збій"
+} -%}
+{%- set STATUS_TONES = {
+  "PENDING": "wait", "RUNNING": "wait",
+  "PASSED": "ok", "PARTIAL": "warn"
+} -%}
+
+{%- macro label(code) -%}{{ STATUS_LABELS.get(code, code) }}{%- endmacro -%}
+
+{%- macro tone(code) -%}{{ STATUS_TONES.get(code, "bad") }}{%- endmacro -%}
+
+{%- macro pill(code) -%}
+<span class="pill pill-{{ tone(code) }}">{{ label(code) }}</span>
+{%- endmacro -%}

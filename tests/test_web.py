@@ -179,16 +179,22 @@ def test_web_submit_empty_invalid_oversized_and_render(
         assert index_resp.status_code == 200
         assert "task_01_grade_stats" in index_resp.text
         assert "task_02_mini_package" in index_resp.text
-        assert "Файл .py або текст коду" in index_resp.text
-        assert "Архів .zip (пакет)" in index_resp.text
-        assert "Розпочати перевірку" in index_resp.text
+        assert "Один файл .py" in index_resp.text
+        assert "Архів .zip" in index_resp.text
+        assert "Відкрити задачу" in index_resp.text
+        # Simplified index: grading rules and sandbox limits live on the task page only
+        assert "Ліміти пісочниці" not in index_resp.text
+        assert "Оцінювання (100 б.)" not in index_resp.text
 
         task_resp = client.get("/tasks/task_01_grade_stats")
         assert task_resp.status_code == 200
         assert "/tasks/task_01_grade_stats/submit" in task_resp.text
         assert "solution.py" in task_resp.text
-        assert "2А. Вставити код Python" in task_resp.text
-        assert "2Б. Завантажити файл" in task_resp.text
+        assert "Вставте код" in task_resp.text
+        assert "Або завантажте файл" in task_resp.text
+        assert "Як оцінюється" in task_resp.text
+        assert ">Перевірити</button>" in task_resp.text
+        assert "2А." not in task_resp.text
 
         assert client.get("/tasks/unknown").status_code == 404
         assert client.get("/submissions/not-a-uuid").status_code == 404
@@ -276,7 +282,7 @@ def test_web_submit_empty_invalid_oversized_and_render(
         assert "PASSED" in done_html.text
         assert "Усі тести пройдено" in done_html.text
         assert "Спробувати ще раз" in done_html.text
-        assert '<progress class="score-progress"' in done_html.text
+        assert '<progress class="score-bar"' in done_html.text
         assert "100.00" in done_html.text
         assert "test_visible_basic" in done_html.text
         assert "3 / 3" in done_html.text
@@ -350,6 +356,7 @@ def test_history_filtering_pagination_and_api_validation(
         page = client.get("/submissions?task_id=task_01_grade_stats&status=PASSED&limit=1&offset=1")
         assert page.status_code == 200
         assert "First" in page.text
+        assert "Усі тести пройдено" in page.text
         assert "Second" not in page.text
         assert "Third" not in page.text
 
