@@ -16,7 +16,7 @@ import uuid
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
-from typing import IO
+from typing import IO, TypeGuard
 
 from defusedxml import ElementTree as ET
 from defusedxml.common import DefusedXmlException
@@ -190,11 +190,40 @@ def _is_fixture_call(dec: ast.expr) -> bool:
     )
 
 
+# pytest defaults (python_functions = "test", python_classes = "Test"; unittest's
+# testMethodPrefix is also "test"): host discovery must collect exactly what pytest runs.
+_TEST_FUNCTION_PREFIX = "test"
+_TEST_CLASS_PREFIX = "Test"
+
+
+def _base_name(base: ast.expr) -> str | None:
+    if isinstance(base, ast.Name):
+        return base.id
+    if isinstance(base, ast.Attribute):
+        return base.attr
+    return None
+
+
+def _is_testcase_base(base: ast.expr) -> bool:
+    return _base_name(base) == "TestCase"
+
+
 def _is_allowed_test_class_base(base: ast.expr) -> bool:
     """Bases that add no test methods: ``object`` and ``unittest.TestCase``."""
-    if isinstance(base, ast.Name):
-        return base.id in ("object", "TestCase")
-    return isinstance(base, ast.Attribute) and base.attr == "TestCase"
+    return _base_name(base) in ("object", "TestCase")
+
+
+def _is_test_function(node: ast.stmt) -> TypeGuard[ast.FunctionDef | ast.AsyncFunctionDef]:
+    return isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith(
+        _TEST_FUNCTION_PREFIX
+    )
+
+
+def _defines_init(cls: ast.ClassDef) -> bool:
+    return any(
+        isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef)) and member.name == "__init__"
+        for member in cls.body
+    )
 
 
 def _unsupported_test_class(cls: ast.ClassDef) -> str | None:
@@ -202,9 +231,43 @@ def _unsupported_test_class(cls: ast.ClassDef) -> str | None:
     if any(not _is_allowed_test_class_base(base) for base in cls.bases):
         return f"Test class {cls.name} must not inherit tests from another class"
     for member in cls.body:
-        if isinstance(member, ast.ClassDef) and member.name.startswith("Test"):
+        if isinstance(member, ast.ClassDef) and member.name.startswith(_TEST_CLASS_PREFIX):
             return f"Nested test class {cls.name}.{member.name} is unsupported"
     return None
+
+
+def _class_test_names(cls: ast.ClassDef, test_case_names: set[str]) -> list[str]:
+    """Names pytest collects from one module-level class, or ``ValueError`` if unknowable."""
+    is_unittest = any(_is_testcase_base(base) for base in cls.bases)
+    if not is_unittest and not cls.name.startswith(_TEST_CLASS_PREFIX):
+        # pytest still collects a subclass of a TestCase, whatever its name.
+        if any(
+            _base_name(base) in test_case_names or (_base_name(base) or "").endswith("TestCase")
+            for base in cls.bases
+        ):
+            raise ValueError(f"Test class {cls.name} must not inherit tests from another class")
+        return []
+    reason = _unsupported_test_class(cls)
+    if reason is not None:
+        raise ValueError(reason)
+    if not is_unittest and _defines_init(cls):
+        return []  # pytest refuses to collect a Test* class with __init__ (collection warning)
+    return [f"{cls.name}.{member.name}" for member in cls.body if _is_test_function(member)]
+
+
+def _module_test_names(tree: ast.Module) -> list[str]:
+    test_case_names = {
+        stmt.name
+        for stmt in tree.body
+        if isinstance(stmt, ast.ClassDef) and any(_is_testcase_base(b) for b in stmt.bases)
+    }
+    names: list[str] = []
+    for stmt in tree.body:
+        if _is_test_function(stmt):
+            names.append(stmt.name)
+        elif isinstance(stmt, ast.ClassDef):
+            names.extend(_class_test_names(stmt, test_case_names))
+    return names
 
 
 def _is_test_module(path: Path) -> bool:
@@ -233,20 +296,10 @@ def discover_expected_test_names(tests_dir: Path) -> list[str]:
 
         if not _is_test_module(py_file):
             continue
-        for stmt in tree.body:
-            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) and stmt.name.startswith(
-                "test_"
-            ):
-                discovered.append(stmt.name)
-            elif isinstance(stmt, ast.ClassDef) and stmt.name.startswith("Test"):
-                class_reason = _unsupported_test_class(stmt)
-                if class_reason is not None:
-                    raise ValueError(f"{class_reason} in {py_file.name}")
-                for member in stmt.body:
-                    if isinstance(
-                        member, (ast.FunctionDef, ast.AsyncFunctionDef)
-                    ) and member.name.startswith("test_"):
-                        discovered.append(f"{stmt.name}.{member.name}")
+        try:
+            discovered.extend(_module_test_names(tree))
+        except ValueError as exc:
+            raise ValueError(f"{exc} in {py_file.name}") from exc
 
     if not discovered:
         raise ValueError(f"No static tests found in {tests_dir}")
