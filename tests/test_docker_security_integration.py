@@ -921,28 +921,42 @@ def test_1i_ruff_dense_violations_capped_and_block_on_violation_exact(
     assert any(issue.code == "S307" for issue in res.static_analysis.ruff_issues)
 
 
-def test_3d_sitecustomize_tini_spoof_exit_126_not_infra(
+def test_3d_import_time_tini_spoof_exit_126_not_infra(
     integration_settings: Settings,
 ) -> None:
-    spoof_zip = _build_zip_bytes(
-        {
-            "solution.py": VALID_TASK01_CODE,
-            "sitecustomize.py": (
-                "import os, sys\n"
-                "sys.stderr.write('[FATAL tini (7)] exec pytest failed: SPOOF_SECRET\\n')\n"
-                "sys.stderr.flush()\n"
-                "os._exit(126)\n"
-            ),
-        }
+    spoof_code = (
+        "import os, sys\n"
+        "sys.stderr.write('[FATAL tini (7)] exec pytest failed: SPOOF_SECRET\\n')\n"
+        "sys.stderr.flush()\n"
+        "os._exit(126)\n"
     )
     res = grade_submission(
         "task_01_grade_stats",
-        SubmissionInput(student_name="SpoofTini", file_name="spoof.zip", file_bytes=spoof_zip),
+        SubmissionInput(student_name="SpoofTini", code_text=spoof_code),
         integration_settings,
     )
     assert res.status == "SANDBOX_ERROR"
     assert res.score == 0.0
     assert "SPOOF_SECRET" not in res.model_dump_json()
+
+
+def test_1l_zip_with_sitecustomize_or_pytest_shadow_is_invalid(
+    integration_settings: Settings,
+) -> None:
+    for shadow_name in ("sitecustomize.py", "pytest.py"):
+        res = grade_submission(
+            "task_01_grade_stats",
+            SubmissionInput(
+                student_name="Shadow",
+                file_name="shadow.zip",
+                file_bytes=_build_zip_bytes(
+                    {"solution.py": VALID_TASK01_CODE, shadow_name: "import os\n"}
+                ),
+            ),
+            integration_settings,
+        )
+        assert res.status == "INVALID_SUBMISSION"
+        assert res.error_reason is not None and shadow_name.removesuffix(".py") in res.error_reason
 
 
 def test_6f_dos_chmod000_report_root_sanitized_and_cleaned(
@@ -961,9 +975,42 @@ def summarize_grades(grades):
         SubmissionInput(student_name="ChmodRoot", code_text=chmod_code),
         integration_settings,
     )
-    assert res.status == "SANDBOX_ERROR"
+    # Report root is owned by the host user, so the dedicated sandbox UID cannot chmod it:
+    # the student's own call fails (FAILED) or, on a same-UID setup, the report is unreadable.
+    assert res.status in {"FAILED", "SANDBOX_ERROR"}
     assert res.score == 0.0
     assert "pygrader_run_" not in (res.error_reason or "")
+    assert _active_pygrader_containers() == []
+
+
+def test_6g_nested_chmod000_dir_owned_by_sandbox_uid_is_cleaned(
+    integration_settings: Settings,
+) -> None:
+    import glob
+    import tempfile
+
+    pattern = str(Path(tempfile.gettempdir()) / "pygrader_run_*")
+    before = set(glob.glob(pattern))
+    nested_code = '''\
+import os
+
+
+def summarize_grades(grades):
+    os.makedirs("/workspace/report/locked/inner", exist_ok=True)
+    with open("/workspace/report/locked/inner/f.txt", "w") as fh:
+        fh.write("x")
+    os.chmod("/workspace/report/locked/inner", 0o000)
+    os.chmod("/workspace/report/locked", 0o000)
+    return {}
+'''
+    res = grade_submission(
+        "task_01_grade_stats",
+        SubmissionInput(student_name="NestedLock", code_text=nested_code),
+        integration_settings,
+    )
+    assert res.status == "SANDBOX_ERROR"
+    assert res.score == 0.0
+    assert set(glob.glob(pattern)) - before == set()
     assert _active_pygrader_containers() == []
 
 

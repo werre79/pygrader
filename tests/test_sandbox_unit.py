@@ -270,7 +270,7 @@ def test_run_sandboxed_pytest_flags_timeout_oom_and_cleanup(tmp_path, monkeypatc
         "--cap-drop=ALL",
         "--security-opt=no-new-privileges:true",
         "--user",
-        "1000:1000",
+        sandbox_mod.SANDBOX_USER,
         "--memory=256m",
         "--memory-swap=256m",
         "--cpus=1.0",
@@ -329,6 +329,15 @@ def test_run_sandboxed_pytest_flags_timeout_oom_and_cleanup(tmp_path, monkeypatc
     )
     assert inf_res.verdict == "INFRA_ERROR"
     popen_mock.assert_not_called()
+
+
+def test_sandbox_uid_differs_from_host_user_and_root():
+    assert sandbox_mod.SANDBOX_UID == 10001
+    assert sandbox_mod.SANDBOX_USER == "10001:10001"
+    assert sandbox_mod.SANDBOX_UID not in (0, os.getuid())
+    dockerfile = Path(__file__).resolve().parents[1] / "docker" / "cs1.Dockerfile"
+    text = dockerfile.read_text(encoding="utf-8")
+    assert "GRADER_UID=10001" in text and "USER ${GRADER_UID}:${GRADER_UID}" in text
 
 
 def test_docker_health_and_cleanup_orphan_containers(monkeypatch):
@@ -628,8 +637,10 @@ def test_cleanup_dir_uses_docker_fallback_when_host_chmod_fails(tmp_path, monkey
         cmd[:3] == ["docker", "run", "--rm"]
         and "--pull=never" in cmd
         and "--log-driver=none" in cmd
-        and "1000:1000" in cmd
-        and "chmod" in cmd
+        and sandbox_mod.SANDBOX_USER in cmd
+        and "--memory=64m" in cmd
+        and "--pids-limit=16" in cmd
+        and any("chmod -R u+rwx" in part and "-delete" in part for part in cmd)
         for cmd in docker_cmds
     )
 
@@ -770,3 +781,27 @@ def test_student_os_exit_125_126_127_junit_inf_time_hidden_privacy_and_dir_flood
     assert sanitize_display_filename("evil\r\nname.py", "fallback.py") == "evilname.py"
     assert sanitize_display_filename("\n\t", "fallback.py") == "fallback.py"
 
+
+
+@pytest.mark.integration
+def test_container_runs_as_dedicated_non_host_uid(tmp_path):
+    sub_dir = tmp_path / "sub"
+    sub_dir.mkdir()
+    os.chmod(sub_dir, 0o755)
+    sol = sub_dir / "solution.py"
+    sol.write_text("x = 1\n", encoding="utf-8")
+    os.chmod(sol, 0o644)
+    tests_dir = tmp_path / "tests"
+    _write_test(
+        tests_dir,
+        "test_uid.py",
+        "import os\n\n"
+        "def test_uid():\n"
+        f"    assert os.getuid() == 10001 and os.getgid() == 10001\n"
+        f"    assert os.getuid() != {os.getuid()}\n",
+    )
+    res, err = run_sandboxed_pytest(
+        sub_dir, tests_dir, TaskLimits(), "pygrader-cs1:latest", include_cases=True
+    )
+    assert err is None and res.verdict == "OK"
+    assert (res.passed, res.total) == (1, 1)

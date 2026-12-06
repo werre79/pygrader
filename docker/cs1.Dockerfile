@@ -1,13 +1,17 @@
 FROM python:3.14-slim@sha256:f57c4c23b985d95deea5bc5249e2f9c8a512b4cc9d5d3fd31900cbd2f5f0a604
 
+# Dedicated sandbox UID/GID; keep in sync with pygrader.sandbox.SANDBOX_UID.
+# Must differ from the host operator's UID (usually 1000) and from root.
+ARG GRADER_UID=10001
+
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
 
 RUN pip install --no-cache-dir pytest==9.2.0 \
-    && (getent group 1000 >/dev/null || groupadd -g 1000 grader) \
-    && (id -u 1000 >/dev/null 2>&1 || useradd -u 1000 -g 1000 -m -s /bin/sh grader) \
+    && groupadd -g "${GRADER_UID}" grader \
+    && useradd -u "${GRADER_UID}" -g "${GRADER_UID}" -m -s /bin/sh grader \
     && mkdir -p /workspace \
-    && chown 1000:1000 /workspace
+    && chown "${GRADER_UID}:${GRADER_UID}" /workspace
 
 WORKDIR /workspace
-USER 1000:1000
+USER ${GRADER_UID}:${GRADER_UID}
