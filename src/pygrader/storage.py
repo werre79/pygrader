@@ -30,6 +30,10 @@ CREATE INDEX IF NOT EXISTS idx_submissions_status_created
     ON submissions (status, created_at DESC);
 """
 
+class SubmissionNotFoundError(LookupError):
+    """Raised when updating a submission row that does not exist."""
+
+
 INTERRUPTED_REASON = "Перевірку перервано через перезапуск сервера — надішліть повторно"
 
 
@@ -112,10 +116,10 @@ class SubmissionStorage:
             )
 
     def update_result(self, result: GradingResult) -> None:
-        """Update an existing submission row with the latest grading report."""
+        """Update an existing submission row; raise ``SubmissionNotFoundError`` if it is gone."""
         report_json = result.model_dump_json()
         with contextlib.closing(self._connect()) as conn, conn:
-            conn.execute(
+            cursor = conn.execute(
                 """
                 UPDATE submissions
                 SET task_id = ?, student_name = ?, filename = ?, status = ?,
@@ -135,6 +139,8 @@ class SubmissionStorage:
                     result.submission_id,
                 ),
             )
+            if cursor.rowcount == 0:
+                raise SubmissionNotFoundError(f"Submission {result.submission_id} not found")
 
     def get_submission(self, submission_id: str) -> GradingResult | None:
         """Fetch a single grading report by submission UUID, or ``None`` if absent."""

@@ -1005,3 +1005,63 @@ def test_watchdog_reports_infra_error_when_container_never_starts(monkeypatch, t
     assert "did not start" in outcome
     assert kills[0] == "pygrader_cli_x"
     assert clock.now >= sandbox_mod.CONTAINER_START_GRACE_S
+
+
+@pytest.mark.parametrize(
+    ("filename", "code", "reason"),
+    [
+        (
+            "conftest.py",
+            "import pytest\n\n@pytest.fixture(params=[1, 2])\ndef n(request):\n    return request.param\n",
+            "Parametrized fixtures",
+        ),
+        (
+            "test_gen.py",
+            "def pytest_generate_tests(metafunc):\n    pass\n\ndef test_a():\n    assert True\n",
+            "pytest_generate_tests",
+        ),
+        (
+            "test_inherit.py",
+            (
+                "class TestBase:\n    def test_a(self):\n        assert True\n\n"
+                "class TestChild(TestBase):\n    def test_b(self):\n        assert True\n"
+            ),
+            "inherit",
+        ),
+        (
+            "test_mixin.py",
+            "from helpers import Mixin\n\nclass TestX(Mixin):\n    def test_b(self):\n        assert True\n",
+            "inherit",
+        ),
+        (
+            "test_nested.py",
+            "class TestOuter:\n    class TestInner:\n        def test_a(self):\n            assert True\n",
+            "nested",
+        ),
+    ],
+    ids=["fixture-params", "generate-tests", "inherited-class", "mixin-base", "nested-class"],
+)
+def test_discover_rejects_tests_it_cannot_enumerate_statically(tmp_path, filename, code, reason):
+    tests_dir = tmp_path / "tests"
+    _write_test(tests_dir, "test_plain.py", "def test_ok():\n    assert True\n")
+    _write_test(tests_dir, filename, code)
+    with pytest.raises(ValueError, match=reason):
+        discover_expected_test_names(tests_dir)
+
+
+def test_discover_allows_plain_and_unittest_test_classes(tmp_path):
+    tests_dir = tmp_path / "tests"
+    _write_test(
+        tests_dir,
+        "test_classes.py",
+        "import unittest\nimport pytest\n\n"
+        "@pytest.fixture\ndef value():\n    return 1\n\n"
+        "class TestPlain(object):\n    def test_a(self, value):\n        assert value\n\n"
+        "class TestUnit(unittest.TestCase):\n    def test_b(self):\n        self.assertTrue(True)\n\n"
+        "class TestBare:\n    class Helper:\n        pass\n\n    def test_c(self):\n        assert True\n",
+    )
+    assert discover_expected_test_names(tests_dir) == [
+        "TestPlain.test_a",
+        "TestUnit.test_b",
+        "TestBare.test_c",
+    ]
