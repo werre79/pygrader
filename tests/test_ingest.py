@@ -341,3 +341,45 @@ def test_ingest_zip_rejects_archive_without_entry_file(tmp_path):
             file_bytes=wrapped_without_entry,
         )
     assert not (tmp_path / "wrapped_without_entry" / "other.py").exists()
+
+
+@pytest.mark.parametrize(
+    "shadow_entry",
+    [
+        "sitecustomize.py",
+        "usercustomize.py",
+        "pytest.py",
+        "_pytest/__init__.py",
+        "pluggy.py",
+        "json.py",
+        "unittest/__init__.py",
+        "proj/sitecustomize.py",
+    ],
+)
+def test_ingest_zip_rejects_top_level_modules_shadowing_pytest_or_stdlib(tmp_path, shadow_entry):
+    prefix = "proj/" if shadow_entry.startswith("proj/") else ""
+    archive = _make_zip(
+        [(f"{prefix}solution.py", b"x = 1\n", None), (shadow_entry, b"import os\n", None)]
+    )
+    with pytest.raises(InvalidSubmissionError, match="shadows"):
+        ingest_submission(
+            tmp_path / "shadow",
+            "solution.py",
+            file_name="shadow.zip",
+            file_bytes=archive,
+        )
+
+
+def test_ingest_zip_allows_stdlib_names_inside_own_package(tmp_path):
+    archive = _make_zip(
+        [
+            ("calc/__init__.py", b"x = 1\n", None),
+            ("calc/json.py", b"x = 2\n", None),
+            ("calc/parser.py", b"x = 3\n", None),
+            ("README.md", b"notes\n", None),
+        ]
+    )
+    res = ingest_submission(
+        tmp_path / "pkg", "calc/__init__.py", file_name="calc.zip", file_bytes=archive
+    )
+    assert (res.submission_dir / "calc" / "json.py").is_file()

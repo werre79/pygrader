@@ -35,6 +35,11 @@ MAX_JUNIT_BYTES = 1024 * 1024
 MAX_REPORT_DIR_BYTES = 4 * 1024 * 1024
 MAX_REPORT_FILES = 100
 
+# Dedicated sandbox identity: must not match the host user (typically UID 1000) or root,
+# so a container escape does not inherit ownership of the operator's files.
+SANDBOX_UID = 10001
+SANDBOX_USER = f"{SANDBOX_UID}:{SANDBOX_UID}"
+
 
 @dataclass(slots=True)
 class DockerHealth:
@@ -528,7 +533,7 @@ def _build_docker_cmd(
         "--cap-drop=ALL",
         "--security-opt=no-new-privileges:true",
         "--user",
-        "1000:1000",
+        SANDBOX_USER,
         f"--memory={limits.memory_mb}m",
         f"--memory-swap={limits.memory_mb}m",
         f"--cpus={limits.cpus}",
@@ -589,17 +594,23 @@ def _cleanup_temp_dir(path: Path, docker_bin: str, image: str) -> None:
                         "--pull=never",
                         "--log-driver=none",
                         "--network=none",
+                        "--read-only",
                         "--cap-drop=ALL",
                         "--security-opt=no-new-privileges:true",
+                        "--memory=64m",
+                        "--pids-limit=16",
                         "--user",
-                        "1000:1000",
+                        SANDBOX_USER,
                         "-v",
                         f"{report_dir}:/workspace/report:rw",
                         image,
-                        "chmod",
-                        "-R",
-                        "u+rwx",
-                        "/workspace/report",
+                        "sh",
+                        "-c",
+                        # Files created by the sandbox UID can only be unlocked and removed by it.
+                        (
+                            "chmod -R u+rwx /workspace/report; "
+                            "find /workspace/report -mindepth 1 -delete"
+                        ),
                     ],
                     capture_output=True,
                     text=True,
@@ -770,7 +781,7 @@ def _probe_image_pytest(docker_bin: str, image: str) -> bool:
                 "--cap-drop=ALL",
                 "--security-opt=no-new-privileges:true",
                 "--user",
-                "1000:1000",
+                SANDBOX_USER,
                 image,
                 "pytest",
                 "--version",
@@ -829,7 +840,7 @@ def run_sandboxed_pytest(
     def elapsed_ms() -> int:
         return max(0, round((time.monotonic() - started) * 1000))
 
-    # Container runs as UID 1000 inside --read-only rootfs; report_dir needs 0o777 in case host UID != 1000.
+    # Container runs as SANDBOX_UID (not the host user) on a --read-only rootfs, so report_dir needs 0o777.
     tmp_path = Path(tempfile.mkdtemp(prefix="pygrader_run_"))
     try:
         staging_dir = tmp_path / "tests"

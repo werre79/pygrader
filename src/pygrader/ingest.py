@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import os
 import stat
+import sys
 import zipfile
 import zlib
 from dataclasses import dataclass
@@ -15,6 +16,15 @@ from pygrader.utils import sanitize_display_filename, validate_rel_posix_path
 _CHUNK_SIZE = 64 * 1024
 _READABLE_FILE_MODE = 0o644
 _TRAVERSABLE_DIR_MODE = 0o755
+
+# The submission directory is first on PYTHONPATH inside the sandbox, so a top-level module
+# with one of these names would replace interpreter startup hooks, the test runner, its
+# dependencies, or the standard library before any task test runs.
+_SANDBOX_RUNTIME_MODULES = frozenset(
+    {"sitecustomize", "usercustomize", "pytest", "_pytest", "pluggy", "iniconfig", "packaging", "pygments"}
+)
+_SHADOW_FORBIDDEN_MODULES = _SANDBOX_RUNTIME_MODULES | frozenset(sys.stdlib_module_names)
+_IMPORTABLE_SUFFIXES = (".py", ".so", ".pyd")
 
 
 class InvalidSubmissionError(Exception):
@@ -108,6 +118,29 @@ def _maybe_unwrap_top_dir(
     if entry_rel in {rel for rel, _ in stripped}:
         return stripped
     return entries
+
+
+def _top_level_module_name(rel: PurePosixPath) -> str | None:
+    """Return the import name a submission path occupies at the top of ``sys.path``."""
+    if len(rel.parts) > 1:
+        return rel.parts[0]
+    if rel.suffix.lower() in _IMPORTABLE_SUFFIXES:
+        return rel.name.split(".", 1)[0]
+    return None
+
+
+def _reject_shadowing_modules(
+    entries: list[tuple[PurePosixPath, bytes]], entry_rel: PurePosixPath
+) -> None:
+    """Reject top-level files/packages that would shadow pytest, startup hooks, or stdlib."""
+    task_owned = _top_level_module_name(entry_rel)
+    for rel, _ in entries:
+        name = _top_level_module_name(rel)
+        if name is not None and name != task_owned and name in _SHADOW_FORBIDDEN_MODULES:
+            raise InvalidSubmissionError(
+                f"Archive entry {rel.as_posix()} shadows the module {name!r} "
+                "used by the Python runtime or test runner; rename it"
+            )
 
 
 def _ingest_code_text(
@@ -237,6 +270,7 @@ def _ingest_zip(
         raise InvalidSubmissionError(
             f"Archive must contain the task entry file {entry_rel.as_posix()}"
         )
+    _reject_shadowing_modules(final_entries, entry_rel)
     python_files: list[Path] = []
     for rel, payload in final_entries:
         try:
