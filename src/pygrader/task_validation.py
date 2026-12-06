@@ -1,0 +1,208 @@
+"""Save-time checks for task drafts submitted from the admin form (host only, no Docker).
+
+Every function returns human-readable Ukrainian messages, one per problem, so the form can show
+them all at once instead of failing on a student's first submission.
+"""
+
+from __future__ import annotations
+
+import ast
+import math
+import tempfile
+from collections.abc import Mapping
+from pathlib import Path
+
+from pydantic import ValidationError
+
+from pygrader.ingest import InvalidSubmissionError, ingest_submission
+from pygrader.models import RuffRulesConfig, TaskLimits, TaskSpec, TaskWeights
+from pygrader.suite_discovery import discover_expected_test_names
+from pygrader.utils import SAFE_TASK_ID_RE
+
+FORM_BOUNDS: dict[str, tuple[float, float]] = {
+    "timeout_s": (1, 60),
+    "memory_mb": (32, 1024),
+    "cpus": (0.1, 4.0),
+    "pids_limit": (16, 256),
+}
+MAX_SUITE_FILES = 50
+
+_LIMIT_LABELS = {
+    "timeout_s": "Час на запуск (с)",
+    "memory_mb": "Пам'ять (МБ)",
+    "cpus": "Процесори",
+    "pids_limit": "Кількість процесів",
+}
+_WEIGHT_FIELDS = {
+    "weight_visible": "Вага видимих тестів",
+    "weight_hidden": "Вага прихованих тестів",
+    "weight_static": "Вага стилю коду",
+}
+
+
+def parse_csv_list(raw: str) -> list[str]:
+    """``"E, F,,W"`` → ``["E", "F", "W"]``."""
+    return [item.strip() for item in raw.split(",") if item.strip()]
+
+
+def _number(form: Mapping[str, str], key: str, label: str, errors: list[str]) -> float | None:
+    raw = form.get(key, "").strip().replace(",", ".")
+    try:
+        value = float(raw)
+    except ValueError:
+        errors.append(f"{label}: потрібне число, отримано {raw!r}")
+        return None
+    if not math.isfinite(value):
+        errors.append(f"{label}: потрібне скінченне число")
+        return None
+    return value
+
+
+def _pydantic_messages(exc: ValidationError) -> list[str]:
+    out = []
+    for err in exc.errors():
+        loc = ".".join(str(part) for part in err["loc"])
+        msg = str(err["msg"]).removeprefix("Value error, ")
+        out.append(f"{loc}: {msg}" if loc else msg)
+    return out
+
+
+def _ruff_rules(form: Mapping[str, str], errors: list[str]) -> RuffRulesConfig:
+    data: dict[str, object] = {}
+    for key, field in (
+        ("ruff_select", "select"),
+        ("ruff_banned_apis", "banned_apis"),
+        ("ruff_block_codes", "block_codes"),
+    ):
+        if key in form:
+            data[field] = parse_csv_list(form[key])
+    if form.get("ruff_max_complexity", "").strip():
+        value = _number(form, "ruff_max_complexity", "Максимальна складність", errors)
+        if value is not None:
+            data["max_complexity"] = int(value)
+    if form.get("ruff_penalty", "").strip():
+        value = _number(form, "ruff_penalty", "Штраф за зауваження", errors)
+        if value is not None:
+            data["penalty_per_issue"] = value
+    if "ruff_select" in form:  # the advanced section was submitted: a missing checkbox means off
+        data["block_on_violation"] = form.get("ruff_block_on_violation") == "on"
+    try:
+        return RuffRulesConfig.model_validate(data)
+    except ValidationError as exc:
+        errors.extend(f"Ruff: {m}" for m in _pydantic_messages(exc))
+        return RuffRulesConfig()
+
+
+def build_spec(form: Mapping[str, str], task_id: str) -> tuple[TaskSpec | None, list[str]]:
+    """Build a ``cs1`` :class:`TaskSpec` from form fields, or return every problem found."""
+    errors: list[str] = []
+    if not SAFE_TASK_ID_RE.match(task_id):
+        errors.append(
+            "Ідентифікатор: лише латинські літери, цифри, «_» і «-», починається з літери або цифри"
+        )
+    title = form.get("title", "").strip()
+    description = form.get("description", "").replace("\r\n", "\n").strip()
+    entry_file = form.get("entry_file", "").strip()
+    if not title:
+        errors.append("Назва: поле не може бути порожнім")
+    if not description:
+        errors.append("Умова: поле не може бути порожнім")
+
+    weights_raw = {k: _number(form, k, label, errors) for k, label in _WEIGHT_FIELDS.items()}
+    weights: TaskWeights | None = None
+    if all(v is not None for v in weights_raw.values()):
+        try:
+            weights = TaskWeights(
+                visible_tests=weights_raw["weight_visible"],  # type: ignore[arg-type]
+                hidden_tests=weights_raw["weight_hidden"],  # type: ignore[arg-type]
+                static_analysis=weights_raw["weight_static"],  # type: ignore[arg-type]
+            )
+        except ValidationError as exc:
+            errors.extend(
+                f"Ваги (сума має дорівнювати 100): {m}" for m in _pydantic_messages(exc)
+            )
+
+    limits_data: dict[str, float] = {}
+    for key, (low, high) in FORM_BOUNDS.items():
+        value = _number(form, key, _LIMIT_LABELS[key], errors)
+        if value is None:
+            continue
+        if not low <= value <= high:
+            errors.append(f"{_LIMIT_LABELS[key]}: має бути від {low:g} до {high:g}")
+            continue
+        limits_data[key] = value if key == "cpus" else int(value)
+
+    ruff_rules = _ruff_rules(form, errors)
+    if errors or weights is None or len(limits_data) != len(FORM_BOUNDS):
+        return None, errors or ["Невірні дані форми"]
+    try:
+        spec = TaskSpec(
+            id=task_id,
+            title=title,
+            description=description,
+            profile="cs1",
+            entry_file=entry_file,
+            limits=TaskLimits(**limits_data),  # type: ignore[arg-type]
+            weights=weights,
+            ruff_rules=ruff_rules,
+        )
+    except ValidationError as exc:
+        messages = _pydantic_messages(exc)
+        return None, [m.replace("entry_file:", "Файл розв'язку (.py):") for m in messages]
+    return spec, []
+
+
+def _is_safe_name(name: str) -> bool:
+    return bool(name) and name not in {".", ".."} and not any(c in name for c in "/\\\x00")
+
+
+def _is_test_module(name: str) -> bool:
+    return name.endswith(".py") and (name.startswith("test_") or name.endswith("_test.py"))
+
+
+def validate_suite(files: Mapping[str, bytes], label: str) -> list[str]:
+    """Check one test suite (visible or hidden) exactly as the grader will enumerate it."""
+    errors: list[str] = []
+    if len(files) > MAX_SUITE_FILES:
+        errors.append(f"{label}: забагато файлів ({len(files)}), максимум {MAX_SUITE_FILES}")
+    bad_names = [n for n in files if not _is_safe_name(n)]
+    errors.extend(f"{label}: недопустиме ім'я файлу {n!r}" for n in bad_names)
+    if not any(_is_test_module(n) for n in files):
+        errors.append(f"{label}: потрібен хоча б один файл test_*.py або *_test.py")
+    for name, data in files.items():
+        if not name.endswith(".py") or name in bad_names:
+            continue
+        try:
+            ast.parse(data.decode("utf-8-sig"), filename=name)
+        except UnicodeDecodeError:
+            errors.append(f"{label}: {name} має бути у кодуванні UTF-8")
+        except SyntaxError as exc:
+            errors.append(f"{label}: синтаксична помилка у {name}, рядок {exc.lineno}: {exc.msg}")
+    if errors:
+        return errors
+    with tempfile.TemporaryDirectory(prefix="pygrader_suite_") as tmp:
+        suite_dir = Path(tmp)
+        for name, data in files.items():
+            (suite_dir / name).write_bytes(data)
+        try:
+            discover_expected_test_names(suite_dir)
+        except ValueError as exc:
+            if str(exc).startswith("No static tests found"):
+                errors.append(f"{label}: не знайдено жодного тесту (функції test_… у файлах test_*.py)")
+            else:
+                errors.append(f"{label}: тести не підтримуються — {exc}")
+    return errors
+
+
+def validate_reference(name: str, data: bytes, entry_file: str) -> list[str]:
+    """Check the reference solution with the same ingestion rules students face."""
+    expected = ".zip" if "/" in entry_file else ".py"
+    if not name.lower().endswith(expected):
+        kind = "архів .zip із пакетом" if expected == ".zip" else "один файл .py"
+        return [f"Еталонний розв'язок: для файлу {entry_file!r} потрібен {kind}"]
+    with tempfile.TemporaryDirectory(prefix="pygrader_ref_") as tmp:
+        try:
+            ingest_submission(Path(tmp) / "submission", entry_file, file_name=name, file_bytes=data)
+        except InvalidSubmissionError as exc:
+            return [f"Еталонний розв'язок не приймається: {exc}"]
+    return []
