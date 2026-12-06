@@ -1,5 +1,6 @@
 import io
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -9,14 +10,19 @@ import pytest
 from sandbox_fakes import TINI_EXEC_FAILED, FakeClock, FakeProc, RunCtx, write_junit
 
 import pygrader.sandbox as sandbox_mod
+from pygrader.junit_report import (
+    MAX_JUNIT_BYTES,
+    check_report_dir_limits,
+    parse_and_verify_junit,
+)
 from pygrader.models import HiddenSuiteResult, TaskLimits, VisibleSuiteResult
 from pygrader.sandbox import (
-    MAX_JUNIT_BYTES,
     check_docker_health,
     cleanup_orphan_containers,
-    discover_expected_test_names,
-    parse_and_verify_junit,
     run_sandboxed_pytest,
+)
+from pygrader.suite_discovery import (
+    discover_expected_test_names,
     stage_tests_with_canary,
 )
 
@@ -350,7 +356,7 @@ def test_report_dir_rejects_unreadable_subdir(tmp_path):
     (locked_dir / "hidden.txt").write_text("hidden", encoding="utf-8")
     os.chmod(locked_dir, 0o000)
     try:
-        err = sandbox_mod._check_report_dir_limits(report_dir)
+        err = check_report_dir_limits(report_dir)
     finally:
         os.chmod(locked_dir, 0o755)
 
@@ -470,7 +476,7 @@ def test_cleanup_dir_uses_docker_fallback_when_host_chmod_fails(tmp_path, monkey
     (target / "f.txt").write_text("x", encoding="utf-8")
 
     docker_cmds: list[list[str]] = []
-    real_rmtree = sandbox_mod.shutil.rmtree
+    real_rmtree = shutil.rmtree
     calls = {"count": 0}
 
     def flaky_rmtree(path, *args, **kwargs):
@@ -483,7 +489,7 @@ def test_cleanup_dir_uses_docker_fallback_when_host_chmod_fails(tmp_path, monkey
         docker_cmds.append(list(cmd))
         return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
 
-    monkeypatch.setattr(sandbox_mod.shutil, "rmtree", flaky_rmtree)
+    monkeypatch.setattr(shutil, "rmtree", flaky_rmtree)
     monkeypatch.setattr(sandbox_mod.subprocess, "run", fake_run)
 
     sandbox_mod._cleanup_temp_dir(locked, "docker", "pygrader-cs1:latest")
@@ -505,7 +511,7 @@ def test_report_dir_flood_of_empty_directories_fails_limits(tmp_path):
     flood_dir.mkdir()
     for i in range(101):
         (flood_dir / f"empty_dir_{i}").mkdir()
-    assert sandbox_mod._check_report_dir_limits(flood_dir) is not None
+    assert check_report_dir_limits(flood_dir) is not None
 
 
 def test_junit_inf_nan_and_huge_times_do_not_overflow(tmp_path):
@@ -670,7 +676,7 @@ def test_cleanup_helper_container_is_labeled_limited_and_removed_on_timeout(tmp_
     locked = tmp_path / "locked"
     (locked / "report").mkdir(parents=True)
     calls: list[list[str]] = []
-    real_rmtree = sandbox_mod.shutil.rmtree
+    real_rmtree = shutil.rmtree
     attempts = {"n": 0}
 
     def flaky_rmtree(path, *args, **kwargs):
@@ -679,7 +685,7 @@ def test_cleanup_helper_container_is_labeled_limited_and_removed_on_timeout(tmp_
             raise PermissionError(13, "Permission denied", str(path))
         return real_rmtree(path, *args, **kwargs)
 
-    monkeypatch.setattr(sandbox_mod.shutil, "rmtree", flaky_rmtree)
+    monkeypatch.setattr(shutil, "rmtree", flaky_rmtree)
     monkeypatch.setattr(sandbox_mod.subprocess, "run", _timeout_on_docker_run(calls))
 
     sandbox_mod._cleanup_temp_dir(locked, "docker", "pygrader-cs1:latest", owner="cli")
@@ -742,7 +748,7 @@ def _install_watchdog_fakes(monkeypatch, tmp_path, *, start_at, finish_at):
     monkeypatch.setattr(sandbox_mod, "_inspect_container_state", fake_inspect)
     monkeypatch.setattr(sandbox_mod, "_kill_container", lambda _b, name: kills.append(name))
     monkeypatch.setattr(sandbox_mod, "_force_remove_container", lambda *_a: None)
-    monkeypatch.setattr(sandbox_mod, "_check_report_dir_limits", lambda _d: None)
+    monkeypatch.setattr(sandbox_mod, "check_report_dir_limits", lambda _d: None)
     report_dir = tmp_path / "report"
     report_dir.mkdir()
     return clock, kills, report_dir
