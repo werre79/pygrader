@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import hmac
 import os
 import secrets
-import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import cast
@@ -39,6 +40,7 @@ SECRET_KEY_FILE = ".secret_key"
 LOGIN_FAILURE_DELAY_S = 1.0
 _CSRF_KEY = "csrf"
 _ADMIN_KEY = "admin"
+_PASSWORD_TAG_KEY = "pw"
 
 
 class AdminDisabled(Exception):
@@ -80,6 +82,16 @@ def store_for(request: Request) -> TaskStore:
     return TaskStore.from_settings(_settings(request))
 
 
+def _password_tag(settings: Settings) -> str:
+    """Keyed fingerprint of the current password: changing the password ends old sessions.
+
+    HMAC with the session secret, so the readable (signed, not encrypted) cookie never carries
+    a crackable password hash.
+    """
+    key = load_or_create_secret(settings).encode("utf-8")
+    return hmac.new(key, (settings.admin_password or "").encode("utf-8"), hashlib.sha256).hexdigest()
+
+
 def _ensure_enabled(request: Request) -> None:
     if _settings(request).admin_password is None:
         raise AdminDisabled
@@ -88,7 +100,12 @@ def _ensure_enabled(request: Request) -> None:
 def require_admin(request: Request) -> None:
     """Raise :class:`LoginRequired` unless the session belongs to the logged-in teacher."""
     _ensure_enabled(request)
-    if request.session.get(_ADMIN_KEY) is not True:
+    tag = request.session.get(_PASSWORD_TAG_KEY)
+    if (
+        request.session.get(_ADMIN_KEY) is not True
+        or not isinstance(tag, str)
+        or not hmac.compare_digest(tag, _password_tag(_settings(request)))
+    ):
         raise LoginRequired(request.url.path)
 
 
@@ -236,12 +253,14 @@ def build_admin_router(
             isinstance(password, str)
             and hmac.compare_digest(password.encode("utf-8"), expected.encode("utf-8"))
         ):
-            await run_in_threadpool(time.sleep, LOGIN_FAILURE_DELAY_S)
+            # Async wait: never parks a shared worker thread (which would stall student pages).
+            await asyncio.sleep(LOGIN_FAILURE_DELAY_S)
             return render(
                 request, "admin/login.html", {"next": next_path, "error": "Невірний пароль"}, 401
             )
         request.session.clear()
         request.session[_ADMIN_KEY] = True
+        request.session[_PASSWORD_TAG_KEY] = _password_tag(_settings(request))
         request.session[_CSRF_KEY] = secrets.token_urlsafe(32)
         return RedirectResponse(next_path, status_code=303)
 
@@ -440,7 +459,8 @@ def build_admin_router(
                 fields=submitted.fields,
                 errors=errors,
                 status=status,
-                base_version=latest.version,
+                # Echo the version the form was opened on, so a stale form still conflicts.
+                base_version=base_version if base_version > 0 else latest.version,
                 current=latest,
             )
         return RedirectResponse(f"/admin/tasks/{task_id}/versions/{version}", status_code=303)

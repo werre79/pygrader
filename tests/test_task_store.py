@@ -136,3 +136,24 @@ def test_suite_files_and_reference_round_trip(tmp_path: Path) -> None:
     builtin = store.resolve_published("task_01_grade_stats")
     assert store.reference_file(builtin) is None
     assert "test_visible.py" in store.suite_files(builtin, "tests_visible")
+
+
+def test_create_version_skips_leftover_dir_from_interrupted_save(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    _create(store)
+    leftover = tmp_path / "web/demo_sum/versions/v2"
+    leftover.mkdir()
+    (leftover / "task.json").write_text("{}", encoding="utf-8")
+
+    assert _create(store, base=1) == 3
+    assert store.read_meta("demo_sum").latest_version == 3
+
+
+def test_new_task_with_leftover_versions_dir_can_be_created(tmp_path: Path) -> None:
+    leftover = tmp_path / "web/demo_sum/versions/v1"
+    leftover.mkdir(parents=True)
+    (leftover / "task.json").write_text("{}", encoding="utf-8")
+    store = _store(tmp_path)
+    version = _create(store)
+    assert store.read_meta("demo_sum").latest_version == version
+    assert store.resolve_version("demo_sum", version).spec.title == "Demo"

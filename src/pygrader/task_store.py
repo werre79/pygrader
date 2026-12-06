@@ -78,6 +78,15 @@ def _atomic_write(path: Path, data: bytes) -> None:
     os.replace(tmp, path)
 
 
+def _highest_version(versions_dir: Path) -> int:
+    if not versions_dir.is_dir():
+        return 0
+    numbers = [
+        int(p.name[1:]) for p in versions_dir.iterdir() if p.name.startswith("v") and p.name[1:].isdigit()
+    ]
+    return max(numbers, default=0)
+
+
 def _read_dir_files(directory: Path) -> dict[str, bytes]:
     if not directory.is_dir():
         return {}
@@ -235,8 +244,9 @@ class TaskStore:
                 meta = self.read_meta(task_id)
                 if meta.latest_version != base_version:
                     raise VersionConflictError(task_id)
-            version = meta.latest_version + 1
             versions_dir = task_dir / "versions"
+            # Skip numbers left by a save interrupted between rename and meta write.
+            version = max(meta.latest_version, _highest_version(versions_dir)) + 1
             versions_dir.mkdir(parents=True, exist_ok=True)
             tmp = versions_dir / f".tmp-{uuid.uuid4().hex}"
             try:

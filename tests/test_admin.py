@@ -25,10 +25,14 @@ def _start(settings, monkeypatch: pytest.MonkeyPatch) -> tuple[TestClient, _Defe
     return TestClient(create_app(settings=settings, executor=executor)), executor
 
 
+async def _no_wait(_seconds: float) -> None:
+    return None
+
+
 @pytest.fixture
 def admin(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNamespace]:
     settings = replace(_make_settings(tmp_path), admin_password=PASSWORD, secret_key="k" * 32)
-    monkeypatch.setattr(admin_mod.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(admin_mod.asyncio, "sleep", _no_wait)
     client, executor = _start(settings, monkeypatch)
     with client:
         yield SimpleNamespace(
@@ -79,7 +83,11 @@ def test_admin_pages_require_login(admin: SimpleNamespace, path: str) -> None:
 
 def test_login_wrong_password_is_rejected(admin: SimpleNamespace) -> None:
     slept: list[float] = []
-    admin.monkeypatch.setattr(admin_mod.time, "sleep", slept.append)
+
+    async def record(seconds: float) -> None:
+        slept.append(seconds)
+
+    admin.monkeypatch.setattr(admin_mod.asyncio, "sleep", record)
     token = csrf_from(admin.client.get("/admin/login").text)
     resp = admin.client.post("/admin/login", data={"password": "nope", "csrf_token": token})
     assert resp.status_code == 401
@@ -431,7 +439,7 @@ def test_trial_interrupted_by_restart_is_marked_infra_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     settings = replace(_make_settings(tmp_path), admin_password=PASSWORD, secret_key="k" * 32)
-    monkeypatch.setattr(admin_mod.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(admin_mod.asyncio, "sleep", _no_wait)
     client, _executor = _start(settings, monkeypatch)
     with client:
         token = login(client)
@@ -503,3 +511,47 @@ def test_trial_uses_draft_tests_while_students_use_published(admin: SimpleNamesp
     seen.clear()
     student_submit(admin)
     assert seen and all(p.parent == versions / "v1" for p in seen)
+
+
+# --- Final review fixes -------------------------------------------------------------------
+
+
+def test_failed_login_waits_without_blocking_worker_threads(admin: SimpleNamespace) -> None:
+    waited: list[float] = []
+
+    async def fake_async_sleep(seconds: float) -> None:
+        waited.append(seconds)
+
+    def forbidden_threadpool(*_a: object, **_kw: object) -> None:
+        raise AssertionError("a blocking wait would park a shared worker thread")
+
+    admin.monkeypatch.setattr(admin_mod.asyncio, "sleep", fake_async_sleep)
+    admin.monkeypatch.setattr(admin_mod, "run_in_threadpool", forbidden_threadpool)
+    token = csrf_from(admin.client.get("/admin/login").text)
+    resp = admin.client.post("/admin/login", data={"password": "nope", "csrf_token": token})
+    assert resp.status_code == 401
+    assert waited == [admin_mod.LOGIN_FAILURE_DELAY_S]
+
+
+def test_session_cookie_ends_with_browser_session(admin: SimpleNamespace) -> None:
+    cookie = admin.client.get("/admin/login").headers["set-cookie"].lower()
+    assert "max-age" not in cookie
+    assert "expires" not in cookie
+
+
+def test_changing_admin_password_logs_out_existing_sessions(admin: SimpleNamespace) -> None:
+    login(admin.client)
+    assert admin.client.get("/admin", follow_redirects=False).status_code == 200
+    admin.settings.admin_password = "rotated"
+    assert admin.client.get("/admin", follow_redirects=False).status_code == 303
+
+
+def test_validation_error_keeps_submitted_base_version(admin: SimpleNamespace) -> None:
+    token = login(admin.client)
+    create_demo(admin, token)
+    data = task_form(token, base_version="1")
+    assert admin.client.post("/admin/tasks/demo_sum/edit", data=data, follow_redirects=False).status_code == 303
+    stale_invalid = task_form(token, base_version="1", weight_visible="50")
+    resp = admin.client.post("/admin/tasks/demo_sum/edit", data=stale_invalid)
+    assert resp.status_code == 422
+    assert 'name="base_version" value="1"' in resp.text
