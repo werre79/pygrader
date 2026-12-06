@@ -24,7 +24,7 @@ from pygrader.models import (
 )
 from pygrader.sandbox import run_sandboxed_pytest
 from pygrader.static_analysis import InfraToolError, analyze_submission
-from pygrader.storage import SubmissionStorage
+from pygrader.storage import SubmissionNotFoundError, SubmissionStorage
 from pygrader.tasks import InfraConfigError, load_task
 from pygrader.utils import cleanup_tree, sanitize_display_filename, sanitize_utf8_text
 
@@ -173,7 +173,11 @@ def _persist_terminal_result(
     if ai_feedback is not None:
         result = result.model_copy(update={"ai_feedback": ai_feedback})
     if update_existing:
-        storage.update_result(result)
+        try:
+            storage.update_result(result)
+        except SubmissionNotFoundError:
+            # The row vanished mid-run (e.g. manual DB cleanup): keep the verdict, not lose it.
+            storage.save_result(result)
     else:
         storage.save_result(result)
     write_results_json(settings.runs_dir / result.submission_id, result)

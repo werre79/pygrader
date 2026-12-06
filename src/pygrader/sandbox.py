@@ -159,6 +159,11 @@ def _has_forbidden_dynamic_tests(tree: ast.AST) -> str | None:
                 ):
                     return "Dynamic @pytest.mark.parametrize tests are unsupported"
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if node.name == "pytest_generate_tests":
+                return "pytest_generate_tests hook is unsupported"
+            for dec in node.decorator_list:
+                if _is_fixture_call(dec) and any(kw.arg == "params" for kw in dec.keywords):
+                    return "Parametrized fixtures (@pytest.fixture(params=...)) are unsupported"
             all_args = [
                 *node.args.posonlyargs,
                 *node.args.args,
@@ -176,12 +181,43 @@ def _has_forbidden_dynamic_tests(tree: ast.AST) -> str | None:
     return None
 
 
+def _is_fixture_call(dec: ast.expr) -> bool:
+    if not isinstance(dec, ast.Call):
+        return False
+    func = dec.func
+    return (isinstance(func, ast.Attribute) and func.attr == "fixture") or (
+        isinstance(func, ast.Name) and func.id == "fixture"
+    )
+
+
+def _is_allowed_test_class_base(base: ast.expr) -> bool:
+    """Bases that add no test methods: ``object`` and ``unittest.TestCase``."""
+    if isinstance(base, ast.Name):
+        return base.id in ("object", "TestCase")
+    return isinstance(base, ast.Attribute) and base.attr == "TestCase"
+
+
+def _unsupported_test_class(cls: ast.ClassDef) -> str | None:
+    """Tests that pytest would collect but host AST cannot enumerate from ``cls.body`` alone."""
+    if any(not _is_allowed_test_class_base(base) for base in cls.bases):
+        return f"Test class {cls.name} must not inherit tests from another class"
+    for member in cls.body:
+        if isinstance(member, ast.ClassDef) and member.name.startswith("Test"):
+            return f"Nested test class {cls.name}.{member.name} is unsupported"
+    return None
+
+
 def _is_test_module(path: Path) -> bool:
     return path.name.startswith("test_") or path.name.endswith("_test.py")
 
 
 def discover_expected_test_names(tests_dir: Path) -> list[str]:
-    """Discover static pytest function/method names via host AST without running tests."""
+    """Discover static pytest function/method names via host AST without running tests.
+
+    Anything that would make pytest collect tests not visible as plain ``def test_*`` in a
+    module or ``Test*`` class body (parametrize, parametrized fixtures, generate hooks,
+    inherited or nested test classes, subtests) is rejected as a task configuration error.
+    """
     if not tests_dir.is_dir():
         raise ValueError(f"Tests directory not found: {tests_dir}")
 
@@ -203,6 +239,9 @@ def discover_expected_test_names(tests_dir: Path) -> list[str]:
             ):
                 discovered.append(stmt.name)
             elif isinstance(stmt, ast.ClassDef) and stmt.name.startswith("Test"):
+                class_reason = _unsupported_test_class(stmt)
+                if class_reason is not None:
+                    raise ValueError(f"{class_reason} in {py_file.name}")
                 for member in stmt.body:
                     if isinstance(
                         member, (ast.FunctionDef, ast.AsyncFunctionDef)

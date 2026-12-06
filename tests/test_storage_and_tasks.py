@@ -398,3 +398,13 @@ def test_init_db_adds_owner_pid_column_to_legacy_database(tmp_path):
     assert storage.recover_interrupted_runs() == 1
     row = storage.get_submission("s-old")
     assert row is not None and row.status == "INFRA_ERROR"
+
+
+def test_update_result_raises_when_row_is_missing(tmp_path):
+    from pygrader.storage import SubmissionNotFoundError
+
+    storage = SubmissionStorage(tmp_path / "pygrader.db")
+    storage.init_db()
+    with pytest.raises(SubmissionNotFoundError, match="s-ghost"):
+        storage.update_result(_make_result("s-ghost", status="PASSED", score=100.0))
+    assert storage.get_submission("s-ghost") is None

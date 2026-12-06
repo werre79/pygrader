@@ -767,3 +767,31 @@ def test_cli_missing_submission_file_exits_2_without_recording(
     err = capsys.readouterr().err
     assert err.count("Submission file not found") == 2
     assert not (tmp_path / "data" / "pygrader.db").exists()
+
+
+def test_terminal_result_is_reinserted_when_row_vanished_mid_run(tmp_path: Path) -> None:
+    import sqlite3
+
+    from pygrader import grader
+
+    settings = _make_settings(tmp_path)
+    storage = SubmissionStorage(settings.db_path)
+    storage.init_db()
+    task = grader.load_task("task_01_grade_stats", settings.tasks_dir)
+    pending, sub_dir = grader.prepare_submission(
+        task,
+        grader.SubmissionInput(student_name="Gone", code_text=_valid_solution_code()),
+        settings,
+        storage,
+    )
+    assert sub_dir is not None
+    with sqlite3.connect(settings.db_path) as conn:
+        conn.execute("DELETE FROM submissions WHERE id = ?", (pending.submission_id,))
+
+    failed = grader.record_infra_error(pending, "queue down", settings, storage)
+
+    stored = storage.get_submission(pending.submission_id)
+    assert stored is not None and stored.status == "INFRA_ERROR"
+    assert stored.created_at == pending.created_at
+    assert failed.status == "INFRA_ERROR"
+    assert (settings.runs_dir / pending.submission_id / "results.json").is_file()
