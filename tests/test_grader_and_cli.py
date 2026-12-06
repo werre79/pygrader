@@ -814,5 +814,20 @@ def test_cli_serve_workers_flag_reaches_web_settings(monkeypatch: pytest.MonkeyP
     monkeypatch.setattr(uvicorn, "run", fake_run)
     monkeypatch.setattr(os, "environ", dict(os.environ))  # keep the flag's env write local
     assert cli.main(["serve", "--port", "8123", "--workers", "3"]) == 0
-    assert seen["app"] == "pygrader.web.app:app"
+    assert (seen["app"], seen["factory"]) == ("pygrader.web.app:create_app", True)
     assert (seen["port"], seen["max_workers"]) == (8123, 3)
+
+
+def test_importing_web_app_builds_no_application_or_settings() -> None:
+    import subprocess
+    import sys
+
+    probe = (
+        "import pygrader.config as c\n"
+        "c.get_settings = lambda: (_ for _ in ()).throw(SystemExit('settings read on import'))\n"
+        "import pygrader.web.app as m\n"
+        "assert not hasattr(m, 'app'), 'module-level app built on import'\n"
+        "from pygrader.web.middleware import MaxBodySizeMiddleware\n"
+    )
+    proc = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, proc.stderr

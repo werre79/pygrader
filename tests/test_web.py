@@ -23,7 +23,8 @@ from pygrader.models import (
 from pygrader.models import TestCaseResult as CaseResult
 from pygrader.sandbox import DockerHealth
 from pygrader.storage import INTERRUPTED_REASON, SubmissionStorage
-from pygrader.web.app import MaxBodySizeMiddleware, create_app
+from pygrader.web.app import create_app
+from pygrader.web.middleware import MaxBodySizeMiddleware
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
