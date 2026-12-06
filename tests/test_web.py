@@ -1,8 +1,13 @@
 from __future__ import annotations
 
-from collections.abc import Callable
+import asyncio
+import io
+import json
+import zipfile
+from collections.abc import Callable, Iterator
 from concurrent.futures import Executor, Future
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -130,185 +135,188 @@ def test_lifespan_recovers_stuck_jobs_and_cleans_web_containers(
         assert recovered.error_reason == INTERRUPTED_REASON
 
 
-def test_web_submit_empty_invalid_oversized_and_render(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+@pytest.fixture
+def web(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNamespace]:
+    """A started app with healthy fake Docker and a deferred (manually drained) executor."""
     settings = _make_settings(tmp_path)
     monkeypatch.setattr("pygrader.web.app.cleanup_orphan_containers", lambda *_a, **_kw: 0)
-    monkeypatch.setattr(
-        "pygrader.web.app.check_docker_health",
-        lambda _bin, _img: DockerHealth(available=True, image_present=True, cgroup_version="2"),
-    )
-
-    def fake_sandbox(
-        submission_dir: Path,
-        tests_dir: Path,
-        limits: Any,
-        image: str,
-        *,
-        include_cases: bool = True,
-        owner: str = "web",
-        docker_bin: str = "docker",
-        expected_tests: list[str] | None = None,
-    ) -> tuple[VisibleSuiteResult | HiddenSuiteResult, str | None]:
-        if include_cases:
-            return (
-                VisibleSuiteResult(
-                    verdict="OK",
-                    duration_ms=42,
-                    passed=3,
-                    total=3,
-                    cases=[
-                        CaseResult(name="test_visible_basic", status="passed", duration_ms=10),
-                        CaseResult(name="test_visible_empty", status="passed", duration_ms=11),
-                        CaseResult(name="test_visible_bounds", status="passed", duration_ms=12),
-                    ],
-                ),
-                None,
-            )
-        return (HiddenSuiteResult(verdict="OK", duration_ms=39, passed=3, total=3), None)
-
-    monkeypatch.setattr("pygrader.grader.run_sandboxed_pytest", fake_sandbox)
-
+    monkeypatch.setattr("pygrader.web.app.check_docker_health", _healthy)
     executor = _DeferredExecutor()
     app = create_app(settings=settings, executor=executor)
-
     with TestClient(app) as client:
-        index_resp = client.get("/")
-        assert index_resp.status_code == 200
-        assert "task_01_grade_stats" in index_resp.text
-        assert "task_02_mini_package" in index_resp.text
-        assert "Один файл .py" in index_resp.text
-        assert "Архів .zip" in index_resp.text
-        assert "Відкрити задачу" in index_resp.text
-        # Simplified index: grading rules and sandbox limits live on the task page only
-        assert "Ліміти пісочниці" not in index_resp.text
-        assert "Оцінювання (100 б.)" not in index_resp.text
-
-        task_resp = client.get("/tasks/task_01_grade_stats")
-        assert task_resp.status_code == 200
-        assert "/tasks/task_01_grade_stats/submit" in task_resp.text
-        assert "solution.py" in task_resp.text
-        assert "Вставте код" in task_resp.text
-        assert "Або завантажте файл" in task_resp.text
-        assert "Як оцінюється" in task_resp.text
-        assert ">Перевірити</button>" in task_resp.text
-        assert "2А." not in task_resp.text
-
-        assert client.get("/tasks/unknown").status_code == 404
-        assert client.get("/submissions/not-a-uuid").status_code == 404
-        assert client.get("/api/v1/submissions/not-a-uuid/download").status_code == 404
-
-        empty_submit = client.post(
-            "/tasks/task_01_grade_stats/submit",
-            data={"student_name": "Олена Коваль", "code_text": "   "},
-            follow_redirects=False,
+        yield SimpleNamespace(
+            app=app,
+            client=client,
+            executor=executor,
+            settings=settings,
+            storage=SubmissionStorage(settings.db_path),
         )
-        assert empty_submit.status_code == 303
-        location = empty_submit.headers["location"]
-        assert location.startswith("/submissions/")
-        empty_page = client.get(location)
-        assert empty_page.status_code == 200
-        assert "INVALID_SUBMISSION" in empty_page.text
-        assert "0.0" in empty_page.text
-        assert '<meta http-equiv="refresh"' not in empty_page.text
 
-        oversized_code = "x = 1\n" * 100_000  # ~600 KB > 512 KB, under 3 MB HTTP limit
-        code_too_big = client.post(
-            "/tasks/task_01_grade_stats/submit",
-            data={"student_name": "Олена Коваль", "code_text": oversized_code},
-            follow_redirects=False,
+
+def _fake_sandbox_all_pass(
+    submission_dir: Path,
+    tests_dir: Path,
+    limits: Any,
+    image: str,
+    *,
+    include_cases: bool = True,
+    owner: str = "web",
+    docker_bin: str = "docker",
+    expected_tests: list[str] | None = None,
+) -> tuple[VisibleSuiteResult | HiddenSuiteResult, str | None]:
+    if include_cases:
+        return (
+            VisibleSuiteResult(
+                verdict="OK",
+                duration_ms=42,
+                passed=3,
+                total=3,
+                cases=[
+                    CaseResult(name="test_visible_basic", status="passed", duration_ms=10),
+                    CaseResult(name="test_visible_empty", status="passed", duration_ms=11),
+                    CaseResult(name="test_visible_bounds", status="passed", duration_ms=12),
+                ],
+            ),
+            None,
         )
-        assert code_too_big.status_code == 303
-        code_too_big_page = client.get(code_too_big.headers["location"])
-        assert code_too_big_page.status_code == 200
-        assert "INVALID_SUBMISSION" in code_too_big_page.text
-        assert "0.0" in code_too_big_page.text
+    return (HiddenSuiteResult(verdict="OK", duration_ms=39, passed=3, total=3), None)
 
-        long_name = "А" * 121
-        name_too_long = client.post(
-            "/tasks/task_01_grade_stats/submit",
-            data={
-                "student_name": long_name,
-                "code_text": "def summarize_grades(grades):\n    return {}\n",
-            },
-            follow_redirects=False,
-        )
-        assert name_too_long.status_code == 303
-        name_page = client.get(name_too_long.headers["location"])
-        assert name_page.status_code == 200
-        assert "INVALID_SUBMISSION" in name_page.text
-        assert "0.0" in name_page.text
 
-        over_http_limit = client.post(
-            "/tasks/task_01_grade_stats/submit",
-            data={"student_name": "Test", "code_text": "a" * (3 * 1024 * 1024 + 64)},
-            follow_redirects=False,
-        )
-        assert over_http_limit.status_code == 413
+def test_index_lists_tasks_without_grading_details(web: SimpleNamespace) -> None:
+    index_resp = web.client.get("/")
+    assert index_resp.status_code == 200
+    assert "task_01_grade_stats" in index_resp.text
+    assert "task_02_mini_package" in index_resp.text
+    assert "Один файл .py" in index_resp.text
+    assert "Архів .zip" in index_resp.text
+    assert "Відкрити задачу" in index_resp.text
+    # Simplified index: grading rules and sandbox limits live on the task page only
+    assert "Ліміти пісочниці" not in index_resp.text
+    assert "Оцінювання (100 б.)" not in index_resp.text
 
-        valid_code = (
-            "def summarize_grades(grades: list[int | float]) -> dict[str, float | int]:\n"
-            "    if not grades or any(g < 0 or g > 100 for g in grades):\n"
-            "        raise ValueError('invalid')\n"
-            "    return {\n"
-            "        'count': len(grades),\n"
-            "        'average': round(sum(grades) / len(grades), 2),\n"
-            "        'min': min(grades),\n"
-            "        'max': max(grades),\n"
-            "        'passed': sum(1 for g in grades if g >= 60),\n"
-            "    }\n"
-        )
-        api_resp = client.post(
-            "/api/v1/tasks/task_01_grade_stats/submissions",
-            json={"student_name": "Іван Петренко", "code_text": valid_code},
-        )
-        assert api_resp.status_code == 202
-        api_payload = api_resp.json()
-        sub_id = api_payload["submission_id"]
-        assert api_resp.headers["location"] == f"/api/v1/submissions/{sub_id}"
-        assert api_payload["status"] in {"PENDING", "RUNNING", "PASSED", "SYNTAX_ERROR"}
 
-        pending_html = client.get(f"/submissions/{sub_id}")
-        assert pending_html.status_code == 200
-        assert '<meta http-equiv="refresh" content="2">' in pending_html.text
+def test_task_page_shows_submit_form_and_grading_rules(web: SimpleNamespace) -> None:
+    task_resp = web.client.get("/tasks/task_01_grade_stats")
+    assert task_resp.status_code == 200
+    assert "/tasks/task_01_grade_stats/submit" in task_resp.text
+    assert "solution.py" in task_resp.text
+    assert "Вставте код" in task_resp.text
+    assert "Або завантажте файл" in task_resp.text
+    assert "Як оцінюється" in task_resp.text
+    assert ">Перевірити</button>" in task_resp.text
+    assert "2А." not in task_resp.text
 
-        executor.run_all()
 
-        done_html = client.get(f"/submissions/{sub_id}")
-        assert done_html.status_code == 200
-        assert '<meta http-equiv="refresh"' not in done_html.text
-        assert "PASSED" in done_html.text
-        assert "Усі тести пройдено" in done_html.text
-        assert "Спробувати ще раз" in done_html.text
-        assert '<progress class="score-bar"' in done_html.text
-        assert "100.00" in done_html.text
-        assert "test_visible_basic" in done_html.text
-        assert "3 / 3" in done_html.text
-        assert "test_hidden_" not in done_html.text
-        assert str(tmp_path) not in done_html.text
-        assert "Traceback" not in done_html.text
+@pytest.mark.parametrize(
+    "path",
+    ["/tasks/unknown", "/submissions/not-a-uuid", "/api/v1/submissions/not-a-uuid/download"],
+)
+def test_unknown_task_or_submission_is_404(web: SimpleNamespace, path: str) -> None:
+    assert web.client.get(path).status_code == 404
 
-        api_get = client.get(f"/api/v1/submissions/{sub_id}")
-        assert api_get.status_code == 200
-        parsed_report = GradingResult.model_validate(api_get.json())
-        assert parsed_report.status == "PASSED"
-        assert parsed_report.score == 100.0
-        assert api_get.json()["hidden_suite"] == {
-            "verdict": "OK",
-            "duration_ms": 39,
-            "passed": 3,
-            "total": 3,
-        }
-        assert "test_hidden_" not in api_get.text
-        assert str(tmp_path) not in api_get.text
 
-        dl_resp = client.get(f"/api/v1/submissions/{sub_id}/download")
-        assert dl_resp.status_code == 200
-        assert "application/json" in dl_resp.headers["content-type"]
-        assert f"{sub_id}.json" in dl_resp.headers["content-disposition"]
-        assert GradingResult.model_validate_json(dl_resp.text).submission_id == sub_id
+@pytest.mark.parametrize(
+    ("student_name", "code_text"),
+    [
+        ("Олена Коваль", "   "),
+        ("Олена Коваль", "x = 1\n" * 100_000),  # ~600 KB > 512 KB, under the 3 MB HTTP limit
+        ("А" * 121, "def summarize_grades(grades):\n    return {}\n"),
+    ],
+    ids=["blank-code", "code-over-512KB", "name-over-120-chars"],
+)
+def test_html_invalid_submission_redirects_to_final_invalid_report(
+    web: SimpleNamespace, student_name: str, code_text: str
+) -> None:
+    resp = web.client.post(
+        "/tasks/task_01_grade_stats/submit",
+        data={"student_name": student_name, "code_text": code_text},
+        follow_redirects=False,
+    )
+    assert resp.status_code == 303
+    location = resp.headers["location"]
+    assert location.startswith("/submissions/")
+    page = web.client.get(location)
+    assert page.status_code == 200
+    assert "INVALID_SUBMISSION" in page.text
+    assert "0.0" in page.text
+    assert '<meta http-equiv="refresh"' not in page.text
+
+
+def test_html_submit_over_http_body_limit_is_413(web: SimpleNamespace) -> None:
+    over_http_limit = web.client.post(
+        "/tasks/task_01_grade_stats/submit",
+        data={"student_name": "Test", "code_text": "a" * (3 * 1024 * 1024 + 64)},
+        follow_redirects=False,
+    )
+    assert over_http_limit.status_code == 413
+
+
+def test_api_submission_goes_pending_to_passed_with_private_report_and_download(
+    web: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("pygrader.grader.run_sandboxed_pytest", _fake_sandbox_all_pass)
+    client = web.client
+    valid_code = (
+        "def summarize_grades(grades: list[int | float]) -> dict[str, float | int]:\n"
+        "    if not grades or any(g < 0 or g > 100 for g in grades):\n"
+        "        raise ValueError('invalid')\n"
+        "    return {\n"
+        "        'count': len(grades),\n"
+        "        'average': round(sum(grades) / len(grades), 2),\n"
+        "        'min': min(grades),\n"
+        "        'max': max(grades),\n"
+        "        'passed': sum(1 for g in grades if g >= 60),\n"
+        "    }\n"
+    )
+    api_resp = client.post(
+        "/api/v1/tasks/task_01_grade_stats/submissions",
+        json={"student_name": "Іван Петренко", "code_text": valid_code},
+    )
+    assert api_resp.status_code == 202
+    api_payload = api_resp.json()
+    sub_id = api_payload["submission_id"]
+    assert api_resp.headers["location"] == f"/api/v1/submissions/{sub_id}"
+    assert api_payload["status"] in {"PENDING", "RUNNING", "PASSED", "SYNTAX_ERROR"}
+
+    pending_html = client.get(f"/submissions/{sub_id}")
+    assert pending_html.status_code == 200
+    assert '<meta http-equiv="refresh" content="2">' in pending_html.text
+
+    web.executor.run_all()
+
+    done_html = client.get(f"/submissions/{sub_id}")
+    assert done_html.status_code == 200
+    assert '<meta http-equiv="refresh"' not in done_html.text
+    assert "PASSED" in done_html.text
+    assert "Усі тести пройдено" in done_html.text
+    assert "Спробувати ще раз" in done_html.text
+    assert '<progress class="score-bar"' in done_html.text
+    assert "100.00" in done_html.text
+    assert "test_visible_basic" in done_html.text
+    assert "3 / 3" in done_html.text
+    assert "test_hidden_" not in done_html.text
+    assert str(tmp_path) not in done_html.text
+    assert "Traceback" not in done_html.text
+
+    api_get = client.get(f"/api/v1/submissions/{sub_id}")
+    assert api_get.status_code == 200
+    parsed_report = GradingResult.model_validate(api_get.json())
+    assert parsed_report.status == "PASSED"
+    assert parsed_report.score == 100.0
+    assert api_get.json()["hidden_suite"] == {
+        "verdict": "OK",
+        "duration_ms": 39,
+        "passed": 3,
+        "total": 3,
+    }
+    assert "test_hidden_" not in api_get.text
+    assert str(tmp_path) not in api_get.text
+
+    dl_resp = client.get(f"/api/v1/submissions/{sub_id}/download")
+    assert dl_resp.status_code == 200
+    assert "application/json" in dl_resp.headers["content-type"]
+    assert f"{sub_id}.json" in dl_resp.headers["content-disposition"]
+    assert GradingResult.model_validate_json(dl_resp.text).submission_id == sub_id
 
 
 def test_history_filtering_pagination_and_api_validation(
@@ -597,28 +605,13 @@ def test_lifespan_and_enqueue_failure_clean_staged_submission_dirs_and_write_res
         )
 
 
-def test_web_edge_cases_disconnect_executor_none_surrogates_bom_and_urlencode(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    import asyncio
-    import json
-
-    settings = _make_settings(tmp_path)
-    monkeypatch.setattr("pygrader.web.app.cleanup_orphan_containers", lambda *_a, **_kw: 0)
-    monkeypatch.setattr(
-        "pygrader.web.app.check_docker_health",
-        lambda _bin, _img: DockerHealth(available=True, image_present=True, cgroup_version="2"),
-    )
-
-    # 1) MaxBodySizeMiddleware must NOT invoke downstream app on http.disconnect
+def _drive_body_size_middleware(headers: list[tuple[bytes, bytes]]) -> tuple[bool, list[dict[str, Any]]]:
     downstream_called = False
 
     async def dummy_app(scope, receive, send):
         nonlocal downstream_called
         downstream_called = True
 
-    mw = MaxBodySizeMiddleware(dummy_app, max_bytes=1024)
     events = iter(
         [
             {"type": "http.request", "body": b"partial", "more_body": True},
@@ -633,127 +626,102 @@ def test_web_edge_cases_disconnect_executor_none_surrogates_bom_and_urlencode(
     async def fake_send(msg):
         sent.append(msg)
 
-    asyncio.run(
-        mw(
-            {"type": "http", "method": "POST", "headers": []},
-            fake_receive,
-            fake_send,
-        )
-    )
+    mw = MaxBodySizeMiddleware(dummy_app, max_bytes=1024)
+    asyncio.run(mw({"type": "http", "method": "POST", "headers": headers}, fake_receive, fake_send))
+    return downstream_called, sent
+
+
+def test_body_size_middleware_does_not_call_app_after_client_disconnect() -> None:
+    downstream_called, sent = _drive_body_size_middleware([])
     assert downstream_called is False
     assert sent == []
 
-    # 2) Negative Content-Length rejected with 400
-    sent.clear()
-    asyncio.run(
-        mw(
-            {"type": "http", "method": "POST", "headers": [(b"content-length", b"-5")]},
-            fake_receive,
-            fake_send,
-        )
-    )
+
+def test_body_size_middleware_rejects_negative_content_length() -> None:
+    _, sent = _drive_body_size_middleware([(b"content-length", b"-5")])
     assert sent and sent[0]["status"] == 400
 
-    # 3) Uninitialized executor -> 503 BEFORE creating DB row or staging files
-    app_no_exec = create_app(settings=settings, executor=_DeferredExecutor())
-    storage = SubmissionStorage(settings.db_path)
-    with TestClient(app_no_exec) as client:
-        app_no_exec.state.executor = None
-        r_html = client.post(
-            "/tasks/task_01_grade_stats/submit",
-            data={"student_name": "NoExec", "code_text": "x = 1\n"},
-            follow_redirects=False,
-        )
-        assert r_html.status_code == 503
-        r_api = client.post(
-            "/api/v1/tasks/task_01_grade_stats/submissions",
-            json={"student_name": "NoExec", "code_text": "x = 1\n"},
-        )
-        assert r_api.status_code == 503
-        assert storage.list_submissions() == []
-        assert not settings.runs_dir.exists() or list(settings.runs_dir.iterdir()) == []
 
-    # 4) BOM-only code_text, lone surrogates, XSS escaping, and URL-encoded pagination
-    app = create_app(settings=settings, executor=_DeferredExecutor())
-    with TestClient(app) as client:
-        bom_api = client.post(
-            "/api/v1/tasks/task_01_grade_stats/submissions",
-            json={"student_name": "BomApi", "code_text": "\ufeff   "},
-        )
-        assert bom_api.status_code == 422
+def test_missing_executor_returns_503_before_creating_row_or_files(web: SimpleNamespace) -> None:
+    web.app.state.executor = None
+    r_html = web.client.post(
+        "/tasks/task_01_grade_stats/submit",
+        data={"student_name": "NoExec", "code_text": "x = 1\n"},
+        follow_redirects=False,
+    )
+    assert r_html.status_code == 503
+    r_api = web.client.post(
+        "/api/v1/tasks/task_01_grade_stats/submissions",
+        json={"student_name": "NoExec", "code_text": "x = 1\n"},
+    )
+    assert r_api.status_code == 503
+    assert web.storage.list_submissions() == []
+    runs_dir = web.settings.runs_dir
+    assert not runs_dir.exists() or list(runs_dir.iterdir()) == []
 
-        surr_api = client.post(
-            "/api/v1/tasks/task_01_grade_stats/submissions",
-            content=json.dumps({"student_name": "Surr", "code_text": "x='\ud800'"}).encode(
-                "utf-8"
-            ),
-            headers={"Content-Type": "application/json"},
-        )
-        assert surr_api.status_code == 422
 
-        surr_name_api = client.post(
-            "/api/v1/tasks/task_01_grade_stats/submissions",
-            content=json.dumps({"student_name": "Bad\ud800Name", "code_text": "x=1"}).encode(
-                "utf-8"
-            ),
-            headers={"Content-Type": "application/json"},
-        )
-        assert surr_name_api.status_code == 422
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"student_name": "BomApi", "code_text": "\ufeff   "},
+        {"student_name": "Surr", "code_text": "x='\ud800'"},
+        {"student_name": "Bad\ud800Name", "code_text": "x=1"},
+    ],
+    ids=["bom-only-code", "lone-surrogate-in-code", "lone-surrogate-in-name"],
+)
+def test_api_rejects_bom_only_code_and_lone_surrogates_with_422(
+    web: SimpleNamespace, payload: dict[str, str]
+) -> None:
+    resp = web.client.post(
+        "/api/v1/tasks/task_01_grade_stats/submissions",
+        content=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+    )
+    assert resp.status_code == 422
 
-        bom_html = client.post(
-            "/tasks/task_01_grade_stats/submit",
-            data={"student_name": "<script>alert(1)</script>", "code_text": "\ufeff  \n"},
-            follow_redirects=False,
-        )
-        assert bom_html.status_code == 303
-        bom_page = client.get(bom_html.headers["location"])
-        assert "INVALID_SUBMISSION" in bom_page.text
-        assert "<script>alert(1)</script>" not in bom_page.text
-        assert "&lt;script&gt;alert(1)&lt;/script&gt;" in bom_page.text
 
-        # Seed two rows to inspect pagination links for URL encoding
-        _seed_result(
-            storage,
-            "dddd4444-4444-4444-8444-444444444444",
-            task_id="a&b",
-            status="PASSED",
-            score=100.0,
-            created_at="2026-12-03T13:00:00+02:00",
-        )
-        _seed_result(
-            storage,
-            "eeee5555-5555-4555-8555-555555555555",
-            task_id="a&b",
-            status="PASSED",
-            score=90.0,
-            created_at="2026-12-03T14:00:00+02:00",
-        )
-        hist = client.get("/submissions?task_id=a%26b&status=PASSED&limit=1&offset=0")
-        assert hist.status_code == 200
-        assert "task_id=a%26b" in hist.text
+def test_invalid_submission_page_escapes_student_name(web: SimpleNamespace) -> None:
+    bom_html = web.client.post(
+        "/tasks/task_01_grade_stats/submit",
+        data={"student_name": "<script>alert(1)</script>", "code_text": "\ufeff  \n"},
+        follow_redirects=False,
+    )
+    assert bom_html.status_code == 303
+    bom_page = web.client.get(bom_html.headers["location"])
+    assert "INVALID_SUBMISSION" in bom_page.text
+    assert "<script>alert(1)</script>" not in bom_page.text
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in bom_page.text
 
-        # Extreme offset returns clean 422 rather than SQLite OverflowError 500
-        huge_offset = client.get("/submissions?offset=9999999999999999999999")
-        assert huge_offset.status_code == 422
 
-        # Zip containing only uppercase .PY is rejected as INVALID_SUBMISSION
-        import io
-        import zipfile
+def test_history_pagination_links_url_encode_filters(web: SimpleNamespace) -> None:
+    for sid, score, created in (
+        ("dddd4444-4444-4444-8444-444444444444", 100.0, "2026-12-03T13:00:00+02:00"),
+        ("eeee5555-5555-4555-8555-555555555555", 90.0, "2026-12-03T14:00:00+02:00"),
+    ):
+        _seed_result(web.storage, sid, task_id="a&b", status="PASSED", score=score, created_at=created)
+    hist = web.client.get("/submissions?task_id=a%26b&status=PASSED&limit=1&offset=0")
+    assert hist.status_code == 200
+    assert "task_id=a%26b" in hist.text
 
-        buf = io.BytesIO()
-        with zipfile.ZipFile(buf, "w") as zf:
-            zf.writestr("SOLUTION.PY", "def broken(:\n")
-        upper_zip_resp = client.post(
-            "/tasks/task_01_grade_stats/submit",
-            data={"student_name": "UpperZip"},
-            files={"file": ("upper.zip", buf.getvalue(), "application/zip")},
-            follow_redirects=False,
-        )
-        assert upper_zip_resp.status_code == 303
-        upper_page = client.get(upper_zip_resp.headers["location"])
-        assert "INVALID_SUBMISSION" in upper_page.text
-        assert "0.0" in upper_page.text
 
+def test_history_huge_offset_is_422_not_sqlite_overflow(web: SimpleNamespace) -> None:
+    assert web.client.get("/submissions?offset=9999999999999999999999").status_code == 422
+
+
+def test_html_zip_with_only_uppercase_py_is_invalid_submission(web: SimpleNamespace) -> None:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("SOLUTION.PY", "def broken(:\n")
+    upper_zip_resp = web.client.post(
+        "/tasks/task_01_grade_stats/submit",
+        data={"student_name": "UpperZip"},
+        files={"file": ("upper.zip", buf.getvalue(), "application/zip")},
+        follow_redirects=False,
+    )
+    assert upper_zip_resp.status_code == 303
+    upper_page = web.client.get(upper_zip_resp.headers["location"])
+    assert "INVALID_SUBMISSION" in upper_page.text
+    assert "0.0" in upper_page.text
 
 
 def _healthy(_bin: str, _img: str) -> DockerHealth:
