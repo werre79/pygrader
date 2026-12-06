@@ -721,3 +721,88 @@ def test_web_edge_cases_disconnect_executor_none_surrogates_bom_and_urlencode(
         assert "INVALID_SUBMISSION" in upper_page.text
         assert "0.0" in upper_page.text
 
+
+
+def _healthy(_bin: str, _img: str) -> DockerHealth:
+    return DockerHealth(available=True, image_present=True, cgroup_version="2")
+
+
+def test_submit_html_runs_blocking_work_off_the_event_loop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+
+    import pygrader.web.app as app_mod
+
+    settings = _make_settings(tmp_path)
+    monkeypatch.setattr(app_mod, "cleanup_orphan_containers", lambda *_a, **_kw: 0)
+    monkeypatch.setattr(app_mod, "check_docker_health", _healthy)
+    on_loop: dict[str, bool] = {}
+
+    def spy(name: str, real: Callable[..., Any]) -> Callable[..., Any]:
+        def wrapper(*args: Any, **kwargs: Any) -> Any:
+            try:
+                asyncio.get_running_loop()
+                on_loop[name] = True
+            except RuntimeError:
+                on_loop[name] = False
+            return real(*args, **kwargs)
+
+        return wrapper
+
+    for name in ("prepare_submission", "record_invalid_submission", "_enqueue_grading"):
+        monkeypatch.setattr(app_mod, name, spy(name, getattr(app_mod, name)))
+
+    app = create_app(settings=settings, executor=_DeferredExecutor())
+    with TestClient(app) as client:
+        ok = client.post(
+            "/tasks/task_01_grade_stats/submit",
+            data={"student_name": "Студент", "code_text": "def f():\n    return 1\n"},
+            follow_redirects=False,
+        )
+        assert ok.status_code == 303
+        bad = client.post(
+            "/tasks/task_01_grade_stats/submit",
+            data={"student_name": "   ", "code_text": "x = 1\n"},
+            follow_redirects=False,
+        )
+        assert bad.status_code == 303
+
+    assert on_loop == {
+        "prepare_submission": False,
+        "record_invalid_submission": False,
+        "_enqueue_grading": False,
+    }
+
+
+def test_docker_health_is_cached_for_html_pages_but_fresh_for_api(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import pygrader.web.app as app_mod
+
+    settings = _make_settings(tmp_path)
+    monkeypatch.setattr(app_mod, "cleanup_orphan_containers", lambda *_a, **_kw: 0)
+    calls = {"n": 0}
+
+    def counting_health(_bin: str, _img: str) -> DockerHealth:
+        calls["n"] += 1
+        return _healthy(_bin, _img)
+
+    clock = {"t": 1000.0}
+    monkeypatch.setattr(app_mod, "check_docker_health", counting_health)
+    monkeypatch.setattr(app_mod, "_monotonic", lambda: clock["t"])
+
+    app = create_app(settings=settings, executor=_DeferredExecutor())
+    with TestClient(app) as client:
+        assert client.get("/").status_code == 200
+        assert client.get("/tasks/task_01_grade_stats").status_code == 200
+        assert client.get("/").status_code == 200
+        assert calls["n"] == 1
+
+        clock["t"] += app_mod.DOCKER_HEALTH_TTL_S + 0.1
+        assert client.get("/").status_code == 200
+        assert calls["n"] == 2
+
+        assert client.get("/api/v1/health").status_code == 200
+        assert client.get("/api/v1/health").status_code == 200
+        assert calls["n"] == 4
