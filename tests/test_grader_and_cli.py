@@ -866,3 +866,38 @@ def test_prepared_and_final_results_carry_task_snapshot(
     assert final.weights == task.weights
     stored = storage.get_submission(pending.submission_id)
     assert stored is not None and stored.task_version == 3 and stored.weights == task.weights
+
+
+def test_execute_grading_uses_given_tests_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pygrader import grader
+    from pygrader.tasks import load_task
+
+    settings = _make_settings(tmp_path)
+    storage = SubmissionStorage(settings.db_path)
+    storage.init_db()
+    task = load_task("task_01_grade_stats", settings.tasks_dir)
+    version_root = tmp_path / "v7"
+    shutil.copytree(settings.tasks_dir / "task_01_grade_stats", version_root)
+    seen: list[Path] = []
+
+    def fake_sandbox(submission_dir, suite_dir, *args, include_cases: bool, **kwargs):
+        seen.append(Path(suite_dir))
+        if include_cases:
+            return VisibleSuiteResult(verdict="OK", duration_ms=1, passed=1, total=1, cases=[]), None
+        return HiddenSuiteResult(verdict="OK", duration_ms=1, passed=1, total=1), None
+
+    monkeypatch.setattr(grader, "run_sandboxed_pytest", fake_sandbox)
+    pending, sub_dir = grader.prepare_submission(
+        task,
+        grader.SubmissionInput(student_name="Student", code_text=_valid_solution_code()),
+        settings,
+        storage,
+    )
+    assert sub_dir is not None
+    grader.execute_grading(
+        pending.submission_id, task, sub_dir, settings, storage, tests_root=version_root
+    )
+
+    assert seen == [version_root / "tests_visible", version_root / "tests_hidden"]
