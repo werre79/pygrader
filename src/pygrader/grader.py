@@ -405,14 +405,18 @@ def _run_phases(
             static_analysis=static_res,
         )
 
+    dynamic_passed = visible_suite.passed + hidden_suite.passed
+    dynamic_total = visible_suite.total + hidden_suite.total
+
     visible_score = round(task.weights.visible_tests * (visible_suite.passed / visible_suite.total), 2)
     hidden_score = round(task.weights.hidden_tests * (hidden_suite.passed / hidden_suite.total), 2)
     penalty_sum = sum(issue.penalty for issue in static_res.ruff_issues)
-    static_score = round(max(0.0, task.weights.static_analysis - penalty_sum), 2)
+    # Style points are earned only by working code: no passing test means no static score.
+    static_score = (
+        round(max(0.0, task.weights.static_analysis - penalty_sum), 2) if dynamic_passed > 0 else 0.0
+    )
     total_score = min(max_score, round(visible_score + hidden_score + static_score, 2))
 
-    dynamic_passed = visible_suite.passed + hidden_suite.passed
-    dynamic_total = visible_suite.total + hidden_suite.total
     if dynamic_passed == dynamic_total:
         final_status: SubmissionStatus = "PASSED"
     elif dynamic_passed > 0:

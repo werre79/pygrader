@@ -233,6 +233,10 @@ def _ingest_zip(
             raise InvalidSubmissionError("Archive must contain at least one Python (.py) file")
 
     final_entries = _maybe_unwrap_top_dir(staged, entry_rel)
+    if entry_rel not in {rel for rel, _ in final_entries}:
+        raise InvalidSubmissionError(
+            f"Archive must contain the task entry file {entry_rel.as_posix()}"
+        )
     python_files: list[Path] = []
     for rel, payload in final_entries:
         try:

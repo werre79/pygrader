@@ -146,7 +146,7 @@ def test_visible_ok_then_hidden_timeout(tmp_path: Path, monkeypatch: pytest.Monk
     assert result.hidden_suite is not None and result.hidden_suite.verdict == "TIMEOUT"
 
 
-def test_visible_zero_passed_ok_still_runs_hidden_and_scores_failed(
+def test_visible_zero_passed_ok_still_runs_hidden_and_scores_zero(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from pygrader import grader
@@ -167,8 +167,9 @@ def test_visible_zero_passed_ok_still_runs_hidden_and_scores_failed(
 
     assert calls == [True, False]
     assert result.status == "FAILED"
-    assert result.score == 20.0
-    assert result.breakdown == ScoreBreakdown(visible_score=0.0, hidden_score=0.0, static_score=20.0)
+    # Static points are not awarded when no dynamic test passes (no free 20 points).
+    assert result.score == 0.0
+    assert result.breakdown == ScoreBreakdown(visible_score=0.0, hidden_score=0.0, static_score=0.0)
 
 
 def test_zero_total_with_ok_verdict_forces_sandbox_error(
