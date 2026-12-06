@@ -391,9 +391,9 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     import uvicorn
 
     if args.workers is not None:
-        # The ASGI app builds its Settings on import, so pass the value through the env.
+        # create_app() reads Settings from the environment when uvicorn calls the factory.
         os.environ["PYGRADER_MAX_WORKERS"] = str(args.workers)
-    uvicorn.run("pygrader.web.app:app", host=args.host, port=args.port)
+    uvicorn.run("pygrader.web.app:create_app", factory=True, host=args.host, port=args.port)
     return 0
 
 
