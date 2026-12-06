@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% block head_extra %}{% if trial and trial.in_progress %}<meta http-equiv="refresh" content="3">{% endif %}{% endblock %}
+{% block head_extra %}{% if trial_in_progress %}<meta http-equiv="refresh" content="3">{% endif %}{% endblock %}
 {% block title %}{{ task.title }} v{{ version }} — PyGrader{% endblock %}
 {% macro files_block(title, files) %}
   <h3>{{ title }}</h3>
@@ -27,7 +27,7 @@
   <tr><th scope="row">Обмеження</th><td>{{ task.limits.timeout_s }} с, {{ task.limits.memory_mb }} МБ, {{ "%g"|format(task.limits.cpus) }} CPU, {{ task.limits.pids_limit }} процесів</td></tr>
 </table>
 
-{% block trial %}{% include "admin/_trial.html" ignore missing %}{% endblock %}
+{% include "admin/_trial.html" %}
 
 <section>
   <h2>Файли версії</h2>

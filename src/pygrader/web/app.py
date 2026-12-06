@@ -51,11 +51,18 @@ from pygrader.web.admin import (
     CsrfFailed,
     LoginRequired,
     build_admin_router,
+    check_csrf,
     load_or_create_secret,
+    require_admin,
 )
 from pygrader.web.middleware import MAX_HTTP_BODY_BYTES, MaxBodySizeMiddleware
 
 MAX_CODE_TEXT_BYTES = 512 * 1024
+TRIALS_DB_NAME = "trials.db"
+TRIAL_STUDENT_NAME = "Пробний запуск"
+PUBLISH_REQUIRES_TRIAL_MESSAGE = (
+    "Опублікувати можна лише після пробного запуску з результатом PASSED 100."
+)
 _UPLOAD_CHUNK_BYTES = 64 * 1024
 # HTML pages show Docker readiness only as a hint; two docker CLI calls per page view are wasteful.
 DOCKER_HEALTH_TTL_S = 15.0
@@ -133,6 +140,16 @@ class ApiSubmissionRequest(BaseModel):
     code_text: str | None = None
     file_name: str | None = None
     file_base64: str | None = None
+
+
+def _trial_passed(trial: GradingResult | None) -> bool:
+    """Publishing needs the reference solution to score full marks."""
+    return (
+        trial is not None
+        and trial.status == "PASSED"
+        and trial.score is not None
+        and abs(trial.score - trial.max_score) < 1e-6
+    )
 
 
 def _validate_uuid(submission_id: str) -> str:
@@ -223,6 +240,8 @@ def create_app(
     """Create the configured FastAPI application for PyGrader."""
     active_settings = settings if settings is not None else get_settings()
     storage = SubmissionStorage(active_settings.db_path)
+    # Teacher trial runs live in their own DB so they never show up in student history.
+    trial_storage = SubmissionStorage(active_settings.data_dir / TRIALS_DB_NAME)
     templates = Jinja2Templates(directory=str(_TEMPLATES_DIR))
     templates.env.filters["local_time"] = _local_time
     health_cache = _DockerHealthCache(active_settings)
@@ -234,6 +253,8 @@ def create_app(
         # Recovery also purges each orphaned row's staged submission/ dir; dirs of
         # runs owned by another live process (a concurrent CLI check) stay intact.
         storage.recover_interrupted_runs(runs_dir=active_settings.runs_dir)
+        trial_storage.init_db()
+        trial_storage.recover_interrupted_runs(runs_dir=active_settings.runs_dir)
         cleanup_orphan_containers(active_settings.docker_bin, owner="web")
 
         owns_executor = executor is None
@@ -267,7 +288,67 @@ def create_app(
             same_site="lax",
             https_only=False,
         )
-    fastapi_app.include_router(build_admin_router(templates))
+    def _trial_context(_request: Request, task_id: str, version: int) -> dict[str, object]:
+        """Trial-run state for the admin version page (status is read from ``trials.db``)."""
+        trial_id = TaskStore.from_settings(active_settings).read_trial(task_id, version)
+        trial = trial_storage.get_submission(trial_id) if trial_id else None
+        return {
+            "trial": trial,
+            "trial_in_progress": trial is not None and trial.status in ("PENDING", "RUNNING"),
+            "can_publish": _trial_passed(trial),
+        }
+
+    fastapi_app.include_router(build_admin_router(templates, version_context=_trial_context))
+
+    def _resolve_version_or_404(task_id: str, version: int) -> ResolvedTask:
+        try:
+            return TaskStore.from_settings(active_settings).resolve_version(task_id, version)
+        except (TaskNotFoundError, InfraConfigError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @fastapi_app.post("/admin/tasks/{task_id}/versions/{version}/trial")
+    async def start_trial(request: Request, task_id: str, version: int) -> Response:
+        require_admin(request)
+        async with request.form() as form:
+            check_csrf(request, form)
+        _active_executor()
+        resolved = _resolve_version_or_404(task_id, version)
+        store = TaskStore.from_settings(active_settings)
+        reference = store.reference_file(resolved)
+        if reference is None:
+            raise HTTPException(status_code=409, detail="Version has no reference solution")
+        sub_input = SubmissionInput(
+            student_name=TRIAL_STUDENT_NAME, file_name=reference[0], file_bytes=reference[1]
+        )
+        try:
+            result = await run_in_threadpool(_stage_and_enqueue, resolved, sub_input, trial_storage)
+        except _QueueFullError:
+            return HTMLResponse(
+                "<!doctype html><html lang=\"uk\"><meta charset=\"utf-8\">"
+                "<title>Черга переповнена — PyGrader</title>"
+                f"<p>{QUEUE_FULL_MESSAGE}</p>"
+                f"<p><a href=\"/admin/tasks/{task_id}/versions/{version}\">Повернутися</a></p></html>",
+                status_code=503,
+                headers={"Retry-After": str(QUEUE_FULL_RETRY_AFTER_S)},
+            )
+        await run_in_threadpool(store.write_trial, task_id, version, result.submission_id)
+        return RedirectResponse(f"/admin/tasks/{task_id}/versions/{version}", status_code=303)
+
+    @fastapi_app.post("/admin/tasks/{task_id}/versions/{version}/publish")
+    async def publish_version(request: Request, task_id: str, version: int) -> Response:
+        require_admin(request)
+        async with request.form() as form:
+            check_csrf(request, form)
+        _resolve_version_or_404(task_id, version)
+        if not _trial_context(request, task_id, version)["can_publish"]:
+            return HTMLResponse(
+                "<!doctype html><html lang=\"uk\"><meta charset=\"utf-8\"><title>409</title>"
+                f"<p>{PUBLISH_REQUIRES_TRIAL_MESSAGE}</p>"
+                f"<p><a href=\"/admin/tasks/{task_id}/versions/{version}\">Повернутися</a></p></html>",
+                status_code=409,
+            )
+        await run_in_threadpool(TaskStore.from_settings(active_settings).publish, task_id, version)
+        return RedirectResponse(f"/admin/tasks/{task_id}/versions/{version}", status_code=303)
 
     @fastapi_app.exception_handler(AdminDisabled)
     def _admin_disabled(request: Request, _exc: AdminDisabled) -> HTMLResponse:
@@ -304,18 +385,23 @@ def create_app(
         resolved, _errors = TaskStore.from_settings(active_settings).list_published()
         return [r.spec for r in resolved]
 
-    def _stage_and_enqueue(resolved: ResolvedTask, sub_input: SubmissionInput) -> GradingResult:
+    def _stage_and_enqueue(
+        resolved: ResolvedTask,
+        sub_input: SubmissionInput,
+        target_storage: SubmissionStorage | None = None,
+    ) -> GradingResult:
         """Stage a valid submission and queue it, holding a grading slot until the job ends.
 
         Returns ``PENDING`` when queued, ``INVALID_SUBMISSION`` or ``INFRA_ERROR`` otherwise.
         """
         pool = _active_executor()
         task = resolved.spec
+        storage_ = target_storage if target_storage is not None else storage
         if not grading_slots.try_acquire():
             raise _QueueFullError
         try:
             staged, sub_dir = prepare_submission(
-                task, sub_input, active_settings, storage, task_version=resolved.version
+                task, sub_input, active_settings, storage_, task_version=resolved.version
             )
         except BaseException:
             grading_slots.release()
@@ -329,7 +415,7 @@ def create_app(
             task,
             sub_dir,
             active_settings,
-            storage,
+            storage_,
             on_done=grading_slots.release,
             tests_root=resolved.root,
         )
