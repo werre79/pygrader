@@ -72,3 +72,52 @@ def test_task_spec_rejects_unsafe_entry_file_and_nonfinite_numbers():
             entry_file="solution.py",
             limits={"cpus": float("inf")},
         )
+
+
+def test_pyproject_declares_pygrader_console_script():
+    import tomllib
+
+    pyproject = tomllib.loads(
+        (Path(__file__).resolve().parents[1] / "pyproject.toml").read_text(encoding="utf-8")
+    )
+    assert pyproject["project"]["scripts"] == {"pygrader": "pygrader.cli:main"}
+
+
+def test_default_base_dir_uses_source_checkout_when_it_has_tasks(tmp_path):
+    from pygrader.config import default_base_dir
+
+    checkout = tmp_path / "checkout"
+    (checkout / "tasks").mkdir(parents=True)
+    module_file = checkout / "src" / "pygrader" / "config.py"
+    assert default_base_dir(module_file, cwd=tmp_path / "elsewhere") == checkout
+
+
+def test_default_base_dir_falls_back_to_cwd_for_installed_package(tmp_path):
+    from pygrader.config import default_base_dir
+
+    # Non-editable install: config.py lives in site-packages, two levels up has no tasks/.
+    module_file = tmp_path / "venv" / "lib" / "python3.14" / "site-packages" / "pygrader" / "config.py"
+    module_file.parent.mkdir(parents=True)
+    workdir = tmp_path / "course"
+    workdir.mkdir()
+    assert default_base_dir(module_file, cwd=workdir) == workdir
+
+
+def test_get_settings_reads_worker_and_queue_limits_from_env(monkeypatch, tmp_path):
+    monkeypatch.setenv("PYGRADER_BASE_DIR", str(tmp_path))
+    monkeypatch.setenv("PYGRADER_MAX_WORKERS", "4")
+    monkeypatch.setenv("PYGRADER_MAX_QUEUED", "50")
+    settings = get_settings()
+    assert settings.base_dir == tmp_path.resolve()
+    assert (settings.max_workers, settings.max_queued_submissions) == (4, 50)
+
+    monkeypatch.delenv("PYGRADER_MAX_WORKERS")
+    monkeypatch.delenv("PYGRADER_MAX_QUEUED")
+    assert (get_settings().max_workers, get_settings().max_queued_submissions) == (2, 20)
+
+
+@pytest.mark.parametrize("raw", ["0", "-1", "two", ""])
+def test_get_settings_rejects_invalid_max_workers(monkeypatch, raw):
+    monkeypatch.setenv("PYGRADER_MAX_WORKERS", raw)
+    with pytest.raises(ValueError, match="PYGRADER_MAX_WORKERS"):
+        get_settings()
