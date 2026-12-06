@@ -10,26 +10,23 @@
 <body>
   <a class="skip-link" href="#main-content">Перейти до основного вмісту</a>
   <header class="site-header">
-    <div class="container header-inner">
-      <a class="brand" href="/">
-        <span class="brand-mark" aria-hidden="true">PG</span>
-        <span class="brand-text">PyGrader</span>
-      </a>
+    <div class="wrap header-inner">
+      <a class="brand" href="/">PyGrader</a>
       <nav class="main-nav" aria-label="Основна навігація">
-        <a href="/" class="nav-link{% if active_nav == 'tasks' %} is-active{% endif %}">Задачі</a>
-        <a href="/submissions" class="nav-link{% if active_nav == 'history' %} is-active{% endif %}">Історія перевірок</a>
-        <a href="/docs" class="nav-link">API (Swagger)</a>
+        <a href="/"{% if active_nav == 'tasks' %} aria-current="page"{% endif %}>Задачі</a>
+        <a href="/submissions"{% if active_nav == 'history' %} aria-current="page"{% endif %}>Історія</a>
       </nav>
     </div>
   </header>
 
-  <main id="main-content" class="container page-main">
+  <main id="main-content" class="wrap page-main">
     {% block content %}{% endblock %}
   </main>
 
   <footer class="site-footer">
-    <div class="container footer-inner">
-      <span>PyGrader MVP — ізольована перевірка Python-завдань (Docker cgroup v2, Ruff, SQLite WAL)</span>
+    <div class="wrap footer-inner">
+      <span>PyGrader — автоматична перевірка завдань з Python</span>
+      <a href="/docs">API</a>
     </div>
   </footer>
 </body>
