@@ -425,6 +425,7 @@ def test_execute_grading_recovers_unexpected_exception_to_infra_error(
         settings,
         storage,
         owner="web",
+        tests_root=settings.tasks_dir / task.id,
     )
 
     assert result.status == "INFRA_ERROR"
@@ -860,7 +861,9 @@ def test_prepared_and_final_results_carry_task_snapshot(
     )
     assert sub_dir is not None
     assert pending.task_version == 3
-    final = grader.execute_grading(pending.submission_id, task, sub_dir, settings, storage)
+    final = grader.execute_grading(
+        pending.submission_id, task, sub_dir, settings, storage, tests_root=settings.tasks_dir / task.id
+    )
 
     assert final.task_version == 3
     assert final.task_title == task.title

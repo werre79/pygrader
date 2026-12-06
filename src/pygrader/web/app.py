@@ -211,7 +211,7 @@ def _enqueue_grading(
     storage: SubmissionStorage,
     on_done: Callable[[], None] = lambda: None,
     *,
-    tests_root: Path | None = None,
+    tests_root: Path,
 ) -> GradingResult | None:
     """Queue grading; on dispatch failure mark the persisted row ``INFRA_ERROR`` and return it."""
     try:
@@ -425,7 +425,6 @@ def create_app(
     @fastapi_app.get("/", response_class=HTMLResponse)
     def index(request: Request) -> HTMLResponse:
         tasks = _published_specs()
-        config_error = None
         health = health_cache.get()
         return templates.TemplateResponse(
             request=request,
@@ -433,7 +432,6 @@ def create_app(
             context={
                 "tasks": tasks,
                 "docker_health": health,
-                "config_error": config_error,
                 "active_nav": "tasks",
             },
         )
