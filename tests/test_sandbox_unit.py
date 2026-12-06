@@ -2,6 +2,7 @@ import io
 import os
 import stat
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -849,3 +850,57 @@ def test_discover_allows_plain_and_unittest_test_classes(tmp_path):
         "TestUnit.test_b",
         "TestBare.test_c",
     ]
+
+
+def _pytest_collected_names(tests_dir: Path) -> list[str]:
+    """Ask real pytest which tests it would run, in discover_expected_test_names' naming."""
+    proc = subprocess.run(
+        [sys.executable, "-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider", "."],
+        cwd=tests_dir,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    node_ids = [line for line in proc.stdout.splitlines() if "::" in line]
+    return [".".join(node_id.split("::")[1:]) for node_id in node_ids]
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "def testcamel():\n    assert True\n",
+        "import unittest\n\nclass CalcTests(unittest.TestCase):\n    def test_m(self):\n        pass\n",
+        "import unittest\n\nclass TestUnit(unittest.TestCase):\n    def testCamel(self):\n        pass\n",
+        "class TestWithInit:\n    def __init__(self):\n        pass\n\n    def test_x(self):\n        pass\n",
+        "class TestMethods:\n    def testcamel(self):\n        pass\n\n    def helper(self):\n        pass\n",
+        "class NotATest:\n    def test_x(self):\n        pass\n",
+    ],
+    ids=[
+        "camelcase-function",
+        "testcase-without-test-prefix",
+        "testcase-camelcase-method",
+        "class-with-init",
+        "camelcase-method",
+        "plain-class-without-test-prefix",
+    ],
+)
+def test_discover_matches_what_pytest_collects(tmp_path, code):
+    tests_dir = tmp_path / "tests"
+    _write_test(tests_dir, "test_plain.py", "def test_ok():\n    assert True\n")
+    _write_test(tests_dir, "test_case.py", code)
+    assert sorted(discover_expected_test_names(tests_dir)) == sorted(
+        _pytest_collected_names(tests_dir)
+    )
+
+
+def test_discover_rejects_testcase_inheriting_tests_from_local_class(tmp_path):
+    tests_dir = tmp_path / "tests"
+    _write_test(
+        tests_dir,
+        "test_inherit_unit.py",
+        "import unittest\n\n"
+        "class Base(unittest.TestCase):\n    def test_a(self):\n        pass\n\n"
+        "class CalcTests(Base):\n    def test_b(self):\n        pass\n",
+    )
+    with pytest.raises(ValueError, match="inherit"):
+        discover_expected_test_names(tests_dir)
