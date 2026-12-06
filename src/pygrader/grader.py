@@ -338,6 +338,7 @@ def _run_phases(
     settings: Settings,
     owner: str,
     elapsed_ms: Callable[[], int],
+    tests_root: Path,
 ) -> GradingResult:
     max_score = base.max_score
 
@@ -393,7 +394,7 @@ def _run_phases(
                 static_analysis=static_res,
             )
 
-    task_dir = settings.tasks_dir / task.id
+    task_dir = tests_root
 
     def run_suite_step(
         suite_dir: Path,
@@ -507,8 +508,14 @@ def execute_grading(
     explainer: FeedbackExplainer | None = None,
     *,
     owner: str = "cli",
+    tests_root: Path | None = None,
 ) -> GradingResult:
-    """Execute Phases 2–4 for a staged submission and guarantee terminal DB state."""
+    """Execute Phases 2–4 for a staged submission and guarantee terminal DB state.
+
+    ``tests_root`` holds ``tests_visible/`` and ``tests_hidden/`` (default
+    ``settings.tasks_dir / task.id``); it is fixed at submit time so queued jobs never
+    see a task edited after submission.
+    """
     elapsed_ms = start_stopwatch()
 
     existing = storage.get_submission(submission_id)
@@ -537,6 +544,7 @@ def execute_grading(
             settings=settings,
             owner=owner,
             elapsed_ms=elapsed_ms,
+            tests_root=tests_root if tests_root is not None else settings.tasks_dir / task.id,
         )
     except InvalidSubmissionError as exc:
         final_result = _derive_result(

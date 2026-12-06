@@ -181,6 +181,8 @@ def _enqueue_grading(
     settings: Settings,
     storage: SubmissionStorage,
     on_done: Callable[[], None] = lambda: None,
+    *,
+    tests_root: Path | None = None,
 ) -> GradingResult | None:
     """Queue grading; on dispatch failure mark the persisted row ``INFRA_ERROR`` and return it."""
     try:
@@ -192,6 +194,7 @@ def _enqueue_grading(
             settings,
             storage,
             owner="web",
+            tests_root=tests_root,
         )
     except Exception as exc:  # noqa: BLE001 — guarantee failed queue dispatch leaves no orphan PENDING row
         on_done()
