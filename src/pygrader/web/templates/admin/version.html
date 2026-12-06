@@ -1,0 +1,38 @@
+{% extends "base.html" %}
+{% block head_extra %}{% if trial and trial.in_progress %}<meta http-equiv="refresh" content="3">{% endif %}{% endblock %}
+{% block title %}{{ task.title }} v{{ version }} — PyGrader{% endblock %}
+{% macro files_block(title, files) %}
+  <h3>{{ title }}</h3>
+  {% for name, content in files %}
+    <details><summary><code>{{ name }}</code></summary><pre class="file-src">{{ content }}</pre></details>
+  {% else %}
+    <p class="muted">—</p>
+  {% endfor %}
+{% endmacro %}
+{% block content %}
+<a class="back-link" href="/admin">← Задачі викладача</a>
+<h1>{{ task.title }} <span class="muted">v{{ version }}</span></h1>
+<p>
+  <code>{{ task.id }}</code> ·
+  {% if meta.published_version == version %}<span class="pill pill-ok">Опублікована</span>
+  {% else %}<span class="pill pill-wait">Чернетка</span>{% endif %}
+  {% if meta.hidden %}<span class="pill pill-bad">прихована від студентів</span>{% endif %}
+  {% if version == meta.latest_version %}· <a href="/admin/tasks/{{ task.id }}/edit">Редагувати</a>{% endif %}
+</p>
+
+<p class="task-desc">{{ task.description }}</p>
+<table class="rules-table">
+  <tr><th scope="row">Файл розв'язку</th><td><code>{{ task.entry_file }}</code> ({% if "/" in task.entry_file %}архів .zip{% else %}один файл .py{% endif %})</td></tr>
+  <tr><th scope="row">Ваги</th><td>видимі {{ "%g"|format(task.weights.visible_tests) }} · приховані {{ "%g"|format(task.weights.hidden_tests) }} · стиль {{ "%g"|format(task.weights.static_analysis) }}</td></tr>
+  <tr><th scope="row">Обмеження</th><td>{{ task.limits.timeout_s }} с, {{ task.limits.memory_mb }} МБ, {{ "%g"|format(task.limits.cpus) }} CPU, {{ task.limits.pids_limit }} процесів</td></tr>
+</table>
+
+{% block trial %}{% include "admin/_trial.html" ignore missing %}{% endblock %}
+
+<section>
+  <h2>Файли версії</h2>
+  {{ files_block("Видимі тести", visible_files) }}
+  {{ files_block("Приховані тести", hidden_files) }}
+  {{ files_block("Еталонний розв'язок", reference_files) }}
+</section>
+{% endblock %}

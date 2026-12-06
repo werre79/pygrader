@@ -69,7 +69,7 @@ def test_admin_disabled_without_password(tmp_path: Path, monkeypatch: pytest.Mon
 
 @pytest.mark.parametrize(
     "path",
-    ["/admin"],
+    ["/admin", "/admin/tasks/new", "/admin/tasks/demo_sum/edit", "/admin/tasks/demo_sum/versions/1"],
 )
 def test_admin_pages_require_login(admin: SimpleNamespace, path: str) -> None:
     resp = admin.client.get(path, follow_redirects=False)
@@ -130,3 +130,214 @@ def test_session_cookie_is_httponly_and_samesite_lax(admin: SimpleNamespace) -> 
 
 def test_nav_links_to_teacher_area(admin: SimpleNamespace) -> None:
     assert 'href="/admin"' in admin.client.get("/").text
+
+
+# --- Task forms -------------------------------------------------------------------------
+
+VIS_TEST = b"from solution import add\n\n\ndef test_add():\n    assert add(1, 2) == 3\n"
+HID_TEST = b"from solution import add\n\n\ndef test_neg():\n    assert add(-1, -2) == -3  # HIDDEN_MARKER_42\n"
+REF = b"def add(a, b):\n    return a + b\n"
+
+
+def task_form(token: str, **overrides: str) -> dict[str, str]:
+    form = {
+        "csrf_token": token,
+        "task_id": "demo_sum",
+        "title": "Сума двох чисел",
+        "description": "Реалізуйте add(a, b).\nПоверніть суму.",
+        "entry_file": "solution.py",
+        "weight_visible": "40",
+        "weight_hidden": "40",
+        "weight_static": "20",
+        "timeout_s": "10",
+        "memory_mb": "256",
+        "cpus": "1",
+        "pids_limit": "64",
+    }
+    form.update(overrides)
+    return form
+
+
+def files(
+    visible: dict[str, bytes] | None = None,
+    hidden: dict[str, bytes] | None = None,
+    reference: tuple[str, bytes] | None = ("solution.py", REF),
+) -> list[tuple[str, tuple[str, bytes, str]]]:
+    out = []
+    for name, data in (visible if visible is not None else {"test_vis.py": VIS_TEST}).items():
+        out.append(("tests_visible", (name, data, "text/x-python")))
+    for name, data in (hidden if hidden is not None else {"test_hid.py": HID_TEST}).items():
+        out.append(("tests_hidden", (name, data, "text/x-python")))
+    if reference is not None:
+        out.append(("reference", (reference[0], reference[1], "application/octet-stream")))
+    return out
+
+
+def create_demo(admin: SimpleNamespace, token: str) -> None:
+    resp = admin.client.post("/admin/tasks/new", data=task_form(token), files=files(), follow_redirects=False)
+    assert resp.status_code == 303, resp.text
+    assert resp.headers["location"] == "/admin/tasks/demo_sum/versions/1"
+
+
+def test_create_task_happy_path(admin: SimpleNamespace) -> None:
+    token = login(admin.client)
+    create_demo(admin, token)
+    page = admin.client.get("/admin/tasks/demo_sum/versions/1")
+    assert page.status_code == 200
+    assert "Чернетка" in page.text
+    assert admin.client.get("/tasks/demo_sum").status_code == 404
+    assert "demo_sum" in admin.client.get("/admin").text
+
+
+def test_new_task_form_explains_formats(admin: SimpleNamespace) -> None:
+    login(admin.client)
+    page = admin.client.get("/admin/tasks/new").text
+    assert ".zip" in page
+    assert "лише стандартну бібліотеку й pytest" in page
+    assert "сума = 100" in page
+    assert "Розширені налаштування Ruff" in page
+    assert "3 МБ" in page
+
+
+def test_create_invalid_task_shows_errors_and_keeps_values(admin: SimpleNamespace) -> None:
+    token = login(admin.client)
+    bad_test = b"import pytest\n\n@pytest.mark.parametrize('a', [1])\ndef test_a(a):\n    assert a\n"
+    resp = admin.client.post(
+        "/admin/tasks/new",
+        data=task_form(token, weight_visible="50", title="Моя задача"),
+        files=files(visible={"test_vis.py": bad_test}),
+    )
+    assert resp.status_code == 422
+    assert "100" in resp.text
+    assert "parametrize" in resp.text
+    assert 'value="Моя задача"' in resp.text
+    assert not (admin.settings.web_tasks_root / "demo_sum").exists()
+
+
+def test_create_without_reference_is_rejected(admin: SimpleNamespace) -> None:
+    token = login(admin.client)
+    resp = admin.client.post("/admin/tasks/new", data=task_form(token), files=files(reference=None))
+    assert resp.status_code == 422
+    assert "Еталонний розв" in resp.text
+
+
+def test_create_with_existing_id_is_rejected(admin: SimpleNamespace) -> None:
+    token = login(admin.client)
+    resp = admin.client.post(
+        "/admin/tasks/new", data=task_form(token, task_id="task_01_grade_stats"), files=files()
+    )
+    assert resp.status_code == 422
+    assert "вже існує" in resp.text
+
+
+def test_edit_without_files_keeps_previous_suites(admin: SimpleNamespace) -> None:
+    from pygrader.task_store import TaskStore
+
+    token = login(admin.client)
+    create_demo(admin, token)
+    edit_page = admin.client.get("/admin/tasks/demo_sum/edit").text
+    assert 'value="Сума двох чисел"' in edit_page
+    resp = admin.client.post(
+        "/admin/tasks/demo_sum/edit",
+        data=task_form(token, title="Нова назва", base_version="1"),
+        files=[("tests_visible", ("", b"", "application/octet-stream"))],
+        follow_redirects=False,
+    )
+    assert resp.status_code == 303, resp.text
+    store = TaskStore.from_settings(admin.settings)
+    v1, v2 = store.resolve_version("demo_sum", 1), store.resolve_version("demo_sum", 2)
+    assert v2.spec.title == "Нова назва"
+    for suite in ("tests_visible", "tests_hidden"):
+        assert store.suite_files(v2, suite) == store.suite_files(v1, suite)
+    assert store.reference_file(v2) == store.reference_file(v1)
+
+
+def test_edit_with_new_files_replaces_whole_suite(admin: SimpleNamespace) -> None:
+    from pygrader.task_store import TaskStore
+
+    token = login(admin.client)
+    create_demo(admin, token)
+    new_test = b"from solution import add\n\n\ndef test_zero():\n    assert add(0, 0) == 0\n"
+    resp = admin.client.post(
+        "/admin/tasks/demo_sum/edit",
+        data=task_form(token, base_version="1"),
+        files=files(visible={"test_zero.py": new_test}, hidden={}, reference=None),
+        follow_redirects=False,
+    )
+    assert resp.status_code == 303, resp.text
+    store = TaskStore.from_settings(admin.settings)
+    v2 = store.resolve_version("demo_sum", 2)
+    assert store.suite_files(v2, "tests_visible") == {"test_zero.py": new_test}
+    assert store.suite_files(v2, "tests_hidden") == {"test_hid.py": HID_TEST}
+
+
+def test_edit_with_stale_base_version_is_409(admin: SimpleNamespace) -> None:
+    token = login(admin.client)
+    create_demo(admin, token)
+    data = task_form(token, base_version="1")
+    assert admin.client.post("/admin/tasks/demo_sum/edit", data=data, follow_redirects=False).status_code == 303
+    resp = admin.client.post("/admin/tasks/demo_sum/edit", data=data)
+    assert resp.status_code == 409
+    assert "відкрийте форму заново" in resp.text
+
+
+def test_builtin_task_edit_is_404_but_copy_works(admin: SimpleNamespace) -> None:
+    from pygrader.task_store import TaskStore
+
+    token = login(admin.client)
+    resp = admin.client.get("/admin/tasks/task_01_grade_stats/edit")
+    assert resp.status_code == 404
+    assert "Створіть копію" in resp.text
+    copy_page = admin.client.get("/admin/tasks/new?copy_from=task_01_grade_stats").text
+    assert "Аналіз оцінок групи" in copy_page
+    ref = (
+        b"def summarize_grades(grades):\n"
+        b"    return {'count': len(grades)}\n"
+    )
+    resp = admin.client.post(
+        "/admin/tasks/new?copy_from=task_01_grade_stats",
+        data=task_form(token, task_id="grades_copy", copy_from="task_01_grade_stats"),
+        files=[("reference", ("solution.py", ref, "text/x-python"))],
+        follow_redirects=False,
+    )
+    assert resp.status_code == 303, resp.text
+    store = TaskStore.from_settings(admin.settings)
+    copy = store.resolve_version("grades_copy", 1)
+    builtin = store.resolve_published("task_01_grade_stats")
+    assert store.suite_files(copy, "tests_hidden") == store.suite_files(builtin, "tests_hidden")
+
+
+def test_hidden_test_source_only_on_admin_page(admin: SimpleNamespace) -> None:
+    from pygrader.task_store import TaskStore
+
+    token = login(admin.client)
+    create_demo(admin, token)
+    assert "HIDDEN_MARKER_42" in admin.client.get("/admin/tasks/demo_sum/versions/1").text
+    TaskStore.from_settings(admin.settings).publish("demo_sum", 1)
+    admin.client.post("/admin/logout", data={"csrf_token": token})
+    for path in ("/", "/tasks/demo_sum", "/api/v1/tasks", "/admin/tasks/demo_sum/versions/1"):
+        assert "HIDDEN_MARKER_42" not in admin.client.get(path).text, path
+
+
+def test_hide_and_unhide(admin: SimpleNamespace) -> None:
+    from pygrader.task_store import TaskStore
+
+    token = login(admin.client)
+    create_demo(admin, token)
+    TaskStore.from_settings(admin.settings).publish("demo_sum", 1)
+    assert admin.client.get("/tasks/demo_sum").status_code == 200
+    resp = admin.client.post("/admin/tasks/demo_sum/hide", data={"csrf_token": token}, follow_redirects=False)
+    assert resp.status_code == 303
+    assert admin.client.get("/tasks/demo_sum").status_code == 404
+    assert "прихована" in admin.client.get("/admin").text
+    admin.client.post("/admin/tasks/demo_sum/unhide", data={"csrf_token": token})
+    assert admin.client.get("/tasks/demo_sum").status_code == 200
+
+
+def test_admin_template_escapes_test_source(admin: SimpleNamespace) -> None:
+    token = login(admin.client)
+    evil = VIS_TEST + b"# <script>alert(1)</script>\n"
+    admin.client.post("/admin/tasks/new", data=task_form(token), files=files(visible={"test_vis.py": evil}))
+    page = admin.client.get("/admin/tasks/demo_sum/versions/1").text
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in page
+    assert "<script>alert(1)</script>" not in page

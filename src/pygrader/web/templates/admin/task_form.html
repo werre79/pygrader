@@ -1,0 +1,108 @@
+{% extends "base.html" %}
+{% macro num(name, label, step="1", hint="") %}
+  <div class="field">
+    <label for="{{ name }}">{{ label }}</label>
+    <input id="{{ name }}" name="{{ name }}" type="number" step="{{ step }}" required value="{{ fields.get(name, '') }}">
+    {% if hint %}<p class="hint">{{ hint }}</p>{% endif %}
+  </div>
+{% endmacro %}
+{% macro text(name, label, hint="") %}
+  <div class="field">
+    <label for="{{ name }}">{{ label }}</label>
+    <input id="{{ name }}" name="{{ name }}" type="text" value="{{ fields.get(name, '') }}">
+    {% if hint %}<p class="hint">{{ hint }}</p>{% endif %}
+  </div>
+{% endmacro %}
+{% block title %}{% if mode == "new" %}Нова задача{% else %}Редагування {{ task_id }}{% endif %} — PyGrader{% endblock %}
+{% block content %}
+<a class="back-link" href="/admin">← Задачі викладача</a>
+<h1>{% if mode == "new" %}Нова задача{% else %}Редагування задачі <code>{{ task_id }}</code>{% endif %}</h1>
+{% if copy_from %}<p class="lead">Копія задачі <code>{{ copy_from }}</code>: порожні поля файлів беруть тести з оригіналу; еталонний розв'язок потрібно завантажити.</p>{% endif %}
+{% if mode == "edit" %}<p class="lead">Збереження створить нову версію-чернетку. Студенти бачитимуть попередню опубліковану версію, доки ви не опублікуєте нову.</p>{% endif %}
+
+{% if errors %}
+<div class="notice notice-bad" role="alert">
+  <strong>Задачу не збережено. Виправте помилки:</strong>
+  <ul class="errors">{% for e in errors %}<li>{{ e }}</li>{% endfor %}</ul>
+</div>
+{% endif %}
+
+<form class="submit" method="post" enctype="multipart/form-data"
+      action="{% if mode == 'new' %}/admin/tasks/new{% else %}/admin/tasks/{{ task_id }}/edit{% endif %}">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+  {% if copy_from %}<input type="hidden" name="copy_from" value="{{ copy_from }}">{% endif %}
+  {% if base_version %}<input type="hidden" name="base_version" value="{{ base_version }}">{% endif %}
+
+  {% if mode == "new" %}
+  <div class="field">
+    <label for="task_id">Ідентифікатор</label>
+    <input id="task_id" name="task_id" type="text" required pattern="[A-Za-z0-9][A-Za-z0-9_-]*" value="{{ task_id }}">
+    <p class="hint">Латинські літери, цифри, «_» і «-», напр. <code>task_03_sum</code>. Після створення не змінюється.</p>
+  </div>
+  {% endif %}
+  {{ text("title", "Назва") }}
+  <div class="field">
+    <label for="description">Умова</label>
+    <textarea id="description" name="description" rows="8" required>{{ fields.get("description", "") }}</textarea>
+    <p class="hint">Звичайний текст; переноси рядків зберігаються.</p>
+  </div>
+  {{ text("entry_file", "Файл розв'язку", "Якщо шлях містить / (напр. calc/core.py) — студенти надсилають архів .zip із пакетом; інакше — один файл .py") }}
+
+  <fieldset class="field">
+    <legend>Ваги балів (сума = 100)</legend>
+    <div class="field-row">
+      {{ num("weight_visible", "Видимі тести", "any") }}
+      {{ num("weight_hidden", "Приховані тести", "any") }}
+      {{ num("weight_static", "Стиль коду (Ruff)", "any") }}
+    </div>
+  </fieldset>
+
+  <fieldset class="field">
+    <legend>Обмеження на один запуск</legend>
+    <div class="field-row">
+      {{ num("timeout_s", "Час, с", "1", "від %g до %g" % bounds.timeout_s) }}
+      {{ num("memory_mb", "Пам'ять, МБ", "1", "від %g до %g" % bounds.memory_mb) }}
+      {{ num("cpus", "Процесори", "0.1", "від %g до %g" % bounds.cpus) }}
+      {{ num("pids_limit", "Процеси", "1", "від %g до %g" % bounds.pids_limit) }}
+    </div>
+    <p class="hint">Профіль пісочниці: <strong>cs1</strong> — тести можуть використовувати лише стандартну бібліотеку й pytest (без numpy, pandas тощо).</p>
+  </fieldset>
+
+  <fieldset class="field">
+    <legend>Файли</legend>
+    <p class="hint">Разом не більше {{ max_body_mb }} МБ за одне збереження. Файли тестів — <code>test_*.py</code> або <code>*_test.py</code>; допоміжні файли (дані, модулі) можна додати поруч.
+    {% if current_files %}Порожнє поле — залишити поточні файли; вибрані файли повністю замінюють набір.{% endif %}</p>
+    <div class="field">
+      <label for="tests_visible">Видимі тести (студент бачить кожен тест)</label>
+      <input id="tests_visible" name="tests_visible" type="file" multiple>
+      {% if current_files %}<p class="hint">Зараз: {{ current_files.visible | join(", ") }}</p>{% endif %}
+    </div>
+    <div class="field">
+      <label for="tests_hidden">Приховані тести (студент бачить лише кількість пройдених)</label>
+      <input id="tests_hidden" name="tests_hidden" type="file" multiple>
+      {% if current_files %}<p class="hint">Зараз: {{ current_files.hidden | join(", ") }}</p>{% endif %}
+    </div>
+    <div class="field">
+      <label for="reference">Еталонний розв'язок (.py або .zip — як надсилатиме студент)</label>
+      <input id="reference" name="reference" type="file" accept=".py,.zip">
+      {% if current_files and current_files.reference %}<p class="hint">Зараз: {{ current_files.reference }}</p>{% endif %}
+    </div>
+  </fieldset>
+
+  <details class="rules">
+    <summary>Розширені налаштування Ruff</summary>
+    {{ text("ruff_select", "Правила (select)", "Коди через кому, напр. E, F, W, B") }}
+    {{ text("ruff_banned_apis", "Заборонені модулі", "Через кому, напр. socket, subprocess") }}
+    {{ text("ruff_block_codes", "Блокувальні коди", "Порушення цих правил дає POLICY_VIOLATION, якщо увімкнено нижче") }}
+    <div class="field-row">
+      {{ num("ruff_max_complexity", "Макс. складність (C901)") }}
+      {{ num("ruff_penalty", "Штраф за зауваження, б.", "any") }}
+    </div>
+    <div class="field">
+      <label><input type="checkbox" name="ruff_block_on_violation" value="on" {% if fields.get("ruff_block_on_violation") == "on" %}checked{% endif %}> Блокувати перевірку при порушенні блокувальних кодів</label>
+    </div>
+  </details>
+
+  <p><button class="btn btn-primary" type="submit">Зберегти чернетку</button></p>
+</form>
+{% endblock %}
