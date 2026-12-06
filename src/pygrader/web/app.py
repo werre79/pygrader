@@ -5,6 +5,8 @@ from __future__ import annotations
 import base64
 import binascii
 import json
+import threading
+import time
 import uuid
 from collections.abc import AsyncIterator
 from concurrent.futures import Executor, ThreadPoolExecutor
@@ -17,6 +19,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Resp
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel
+from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile as StarletteUploadFile
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
@@ -32,7 +35,11 @@ from pygrader.grader import (
     validate_student_name,
 )
 from pygrader.models import GradingResult, SubmissionStatus, TaskSpec
-from pygrader.sandbox import check_docker_health, cleanup_orphan_containers
+from pygrader.sandbox import (
+    DockerHealth,
+    check_docker_health,
+    cleanup_orphan_containers,
+)
 from pygrader.storage import SubmissionStorage
 from pygrader.tasks import InfraConfigError, TaskNotFoundError, list_tasks, load_task
 from pygrader.utils import cleanup_tree, sanitize_utf8_text
@@ -40,6 +47,9 @@ from pygrader.utils import cleanup_tree, sanitize_utf8_text
 MAX_HTTP_BODY_BYTES = 3 * 1024 * 1024
 MAX_CODE_TEXT_BYTES = 512 * 1024
 _UPLOAD_CHUNK_BYTES = 64 * 1024
+# HTML pages show Docker readiness only as a hint; two docker CLI calls per page view are wasteful.
+DOCKER_HEALTH_TTL_S = 15.0
+_monotonic = time.monotonic
 
 _WEB_DIR = Path(__file__).resolve().parent
 _TEMPLATES_DIR = _WEB_DIR / "templates"
@@ -153,6 +163,25 @@ class MaxBodySizeMiddleware:
         await self.app(scope, replay_receive, send)
 
 
+class _DockerHealthCache:
+    """Thread-safe TTL cache around ``check_docker_health`` for HTML page rendering."""
+
+    def __init__(self, settings: Settings, ttl_s: float = DOCKER_HEALTH_TTL_S) -> None:
+        self._settings = settings
+        self._ttl_s = ttl_s
+        self._lock = threading.Lock()
+        self._value: DockerHealth | None = None
+        self._expires_at = 0.0
+
+    def get(self) -> DockerHealth:
+        with self._lock:
+            now = _monotonic()
+            if self._value is None or now >= self._expires_at:
+                self._value = check_docker_health(self._settings.docker_bin, self._settings.cs1_image)
+                self._expires_at = now + self._ttl_s
+            return self._value
+
+
 class ApiSubmissionRequest(BaseModel):
     """JSON payload accepted by ``POST /api/v1/tasks/{task_id}/submissions``."""
 
@@ -250,6 +279,7 @@ def create_app(
     active_settings = settings if settings is not None else get_settings()
     storage = SubmissionStorage(active_settings.db_path)
     templates = Jinja2Templates(directory=str(_TEMPLATES_DIR))
+    health_cache = _DockerHealthCache(active_settings)
 
     @asynccontextmanager
     async def lifespan(fastapi_app: FastAPI) -> AsyncIterator[None]:
@@ -303,7 +333,7 @@ def create_app(
         except InfraConfigError as exc:
             tasks = []
             config_error = str(exc)
-        health = check_docker_health(active_settings.docker_bin, active_settings.cs1_image)
+        health = health_cache.get()
         return templates.TemplateResponse(
             request=request,
             name="index.html",
@@ -318,7 +348,7 @@ def create_app(
     @fastapi_app.get("/tasks/{task_id}", response_class=HTMLResponse)
     def task_detail(request: Request, task_id: str) -> HTMLResponse:
         task = _load_task_or_404(task_id, active_settings)
-        health = check_docker_health(active_settings.docker_bin, active_settings.cs1_image)
+        health = health_cache.get()
         return templates.TemplateResponse(
             request=request,
             name="task.html",
@@ -336,6 +366,8 @@ def create_app(
     async def submit_html(request: Request, task_id: str) -> RedirectResponse:
         pool = _active_executor()
         task = _load_task_or_404(task_id, active_settings)
+        invalid_reason: str | None = None
+        sub_input: SubmissionInput | None = None
         async with request.form(max_part_size=MAX_HTTP_BODY_BYTES) as form:
             raw_student = form.get("student_name")
             raw_code = form.get("code_text")
@@ -356,84 +388,55 @@ def create_app(
             except UnicodeEncodeError:
                 code_encode_error = "Submitted code text must be valid UTF-8"
 
-            result: GradingResult
-            sub_dir: Path | None = None
-
             if name_error is not None:
-                result = record_invalid_submission(
-                    task,
-                    clean_student,
-                    upload_name,
-                    name_error,
-                    active_settings,
-                    storage,
-                )
+                invalid_reason = name_error
             elif code_encode_error is not None:
-                result = record_invalid_submission(
-                    task,
-                    clean_student,
-                    upload_name,
-                    code_encode_error,
-                    active_settings,
-                    storage,
-                )
+                invalid_reason = code_encode_error
             elif len(raw_code_bytes) > MAX_CODE_TEXT_BYTES:
-                result = record_invalid_submission(
-                    task,
-                    clean_student,
-                    upload_name,
-                    f"Submitted code text exceeds {MAX_CODE_TEXT_BYTES} bytes limit",
-                    active_settings,
-                    storage,
-                )
+                invalid_reason = f"Submitted code text exceeds {MAX_CODE_TEXT_BYTES} bytes limit"
             elif has_file and has_code:
-                result = record_invalid_submission(
-                    task,
-                    clean_student,
-                    upload_name,
-                    "Provide either pasted code or an uploaded file, not both",
-                    active_settings,
-                    storage,
-                )
+                invalid_reason = "Provide either pasted code or an uploaded file, not both"
             elif has_file and upload is not None:
                 file_bytes = await _read_upload_bounded(upload, MAX_SUBMISSION_BYTES)
                 if file_bytes is None:
-                    result = record_invalid_submission(
-                        task,
-                        clean_student,
-                        upload_name,
-                        f"Uploaded submission exceeds maximum size of {MAX_SUBMISSION_BYTES} bytes",
-                        active_settings,
-                        storage,
+                    invalid_reason = (
+                        f"Uploaded submission exceeds maximum size of {MAX_SUBMISSION_BYTES} bytes"
                     )
                 else:
-                    result, sub_dir = prepare_submission(
-                        task,
-                        SubmissionInput(
-                            student_name=clean_student,
-                            file_name=upload.filename,
-                            file_bytes=file_bytes,
-                        ),
-                        active_settings,
-                        storage,
+                    sub_input = SubmissionInput(
+                        student_name=clean_student,
+                        file_name=upload.filename,
+                        file_bytes=file_bytes,
                     )
             else:
-                result, sub_dir = prepare_submission(
-                    task,
-                    SubmissionInput(student_name=clean_student, code_text=code_text),
-                    active_settings,
-                    storage,
-                )
+                sub_input = SubmissionInput(student_name=clean_student, code_text=code_text)
 
-        if sub_dir is not None:
-            _enqueue_grading(
-                pool,
-                result.submission_id,
+        # Disk I/O, zip extraction and SQLite (busy_timeout up to 5 s) must not block the event loop.
+        result: GradingResult
+        if invalid_reason is not None or sub_input is None:
+            result = await run_in_threadpool(
+                record_invalid_submission,
                 task,
-                sub_dir,
+                clean_student,
+                upload_name,
+                invalid_reason or "Invalid submission",
                 active_settings,
                 storage,
             )
+        else:
+            result, sub_dir = await run_in_threadpool(
+                prepare_submission, task, sub_input, active_settings, storage
+            )
+            if sub_dir is not None:
+                await run_in_threadpool(
+                    _enqueue_grading,
+                    pool,
+                    result.submission_id,
+                    task,
+                    sub_dir,
+                    active_settings,
+                    storage,
+                )
 
         return RedirectResponse(url=f"/submissions/{result.submission_id}", status_code=303)
 
