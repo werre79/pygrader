@@ -864,3 +864,44 @@ def test_cleanup_helper_container_is_labeled_limited_and_removed_on_timeout(tmp_
     name = _assert_managed_limited_helper(run_cmd, "cli")
     assert ["docker", "rm", "-f", name] in calls
     assert not locked.exists()
+
+
+def test_sandbox_workdir_is_private_to_host_user_while_container_runs(tmp_path, monkeypatch):
+    sub_dir = tmp_path / "sub"
+    sub_dir.mkdir()
+    (sub_dir / "solution.py").write_text("x = 1\n", encoding="utf-8")
+    tests_dir = tmp_path / "tests"
+    _write_test(tests_dir, "test_vis.py", "def test_ok():\n    assert True\n")
+    modes: dict[str, int] = {}
+
+    def fake_popen(cmd, stdout=None, stderr=None, **kwargs):
+        report_dir = _extract_report_dir_from_cmd(cmd)
+        modes["workdir"] = stat.S_IMODE(os.stat(report_dir.parent).st_mode)
+        modes["report"] = stat.S_IMODE(os.stat(report_dir).st_mode)
+        canary = _extract_canary_from_cmd(cmd)
+        (report_dir / "junit.xml").write_text(
+            '<testsuite><testcase classname="test_vis" name="test_ok" time="0.001" />'
+            f'<testcase classname="z" name="{canary}" time="0.001" /></testsuite>',
+            encoding="utf-8",
+        )
+        proc = MagicMock()
+        proc.stdout = io.BytesIO(b"")
+        proc.stderr = io.BytesIO(b"")
+        proc.returncode = 0
+        proc.poll.return_value = 0
+        proc.wait.return_value = 0
+        return proc
+
+    def fake_run(cmd, **kwargs):
+        out = "false|exited||2026-12-06T10:00:00Z\n" if cmd[1] == "inspect" else ""
+        return subprocess.CompletedProcess(args=cmd, returncode=0, stdout=out, stderr="")
+
+    monkeypatch.setattr(sandbox_mod.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(sandbox_mod.subprocess, "run", fake_run)
+    res, err = run_sandboxed_pytest(
+        sub_dir, tests_dir, TaskLimits(), "pygrader-cs1:latest", include_cases=True
+    )
+    assert err is None and res.verdict == "OK"
+    # Other host users cannot reach staged hidden tests or plant a junit.xml.
+    assert modes["workdir"] == 0o700
+    assert modes["report"] == 0o777

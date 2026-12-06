@@ -838,3 +838,70 @@ def test_validate_submission_fields_shared_by_html_and_api(
     assert error == expected_error
     if expected_error is None:
         assert clean == student.strip()
+
+
+def test_local_time_filter_renders_utc_in_server_timezone(monkeypatch: pytest.MonkeyPatch) -> None:
+    import os
+    import time as time_mod
+
+    import pygrader.web.app as app_mod
+
+    monkeypatch.setenv("TZ", "Europe/Kyiv")
+    time_mod.tzset()
+    try:
+        assert app_mod._local_time("2026-12-06T10:30:00+00:00") == "2026-12-06 12:30"
+        assert app_mod._local_time("2026-12-06T12:00:00+02:00") == "2026-12-06 12:00"
+        assert app_mod._local_time("not-a-date") == "not-a-date"
+    finally:
+        monkeypatch.delenv("TZ")
+        time_mod.tzset()
+    assert os.environ.get("TZ") is None
+
+
+class _HoldingExecutor(Executor):
+    """Executor whose jobs stay in flight until released by the test."""
+
+    def __init__(self) -> None:
+        self.futures: list[Future[Any]] = []
+
+    def submit(self, fn: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Future[Any]:
+        future: Future[Any] = Future()
+        self.futures.append(future)
+        return future
+
+
+def test_full_grading_queue_rejects_with_503_without_staging(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import dataclasses
+
+    import pygrader.web.app as app_mod
+
+    settings = dataclasses.replace(_make_settings(tmp_path), max_queued_submissions=2)
+    monkeypatch.setattr(app_mod, "cleanup_orphan_containers", lambda *_a, **_kw: 0)
+    monkeypatch.setattr(app_mod, "check_docker_health", _healthy)
+    executor = _HoldingExecutor()
+    app = create_app(settings=settings, executor=executor)
+    form = {"student_name": "Q", "code_text": "def f():\n    return 1\n"}
+    api_body = {"student_name": "Q", "code_text": "def f():\n    return 1\n"}
+
+    with TestClient(app) as client:
+        url = "/tasks/task_01_grade_stats/submit"
+        assert client.post(url, data=form, follow_redirects=False).status_code == 303
+        assert client.post(url, data=form, follow_redirects=False).status_code == 303
+        runs_before = sorted(p.name for p in settings.runs_dir.iterdir())
+
+        full_html = client.post(url, data=form, follow_redirects=False)
+        assert full_html.status_code == 503
+        assert full_html.headers.get("retry-after") == "30"
+        full_api = client.post("/api/v1/tasks/task_01_grade_stats/submissions", json=api_body)
+        assert full_api.status_code == 503
+        assert sorted(p.name for p in settings.runs_dir.iterdir()) == runs_before
+        assert len(SubmissionStorage(settings.db_path).list_submissions()) == 2
+
+        # Invalid submissions are recorded without taking a grading slot.
+        blank = client.post(url, data={"student_name": " ", "code_text": "x"}, follow_redirects=False)
+        assert blank.status_code == 303
+
+        executor.futures[0].set_result(None)
+        assert client.post(url, data=form, follow_redirects=False).status_code == 303

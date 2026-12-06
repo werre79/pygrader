@@ -6,7 +6,7 @@ import time
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast
 
@@ -48,7 +48,8 @@ class SubmissionInput:
 
 
 def _now_iso() -> str:
-    return datetime.now().astimezone().isoformat(timespec="seconds")
+    # Stored in UTC so DST/timezone changes never reorder or duplicate wall-clock times.
+    return datetime.now(UTC).isoformat(timespec="seconds")
 
 
 def _new_result(

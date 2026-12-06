@@ -23,7 +23,7 @@
   {% if has_score and not in_progress %}
   <progress class="score-bar" value="{{ result.score }}" max="{{ result.max_score }}">{{ "%.0f"|format(result.score) }}</progress>
   {% endif %}
-  <p class="muted">{{ result.student_name }}, {{ result.created_at[:16] | replace("T", " ") }}</p>
+  <p class="muted">{{ result.student_name }}, {{ result.created_at | local_time }}</p>
 
   {% if in_progress %}
   <p class="notice notice-wait" role="status" aria-live="polite">Перевіряємо розв’язок. Сторінка оновиться сама.</p>
