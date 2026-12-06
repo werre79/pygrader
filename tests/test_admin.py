@@ -341,3 +341,165 @@ def test_admin_template_escapes_test_source(admin: SimpleNamespace) -> None:
     page = admin.client.get("/admin/tasks/demo_sum/versions/1").text
     assert "&lt;script&gt;alert(1)&lt;/script&gt;" in page
     assert "<script>alert(1)</script>" not in page
+
+
+# --- Trial run and publish ----------------------------------------------------------------
+
+
+def _record_suites(monkeypatch: pytest.MonkeyPatch, *, fail: bool = False) -> list[Path]:
+    from pygrader.models import HiddenSuiteResult, VisibleSuiteResult
+    from pygrader.models import TestCaseResult as CaseResult
+
+    seen: list[Path] = []
+
+    def sandbox(submission_dir, tests_dir, *args, include_cases: bool = True, **kwargs):
+        seen.append(Path(tests_dir))
+        passed = 0 if fail else 1
+        if include_cases:
+            status = "failed" if fail else "passed"
+            case = CaseResult(name="test_add", status=status, duration_ms=1)
+            return VisibleSuiteResult(verdict="OK", duration_ms=1, passed=passed, total=1, cases=[case]), None
+        return HiddenSuiteResult(verdict="OK", duration_ms=1, passed=passed, total=1), None
+
+    monkeypatch.setattr("pygrader.grader.run_sandboxed_pytest", sandbox)
+    return seen
+
+
+def run_trial(admin: SimpleNamespace, token: str, version: int = 1) -> str:
+    resp = admin.client.post(
+        f"/admin/tasks/demo_sum/versions/{version}/trial",
+        data={"csrf_token": token},
+        follow_redirects=False,
+    )
+    assert resp.status_code == 303, resp.text
+    return admin.client.get(f"/admin/tasks/demo_sum/versions/{version}").text
+
+
+def publish(admin: SimpleNamespace, token: str, version: int = 1):
+    return admin.client.post(
+        f"/admin/tasks/demo_sum/versions/{version}/publish",
+        data={"csrf_token": token},
+        follow_redirects=False,
+    )
+
+
+def student_submit(admin: SimpleNamespace) -> str:
+    resp = admin.client.post(
+        "/tasks/demo_sum/submit",
+        data={"student_name": "Студент", "code_text": REF.decode()},
+        follow_redirects=False,
+    )
+    assert resp.status_code == 303
+    admin.executor.run_all()
+    return resp.headers["location"]
+
+
+def test_trial_run_goes_pending_to_passed_and_enables_publish(admin: SimpleNamespace) -> None:
+    _record_suites(admin.monkeypatch)
+    token = login(admin.client)
+    create_demo(admin, token)
+    page = run_trial(admin, token)
+    assert '<meta http-equiv="refresh" content="3">' in page
+    assert "disabled" in page.split("Опублікувати")[0].rsplit("<button", 1)[1]
+
+    admin.executor.run_all()
+    page = admin.client.get("/admin/tasks/demo_sum/versions/1").text
+    assert 'http-equiv="refresh"' not in page
+    assert "PASSED" in page
+    resp = publish(admin, token)
+    assert resp.status_code == 303
+    assert admin.client.get("/tasks/demo_sum").status_code == 200
+    assert "Пробний запуск" not in admin.client.get("/submissions").text
+
+
+def test_publish_without_passing_trial_is_409(admin: SimpleNamespace) -> None:
+    token = login(admin.client)
+    create_demo(admin, token)
+    resp = publish(admin, token)
+    assert resp.status_code == 409
+    assert "PASSED 100" in resp.text
+
+    _record_suites(admin.monkeypatch, fail=True)
+    run_trial(admin, token)
+    admin.executor.run_all()
+    assert "FAILED" in admin.client.get("/admin/tasks/demo_sum/versions/1").text
+    assert publish(admin, token).status_code == 409
+    assert admin.client.get("/tasks/demo_sum").status_code == 404
+
+
+def test_trial_interrupted_by_restart_is_marked_infra_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = replace(_make_settings(tmp_path), admin_password=PASSWORD, secret_key="k" * 32)
+    monkeypatch.setattr(admin_mod.time, "sleep", lambda _s: None)
+    client, _executor = _start(settings, monkeypatch)
+    with client:
+        token = login(client)
+        resp = client.post("/admin/tasks/new", data=task_form(token), files=files(), follow_redirects=False)
+        assert resp.status_code == 303
+        client.post("/admin/tasks/demo_sum/versions/1/trial", data={"csrf_token": token})
+        assert "PENDING" in client.get("/admin/tasks/demo_sum/versions/1").text
+
+    client2, _ = _start(settings, monkeypatch)
+    with client2:
+        token = login(client2)
+        page = client2.get("/admin/tasks/demo_sum/versions/1").text
+        assert "INFRA_ERROR" in page
+        assert 'http-equiv="refresh"' not in page
+        resp = client2.post(
+            "/admin/tasks/demo_sum/versions/1/publish", data={"csrf_token": token}, follow_redirects=False
+        )
+        assert resp.status_code == 409
+
+
+def test_publish_new_weights_keeps_old_result_numbers(admin: SimpleNamespace) -> None:
+    _record_suites(admin.monkeypatch)
+    token = login(admin.client)
+    create_demo(admin, token)
+    run_trial(admin, token)
+    admin.executor.run_all()
+    assert publish(admin, token).status_code == 303
+    old_result = student_submit(admin)
+
+    resp = admin.client.post(
+        "/admin/tasks/demo_sum/edit",
+        data=task_form(token, base_version="1", weight_visible="60", weight_hidden="20"),
+        follow_redirects=False,
+    )
+    assert resp.status_code == 303, resp.text
+    run_trial(admin, token, version=2)
+    admin.executor.run_all()
+    assert publish(admin, token, version=2).status_code == 303
+
+    old_page = admin.client.get(old_result).text
+    assert old_page.count("/ 40") == 2
+    assert "/ 60" not in old_page
+    new_page = admin.client.get(student_submit(admin)).text
+    assert "/ 60" in new_page
+
+
+def test_trial_uses_draft_tests_while_students_use_published(admin: SimpleNamespace) -> None:
+    seen = _record_suites(admin.monkeypatch)
+    token = login(admin.client)
+    create_demo(admin, token)
+    run_trial(admin, token)
+    admin.executor.run_all()
+    publish(admin, token)
+    other = b"from solution import add\n\n\ndef test_one():\n    assert add(1, 0) == 1\n"
+    resp = admin.client.post(
+        "/admin/tasks/demo_sum/edit",
+        data=task_form(token, base_version="1"),
+        files=files(visible={"test_one.py": other}, hidden={}, reference=None),
+        follow_redirects=False,
+    )
+    assert resp.status_code == 303
+    versions = (admin.settings.web_tasks_root / "demo_sum/versions").resolve()
+
+    seen.clear()
+    run_trial(admin, token, version=2)
+    admin.executor.run_all()
+    assert seen and all(p.parent == versions / "v2" for p in seen)
+
+    seen.clear()
+    student_submit(admin)
+    assert seen and all(p.parent == versions / "v1" for p in seen)

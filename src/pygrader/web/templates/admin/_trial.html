@@ -1,0 +1,35 @@
+<section class="submit" aria-labelledby="trial-heading">
+  <h2 id="trial-heading">Пробний запуск еталонного розв'язку</h2>
+  {% if trial %}
+    <p>
+      Статус: <span class="pill {% if trial.status == 'PASSED' %}pill-ok{% elif trial_in_progress %}pill-wait{% else %}pill-bad{% endif %}">{{ trial.status }}</span>
+      {% if trial.score is not none %} · {{ "%.2f"|format(trial.score) }} / {{ "%.0f"|format(trial.max_score) }}{% endif %}
+      {% if trial_in_progress %} · сторінка оновлюється автоматично{% endif %}
+    </p>
+    {% if trial.error_reason %}<p class="notice notice-bad">{{ trial.error_reason }}</p>{% endif %}
+    {% if trial.visible_suite %}
+      <p>Видимі тести: {{ trial.visible_suite.passed }} / {{ trial.visible_suite.total }}
+      {% if trial.hidden_suite %} · приховані: {{ trial.hidden_suite.passed }} / {{ trial.hidden_suite.total }}{% endif %}
+      {% if trial.static_analysis %} · зауважень Ruff: {{ trial.static_analysis.ruff_issues | length }}{% endif %}</p>
+      <ul>
+      {% for case in trial.visible_suite.cases %}
+        <li><code>{{ case.name }}</code> — {{ case.status }}{% if case.message %}: {{ case.message }}{% endif %}</li>
+      {% endfor %}
+      </ul>
+    {% endif %}
+  {% else %}
+    <p class="muted">Ще не запускався. Перед публікацією еталонний розв'язок має пройти перевірку з результатом PASSED 100.</p>
+  {% endif %}
+  <div class="trial-actions">
+    <form method="post" action="/admin/tasks/{{ task.id }}/versions/{{ version }}/trial" class="inline-form">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <button class="btn" type="submit" {% if trial_in_progress %}disabled{% endif %}>{% if trial %}Запустити ще раз{% else %}Пробний запуск{% endif %}</button>
+    </form>
+    {% if meta.published_version != version %}
+    <form method="post" action="/admin/tasks/{{ task.id }}/versions/{{ version }}/publish" class="inline-form">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <button class="btn btn-primary" type="submit" {% if not can_publish %}disabled{% endif %}>Опублікувати</button>
+    </form>
+    {% endif %}
+  </div>
+</section>
