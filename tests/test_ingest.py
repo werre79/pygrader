@@ -320,3 +320,24 @@ def test_ingest_zip_rejects_uppercase_py_only_and_allows_dotslash_prefix(tmp_pat
             file_bytes=dotslash_traversal,
         )
 
+
+
+def test_ingest_zip_rejects_archive_without_entry_file(tmp_path):
+    helper_only = _make_zip([("helper.py", b"x = 1\n", None)])
+    with pytest.raises(InvalidSubmissionError, match="solution.py"):
+        ingest_submission(
+            tmp_path / "helper_only",
+            "solution.py",
+            file_name="helper.zip",
+            file_bytes=helper_only,
+        )
+
+    wrapped_without_entry = _make_zip([("proj/other.py", b"x = 1\n", None)])
+    with pytest.raises(InvalidSubmissionError, match="solution.py"):
+        ingest_submission(
+            tmp_path / "wrapped_without_entry",
+            "solution.py",
+            file_name="proj.zip",
+            file_bytes=wrapped_without_entry,
+        )
+    assert not (tmp_path / "wrapped_without_entry" / "other.py").exists()

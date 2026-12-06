@@ -965,3 +965,31 @@ def summarize_grades(grades):
     assert res.score == 0.0
     assert "pygrader_run_" not in (res.error_reason or "")
     assert _active_pygrader_containers() == []
+
+
+def test_1j_trivial_code_without_passing_tests_scores_zero_not_static_points(
+    integration_settings: Settings,
+) -> None:
+    res = grade_submission(
+        "task_01_grade_stats",
+        SubmissionInput(student_name="Trivial", code_text="x = 1\n"),
+        integration_settings,
+    )
+    assert res.status == "FAILED"
+    assert res.score == 0.0
+    assert res.breakdown is not None and res.breakdown.static_score == 0.0
+
+
+def test_1k_zip_without_entry_file_is_invalid_submission(integration_settings: Settings) -> None:
+    res = grade_submission(
+        "task_01_grade_stats",
+        SubmissionInput(
+            student_name="NoEntry",
+            file_name="helper.zip",
+            file_bytes=_build_zip_bytes({"helper.py": "x = 1\n"}),
+        ),
+        integration_settings,
+    )
+    assert res.status == "INVALID_SUBMISSION"
+    assert res.score == 0.0
+    assert res.error_reason is not None and "solution.py" in res.error_reason
