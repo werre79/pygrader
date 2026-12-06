@@ -114,7 +114,7 @@ p { margin: 0 0 1rem; }
 .empty { padding: 2rem 1.5rem; background: var(--surface); border: 1px dashed var(--line); border-radius: var(--radius); }
 
 /* Task page */
-.task-desc { font-size: 1.05rem; max-width: 40rem; }
+.task-desc { font-size: 1.05rem; max-width: 40rem; white-space: pre-wrap; }
 
 .rules { margin: 1.25rem 0 0; }
 .rules summary, .tech summary { cursor: pointer; color: var(--accent); font-weight: 600; }

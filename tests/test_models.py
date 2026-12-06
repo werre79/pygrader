@@ -121,3 +121,14 @@ def test_get_settings_rejects_invalid_max_workers(monkeypatch, raw):
     monkeypatch.setenv("PYGRADER_MAX_WORKERS", raw)
     with pytest.raises(ValueError, match="PYGRADER_MAX_WORKERS"):
         get_settings()
+
+
+def test_grading_result_without_snapshot_fields_still_parses():
+    legacy = (
+        '{"submission_id": "s", "task_id": "t", "student_name": "n", "filename": "f.py",'
+        ' "created_at": "2026-12-01T00:00:00+00:00", "duration_ms": 0, "status": "PASSED"}'
+    )
+    result = GradingResult.model_validate_json(legacy)
+    assert result.task_version is None
+    assert result.task_title is None
+    assert result.weights is None

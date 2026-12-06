@@ -907,3 +907,34 @@ def test_full_grading_queue_rejects_with_503_without_staging(
 
         executor.futures[0].set_result(None)
         assert client.post(url, data=form, follow_redirects=False).status_code == 303
+
+
+def test_submission_page_uses_weights_snapshot(web: SimpleNamespace) -> None:
+    from pygrader.models import ScoreBreakdown, TaskWeights
+
+    web.storage.save_result(
+        GradingResult(
+            submission_id="11111111-1111-4111-8111-111111111111",
+            task_id="task_01_grade_stats",
+            student_name="Студент",
+            filename="solution.py",
+            created_at="2026-12-03T12:00:00+00:00",
+            duration_ms=0,
+            status="PARTIAL",
+            score=70.0,
+            breakdown=ScoreBreakdown(visible_score=40.0, hidden_score=10.0, static_score=20.0),
+            task_title="Стара назва",
+            weights=TaskWeights(visible_tests=50.0, hidden_tests=30.0, static_analysis=20.0),
+        )
+    )
+    page = web.client.get("/submissions/11111111-1111-4111-8111-111111111111").text
+    assert "/ 50" in page
+    assert "/ 30" in page
+    assert "/ 40" not in page
+    assert "Стара назва" in page
+
+
+def test_task_description_preserves_line_breaks() -> None:
+    css = "".join(p.read_text(encoding="utf-8") for p in (PROJECT_ROOT / "src/pygrader/web/static").glob("*.css"))
+    rule = css.split(".task-desc", 1)[1].split("}", 1)[0]
+    assert "white-space: pre-wrap" in rule

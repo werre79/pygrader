@@ -67,6 +67,7 @@ def _new_result(
     duration_ms: int = 0,
     score: float | None = None,
     error_reason: str | None = None,
+    task_version: int | None = None,
 ) -> GradingResult:
     """Build a report carrying the task identity fields shared by every grading state."""
     return GradingResult(
@@ -80,6 +81,9 @@ def _new_result(
         error_reason=error_reason,
         score=score,
         max_score=round(task.weights.total, 2),
+        task_version=task_version,
+        task_title=task.title,
+        weights=task.weights,
     )
 
 
@@ -103,6 +107,9 @@ def _derive_result(
         filename=base.filename,
         created_at=base.created_at,
         max_score=base.max_score,
+        task_version=base.task_version,
+        task_title=base.task_title,
+        weights=base.weights,
         duration_ms=max(0, duration_ms),
         status=status,
         error_reason=error_reason,
@@ -249,6 +256,8 @@ def prepare_submission(
     submission: SubmissionInput,
     settings: Settings,
     storage: SubmissionStorage,
+    *,
+    task_version: int | None = None,
 ) -> tuple[GradingResult, Path | None]:
     """Run Phase 1 ingestion and persist either ``PENDING`` or ``INVALID_SUBMISSION``."""
     elapsed_ms = start_stopwatch()
@@ -301,6 +310,7 @@ def prepare_submission(
             "INFRA_ERROR",
             duration_ms=elapsed_ms(),
             error_reason=_sanitize_error_reason(f"Failed to stage submission: {exc}", settings),
+            task_version=task_version,
         )
         return (
             _persist_terminal_result(
@@ -313,7 +323,9 @@ def prepare_submission(
             None,
         )
 
-    pending = _new_result(task, submission_id, clean_student, ingested.filename, "PENDING")
+    pending = _new_result(
+        task, submission_id, clean_student, ingested.filename, "PENDING", task_version=task_version
+    )
     storage.save_result(pending)
     return pending, ingested.submission_dir
 
@@ -509,6 +521,7 @@ def execute_grading(
         existing.filename if existing is not None else task.entry_file,
         "RUNNING",
         created_at=existing.created_at if existing is not None else None,
+        task_version=existing.task_version if existing is not None else None,
     )
     if row_existed:
         storage.update_result(running)

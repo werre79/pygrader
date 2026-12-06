@@ -9,7 +9,8 @@
 {% block title %}Результат перевірки — PyGrader{% endblock %}
 
 {% block content %}
-{% set task_title = task.title if task else result.task_id %}
+{% set task_title = result.task_title or (task.title if task else result.task_id) %}
+{% set weights = result.weights or (task.weights if task else none) %}
 {% set in_progress = result.status in ("PENDING", "RUNNING") %}
 {% set has_score = result.score is not none and result.max_score > 0 %}
 
@@ -48,12 +49,12 @@
       <tr>
         <th scope="row">Видимі тести</th>
         <td>{% if result.visible_suite %}Пройдено {{ result.visible_suite.passed }} / {{ result.visible_suite.total }}{% else %}—{% endif %}</td>
-        <td class="num">{{ "%.2f"|format(result.breakdown.visible_score) }}{% if task %} / {{ "%.0f"|format(task.weights.visible_tests) }}{% endif %}</td>
+        <td class="num">{{ "%.2f"|format(result.breakdown.visible_score) }}{% if weights %} / {{ "%.0f"|format(weights.visible_tests) }}{% endif %}</td>
       </tr>
       <tr>
         <th scope="row">Приховані тести</th>
         <td>{% if result.hidden_suite %}Пройдено {{ result.hidden_suite.passed }} / {{ result.hidden_suite.total }}{% else %}—{% endif %}</td>
-        <td class="num">{{ "%.2f"|format(result.breakdown.hidden_score) }}{% if task %} / {{ "%.0f"|format(task.weights.hidden_tests) }}{% endif %}</td>
+        <td class="num">{{ "%.2f"|format(result.breakdown.hidden_score) }}{% if weights %} / {{ "%.0f"|format(weights.hidden_tests) }}{% endif %}</td>
       </tr>
       <tr>
         <th scope="row">Стиль коду</th>
@@ -63,7 +64,7 @@
             {% if not result.static_analysis.syntax_valid %}Синтаксична помилка{% elif n == 0 %}Без зауважень{% else %}Зауважень: {{ n }}{% endif %}
           {% else %}—{% endif %}
         </td>
-        <td class="num">{{ "%.2f"|format(result.breakdown.static_score) }}{% if task %} / {{ "%.0f"|format(task.weights.static_analysis) }}{% endif %}</td>
+        <td class="num">{{ "%.2f"|format(result.breakdown.static_score) }}{% if weights %} / {{ "%.0f"|format(weights.static_analysis) }}{% endif %}</td>
       </tr>
     </tbody>
   </table>

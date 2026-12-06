@@ -185,3 +185,7 @@ class GradingResult(BaseModel):
     hidden_suite: HiddenSuiteResult | None = None
     static_analysis: StaticAnalysisResult | None = None
     ai_feedback: str | None = None
+    # Snapshot of the task as graded, so history stays correct after the task is edited.
+    task_version: int | None = None
+    task_title: str | None = None
+    weights: TaskWeights | None = None
