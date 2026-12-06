@@ -806,3 +806,35 @@ def test_docker_health_is_cached_for_html_pages_but_fresh_for_api(
         assert client.get("/api/v1/health").status_code == 200
         assert client.get("/api/v1/health").status_code == 200
         assert calls["n"] == 4
+
+
+def test_statuses_come_from_model_and_web_does_not_write_reports_itself() -> None:
+    import typing
+
+    import pygrader.web.app as app_mod
+    from pygrader.models import SubmissionStatus
+
+    assert app_mod.ALL_STATUSES == typing.get_args(SubmissionStatus)
+    assert not hasattr(app_mod, "_write_results_json")
+
+
+@pytest.mark.parametrize(
+    ("student", "code", "has_file", "expected_error"),
+    [
+        ("Ann", "x = 1\n", False, None),
+        ("Ann", "", True, None),
+        ("   ", "x = 1\n", False, "Student name must not be empty"),
+        ("Ann", "x = '\ud800'\n", False, "Submitted code text must be valid UTF-8"),
+        ("Ann", "x" * (512 * 1024 + 1), False, "Submitted code text exceeds 524288 bytes limit"),
+        ("Ann", "x = 1\n", True, "Provide either pasted code or an uploaded file, not both"),
+    ],
+)
+def test_validate_submission_fields_shared_by_html_and_api(
+    student: str, code: str, has_file: bool, expected_error: str | None
+) -> None:
+    from pygrader.web.app import _validate_submission_fields
+
+    clean, error = _validate_submission_fields(student, code, has_file=has_file)
+    assert error == expected_error
+    if expected_error is None:
+        assert clean == student.strip()

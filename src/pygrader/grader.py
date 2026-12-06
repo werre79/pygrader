@@ -4,6 +4,7 @@ import re
 import tempfile
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -50,6 +51,64 @@ def _now_iso() -> str:
     return datetime.now().astimezone().isoformat(timespec="seconds")
 
 
+def _new_result(
+    task: TaskSpec,
+    submission_id: str,
+    student_name: str,
+    filename: str,
+    status: SubmissionStatus,
+    *,
+    created_at: str | None = None,
+    duration_ms: int = 0,
+    score: float | None = None,
+    error_reason: str | None = None,
+) -> GradingResult:
+    """Build a report carrying the task identity fields shared by every grading state."""
+    return GradingResult(
+        submission_id=submission_id,
+        task_id=task.id,
+        student_name=student_name,
+        filename=filename,
+        created_at=created_at or _now_iso(),
+        duration_ms=max(0, duration_ms),
+        status=status,
+        error_reason=error_reason,
+        score=score,
+        max_score=round(task.weights.total, 2),
+    )
+
+
+def _derive_result(
+    base: GradingResult,
+    status: SubmissionStatus,
+    *,
+    duration_ms: int,
+    score: float | None = None,
+    error_reason: str | None = None,
+    breakdown: ScoreBreakdown | None = None,
+    visible_suite: VisibleSuiteResult | None = None,
+    hidden_suite: HiddenSuiteResult | None = None,
+    static_analysis: StaticAnalysisResult | None = None,
+) -> GradingResult:
+    """Return a new state of ``base`` keeping its identity fields and replacing the outcome."""
+    return GradingResult(
+        submission_id=base.submission_id,
+        task_id=base.task_id,
+        student_name=base.student_name,
+        filename=base.filename,
+        created_at=base.created_at,
+        max_score=base.max_score,
+        duration_ms=max(0, duration_ms),
+        status=status,
+        error_reason=error_reason,
+        score=score,
+        breakdown=breakdown,
+        visible_suite=visible_suite,
+        hidden_suite=hidden_suite,
+        static_analysis=static_analysis,
+    )
+
+
 def validate_student_name(raw_name: str) -> tuple[str, str | None]:
     """Trim and validate student identifier against emptiness, control bytes, surrogates, and length."""
     clean = raw_name.strip()
@@ -66,7 +125,7 @@ def validate_student_name(raw_name: str) -> tuple[str, str | None]:
     return clean, None
 
 
-def _write_results_json(run_dir: Path, result: GradingResult) -> None:
+def write_results_json(run_dir: Path, result: GradingResult) -> None:
     run_dir.mkdir(parents=True, exist_ok=True)
     results_path = run_dir / "results.json"
     results_path.write_text(result.model_dump_json(indent=2), encoding="utf-8")
@@ -116,7 +175,7 @@ def _persist_terminal_result(
         storage.update_result(result)
     else:
         storage.save_result(result)
-    _write_results_json(settings.runs_dir / result.submission_id, result)
+    write_results_json(settings.runs_dir / result.submission_id, result)
     return result
 
 
@@ -139,22 +198,15 @@ def record_invalid_submission(
         or "anonymous"
     )
     safe_filename = sanitize_display_filename(filename, task.entry_file)
-    result = GradingResult(
-        submission_id=sub_id,
-        task_id=task.id,
-        student_name=clean_student,
-        filename=safe_filename,
-        created_at=_now_iso(),
-        duration_ms=max(0, duration_ms),
-        status="INVALID_SUBMISSION",
-        error_reason=sanitize_utf8_text(reason)[:MAX_ERROR_REASON_LENGTH],
+    result = _new_result(
+        task,
+        sub_id,
+        clean_student,
+        safe_filename,
+        "INVALID_SUBMISSION",
+        duration_ms=duration_ms,
         score=0.0,
-        max_score=round(task.weights.total, 2),
-        breakdown=None,
-        visible_suite=None,
-        hidden_suite=None,
-        static_analysis=None,
-        ai_feedback=None,
+        error_reason=sanitize_utf8_text(reason)[:MAX_ERROR_REASON_LENGTH],
     )
     return _persist_terminal_result(
         result,
@@ -162,6 +214,24 @@ def record_invalid_submission(
         storage,
         NoOpExplainer(),
         update_existing=update_existing,
+    )
+
+
+def record_infra_error(
+    pending: GradingResult,
+    reason: str,
+    settings: Settings,
+    storage: SubmissionStorage,
+) -> GradingResult:
+    """Move an already persisted submission to ``INFRA_ERROR`` in SQLite and ``results.json``."""
+    failed = _derive_result(
+        pending,
+        "INFRA_ERROR",
+        duration_ms=pending.duration_ms,
+        error_reason=_sanitize_error_reason(reason, settings),
+    )
+    return _persist_terminal_result(
+        failed, settings, storage, NoOpExplainer(), update_existing=True
     )
 
 
@@ -193,7 +263,6 @@ def prepare_submission(
     submission_id = str(uuid.uuid4())
     run_dir = settings.runs_dir / submission_id
     submission_dir = run_dir / "submission"
-    max_score = round(task.weights.total, 2)
 
     try:
         ingested = ingest_submission(
@@ -218,17 +287,14 @@ def prepare_submission(
         return result, None
     except OSError as exc:
         cleanup_tree(submission_dir)
-        infra_result = GradingResult(
-            submission_id=submission_id,
-            task_id=task.id,
-            student_name=clean_student,
-            filename=sanitize_display_filename(submission.file_name, task.entry_file),
-            created_at=_now_iso(),
+        infra_result = _new_result(
+            task,
+            submission_id,
+            clean_student,
+            sanitize_display_filename(submission.file_name, task.entry_file),
+            "INFRA_ERROR",
             duration_ms=elapsed_ms(),
-            status="INFRA_ERROR",
             error_reason=_sanitize_error_reason(f"Failed to stage submission: {exc}", settings),
-            score=None,
-            max_score=max_score,
         )
         return (
             _persist_terminal_result(
@@ -241,35 +307,22 @@ def prepare_submission(
             None,
         )
 
-    pending = GradingResult(
-        submission_id=submission_id,
-        task_id=task.id,
-        student_name=clean_student,
-        filename=ingested.filename,
-        created_at=_now_iso(),
-        duration_ms=0,
-        status="PENDING",
-        error_reason=None,
-        score=None,
-        max_score=max_score,
-    )
+    pending = _new_result(task, submission_id, clean_student, ingested.filename, "PENDING")
     storage.save_result(pending)
     return pending, ingested.submission_dir
 
 
 def _run_phases(
     *,
-    submission_id: str,
+    base: GradingResult,
     task: TaskSpec,
     submission_dir: Path,
     settings: Settings,
     owner: str,
-    student_name: str,
-    filename: str,
-    created_at: str,
-    max_score: float,
-    elapsed_ms: object,
+    elapsed_ms: Callable[[], int],
 ) -> GradingResult:
+    max_score = base.max_score
+
     def make_result(
         status: SubmissionStatus,
         *,
@@ -280,23 +333,16 @@ def _run_phases(
         hidden_suite: HiddenSuiteResult | None = None,
         static_analysis: StaticAnalysisResult | None = None,
     ) -> GradingResult:
-        dur = elapsed_ms() if callable(elapsed_ms) else 0
-        return GradingResult(
-            submission_id=submission_id,
-            task_id=task.id,
-            student_name=student_name,
-            filename=filename,
-            created_at=created_at,
-            duration_ms=cast(int, dur),
-            status=status,
-            error_reason=error_reason,
+        return _derive_result(
+            base,
+            status,
+            duration_ms=elapsed_ms(),
             score=score,
-            max_score=max_score,
+            error_reason=error_reason,
             breakdown=breakdown,
             visible_suite=visible_suite,
             hidden_suite=hidden_suite,
             static_analysis=static_analysis,
-            ai_feedback=None,
         )
 
     # Stage 1 provisions only the cs1 image; ds tasks fail fast without invoking Docker.
@@ -452,22 +498,14 @@ def execute_grading(
 
     existing = storage.get_submission(submission_id)
     row_existed = existing is not None
-    student_name = existing.student_name if existing is not None else "unknown"
-    filename = existing.filename if existing is not None else task.entry_file
-    created_at = existing.created_at if existing is not None else _now_iso()
-    max_score = round(task.weights.total, 2)
     active_explainer = explainer if explainer is not None else NoOpExplainer()
-
-    running = GradingResult(
-        submission_id=submission_id,
-        task_id=task.id,
-        student_name=student_name,
-        filename=filename,
-        created_at=created_at,
-        duration_ms=0,
-        status="RUNNING",
-        score=None,
-        max_score=max_score,
+    running = _new_result(
+        task,
+        submission_id,
+        existing.student_name if existing is not None else "unknown",
+        existing.filename if existing is not None else task.entry_file,
+        "RUNNING",
+        created_at=existing.created_at if existing is not None else None,
     )
     if row_existed:
         storage.update_result(running)
@@ -477,57 +515,36 @@ def execute_grading(
 
     try:
         final_result = _run_phases(
-            submission_id=submission_id,
+            base=running,
             task=task,
             submission_dir=submission_dir,
             settings=settings,
             owner=owner,
-            student_name=student_name,
-            filename=filename,
-            created_at=created_at,
-            max_score=max_score,
             elapsed_ms=elapsed_ms,
         )
     except InvalidSubmissionError as exc:
-        final_result = GradingResult(
-            submission_id=submission_id,
-            task_id=task.id,
-            student_name=student_name,
-            filename=filename,
-            created_at=created_at,
+        final_result = _derive_result(
+            running,
+            "INVALID_SUBMISSION",
             duration_ms=elapsed_ms(),
-            status="INVALID_SUBMISSION",
-            error_reason=sanitize_utf8_text(str(exc))[:MAX_ERROR_REASON_LENGTH],
             score=0.0,
-            max_score=max_score,
+            error_reason=sanitize_utf8_text(str(exc))[:MAX_ERROR_REASON_LENGTH],
         )
     except (InfraToolError, InfraConfigError) as exc:
-        final_result = GradingResult(
-            submission_id=submission_id,
-            task_id=task.id,
-            student_name=student_name,
-            filename=filename,
-            created_at=created_at,
+        final_result = _derive_result(
+            running,
+            "INFRA_ERROR",
             duration_ms=elapsed_ms(),
-            status="INFRA_ERROR",
             error_reason=_sanitize_error_reason(str(exc), settings),
-            score=None,
-            max_score=max_score,
         )
     except Exception as exc:  # noqa: BLE001 — prevents worker crashes from leaving rows stuck in RUNNING
-        final_result = GradingResult(
-            submission_id=submission_id,
-            task_id=task.id,
-            student_name=student_name,
-            filename=filename,
-            created_at=created_at,
+        final_result = _derive_result(
+            running,
+            "INFRA_ERROR",
             duration_ms=elapsed_ms(),
-            status="INFRA_ERROR",
             error_reason=_sanitize_error_reason(
                 f"Unexpected grading error: {type(exc).__name__}: {exc}", settings
             ),
-            score=None,
-            max_score=max_score,
         )
     finally:
         cleanup_tree(submission_dir)
