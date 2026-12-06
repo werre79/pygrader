@@ -8,10 +8,27 @@
 {% block title %}Звіт {{ result.submission_id[:8] }} — PyGrader{% endblock %}
 
 {% block content %}
+{% set status_labels = {
+  "PENDING": "У черзі на перевірку",
+  "RUNNING": "Виконується перевірка в контейнері",
+  "PASSED": "Усі тести пройдено",
+  "PARTIAL": "Часткове проходження тестів",
+  "FAILED": "Тести не пройдено",
+  "SYNTAX_ERROR": "Синтаксична помилка в коді",
+  "POLICY_VIOLATION": "Порушено політику статичного аналізу",
+  "TIMEOUT": "Перевищено ліміт часу виконання",
+  "OOM_KILLED": "Перевищено ліміт оперативної пам’яті",
+  "SANDBOX_ERROR": "Помилка протоколу ізоляції перевірки",
+  "INVALID_SUBMISSION": "Подання не прийнято на перевірку",
+  "INFRA_ERROR": "Технічний збій середовища перевірки"
+} %}
+
 <nav class="breadcrumb" aria-label="Навігація по розділу">
-  <a href="/submissions">Історія перевірок</a>
+  <a href="/">Задачі</a>
   <span aria-hidden="true">/</span>
-  <span aria-current="page">{{ result.submission_id }}</span>
+  <a href="/tasks/{{ result.task_id }}">{{ task.title if task else result.task_id }}</a>
+  <span aria-hidden="true">/</span>
+  <span aria-current="page">Звіт {{ result.submission_id[:8] }}</span>
 </nav>
 
 {% if result.status in ("PENDING", "RUNNING") %}
@@ -22,21 +39,34 @@
 
 {% if result.error_reason %}
 <div class="banner banner-error" role="alert">
-  <strong>{{ result.status }}:</strong> {{ result.error_reason }}
+  <strong>Причина ({{ result.status }}):</strong> {{ result.error_reason }}
 </div>
 {% endif %}
 
-<section class="card">
+<section class="card verdict-card">
   <div class="report-head">
     <div>
-      <h1>Звіт перевірки</h1>
-      <p class="mono muted">ID: {{ result.submission_id }}</p>
+      <div class="verdict-title-row">
+        <h1>{{ status_labels.get(result.status, result.status) }}</h1>
+        <span class="badge status-badge status-{{ result.status.lower().replace('_', '-') }}">{{ result.status }}</span>
+      </div>
+      <p class="mono muted">ID подання: {{ result.submission_id }}</p>
     </div>
     <div class="report-actions">
-      <span class="badge status-badge status-{{ result.status.lower().replace('_', '-') }}">{{ result.status }}</span>
+      <a class="btn btn-primary" href="/tasks/{{ result.task_id }}">Спробувати ще раз</a>
       <a class="btn btn-secondary" href="/api/v1/submissions/{{ result.submission_id }}/download">Завантажити JSON</a>
     </div>
   </div>
+
+  {% if result.score is not none and result.max_score > 0 %}
+  <div class="score-hero">
+    <div class="score-hero-head">
+      <span class="muted">Підсумковий результат</span>
+      <strong class="score-value">{{ "%.2f"|format(result.score) }} / {{ "%.2f"|format(result.max_score) }}</strong>
+    </div>
+    <progress class="score-progress" value="{{ result.score }}" max="{{ result.max_score }}"></progress>
+  </div>
+  {% endif %}
 
   <dl class="stats-grid">
     <div class="stat-box">
@@ -61,7 +91,7 @@
     </div>
     <div class="stat-box">
       <dt>Тривалість / Час створення</dt>
-      <dd>{{ result.duration_ms }} мс · {{ result.created_at }}</dd>
+      <dd>{{ result.duration_ms }} мс · <span class="nowrap">{{ result.created_at }}</span></dd>
     </div>
   </dl>
 </section>
@@ -72,15 +102,15 @@
   <dl class="stats-grid">
     <div class="stat-box">
       <dt>Видимі тести</dt>
-      <dd>{{ "%.2f"|format(result.breakdown.visible_score) }}</dd>
+      <dd>{{ "%.2f"|format(result.breakdown.visible_score) }}{% if task %} / {{ "%.0f"|format(task.weights.visible_tests) }}{% endif %}</dd>
     </div>
     <div class="stat-box">
       <dt>Приховані тести</dt>
-      <dd>{{ "%.2f"|format(result.breakdown.hidden_score) }}</dd>
+      <dd>{{ "%.2f"|format(result.breakdown.hidden_score) }}{% if task %} / {{ "%.0f"|format(task.weights.hidden_tests) }}{% endif %}</dd>
     </div>
     <div class="stat-box">
-      <dt>Статичний аналіз</dt>
-      <dd>{{ "%.2f"|format(result.breakdown.static_score) }}</dd>
+      <dt>Статичний аналіз (Ruff)</dt>
+      <dd>{{ "%.2f"|format(result.breakdown.static_score) }}{% if task %} / {{ "%.0f"|format(task.weights.static_analysis) }}{% endif %}</dd>
     </div>
   </dl>
 </section>
@@ -170,7 +200,7 @@
         <tr>
           <th scope="col">Код</th>
           <th scope="col">Файл і рядок</th>
-          <th scope="col">Опис</th>
+          <th scope="col">Що виправити</th>
           <th scope="col">Штраф</th>
         </tr>
       </thead>

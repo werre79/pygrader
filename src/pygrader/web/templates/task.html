@@ -2,80 +2,113 @@
 {% block title %}{{ task.title }} — PyGrader{% endblock %}
 
 {% block content %}
+{% set is_package = "/" in task.entry_file %}
 <nav class="breadcrumb" aria-label="Навігація по розділу">
   <a href="/">Задачі</a>
   <span aria-hidden="true">/</span>
-  <span aria-current="page">{{ task.id }}</span>
+  <span aria-current="page">{{ task.title }}</span>
 </nav>
 
-<section class="card task-detail">
-  <div class="task-card-top">
-    <span class="badge badge-neutral">{{ task.profile }}</span>
-    <code class="mono-tag">Точка входу: {{ task.entry_file }}</code>
-  </div>
-  <h1>{{ task.title }}</h1>
-  <p class="task-desc-full">{{ task.description }}</p>
+<div class="task-workspace">
+  <section class="card task-detail" aria-labelledby="task-title">
+    <div class="task-card-top">
+      <span class="badge {% if is_package %}format-zip{% else %}format-py{% endif %}">
+        {% if is_package %}Архів .zip (пакет){% else %}Файл .py або текст коду{% endif %}
+      </span>
+      <code class="mono-tag">Точка входу: {{ task.entry_file }}</code>
+    </div>
+    <h1 id="task-title">{{ task.title }}</h1>
+    <p class="task-id mono">ID задачі: {{ task.id }} · Профіль: {{ task.profile }}</p>
+    <p class="task-desc-full">{{ task.description }}</p>
 
-  <dl class="stats-grid">
-    <div class="stat-box">
-      <dt>Ліміт часу</dt>
-      <dd>{{ task.limits.timeout_s }} с</dd>
-    </div>
-    <div class="stat-box">
-      <dt>Пам’ять / CPU / PIDs</dt>
-      <dd>{{ task.limits.memory_mb }} МБ · {{ task.limits.cpus }} vCPU · {{ task.limits.pids_limit }}</dd>
-    </div>
-    <div class="stat-box">
-      <dt>Розподіл балів (В / П / С)</dt>
-      <dd>{{ "%.0f"|format(task.weights.visible_tests) }} / {{ "%.0f"|format(task.weights.hidden_tests) }} / {{ "%.0f"|format(task.weights.static_analysis) }}</dd>
-    </div>
-    <div class="stat-box">
-      <dt>Політика Ruff</dt>
-      <dd>C901 ≤ {{ task.ruff_rules.max_complexity }}, −{{ "%.1f"|format(task.ruff_rules.penalty_per_issue) }} / зауваження</dd>
-    </div>
-  </dl>
-</section>
-
-<section class="card form-section" aria-labelledby="submit-heading">
-  <h2 id="submit-heading">Надіслати рішення на перевірку</h2>
-  <p class="muted">Вкажіть ім’я та оберіть один зі способів подання: вставка коду в текстове поле або завантаження файлу.</p>
-
-  <form class="form-stack" method="post" action="/tasks/{{ task.id }}/submit" enctype="multipart/form-data">
-    <div class="field">
-      <label for="student_name">ПІБ або ідентифікатор студента <span class="required-mark" aria-hidden="true">*</span></label>
-      <input
-        id="student_name"
-        name="student_name"
-        type="text"
-        maxlength="{{ max_student_name_length }}"
-        required
-        autocomplete="name"
-        placeholder="Наприклад: Олена Коваль"
-      >
-      <p class="field-hint">Від 1 до {{ max_student_name_length }} символів.</p>
+    <div class="rules-panel" aria-label="Критерії оцінювання та ресурси">
+      <div class="rules-row">
+        <span class="rules-label">Видимі тести</span>
+        <span class="rules-value"><strong>{{ "%.0f"|format(task.weights.visible_tests) }} б.</strong> — детальний статус кожного тесту у звіті</span>
+      </div>
+      <div class="rules-row">
+        <span class="rules-label">Приховані тести</span>
+        <span class="rules-value"><strong>{{ "%.0f"|format(task.weights.hidden_tests) }} б.</strong> — перевірка крайових випадків (лише лічильник)</span>
+      </div>
+      <div class="rules-row">
+        <span class="rules-label">Стиль і якість (Ruff)</span>
+        <span class="rules-value">
+          <strong>{{ "%.0f"|format(task.weights.static_analysis) }} б.</strong> — складність C901 ≤ {{ task.ruff_rules.max_complexity }},
+          штраф −{{ "%.1f"|format(task.ruff_rules.penalty_per_issue) }} / зауваження{% if task.ruff_rules.block_on_violation %}; блокує {{ task.ruff_rules.block_codes | join(', ') }}{% endif %}
+        </span>
+      </div>
+      <div class="rules-row">
+        <span class="rules-label">Ліміти контейнера</span>
+        <span class="rules-value">{{ task.limits.timeout_s }} с · {{ task.limits.memory_mb }} МБ · {{ task.limits.cpus }} vCPU · {{ task.limits.pids_limit }} PID</span>
+      </div>
     </div>
 
-    <div class="field">
-      <label for="code_text">Код Python (до {{ max_code_kb }} КБ)</label>
-      <textarea
-        id="code_text"
-        name="code_text"
-        rows="10"
-        spellcheck="false"
-        placeholder="Вставте код модуля {{ task.entry_file }}..."
-      ></textarea>
+    <div class="task-aux-links">
+      <a class="btn btn-secondary" href="/submissions?task_id={{ task.id }}">Історія подань по задачі</a>
     </div>
+  </section>
 
-    <div class="field">
-      <label for="file">Або завантажте файл <code>.py</code> / архів <code>.zip</code> (до {{ max_file_mb }} МБ)</label>
-      <input id="file" name="file" type="file" accept=".py,.zip">
-      <p class="field-hint">Для багатофайлових пакетів використовуйте <code>.zip</code> архів.</p>
-    </div>
+  <section class="card form-section" aria-labelledby="submit-heading">
+    <h2 id="submit-heading">Надіслати рішення на перевірку</h2>
+    <p class="muted">Заповніть ім’я та оберіть <strong>один</strong> спосіб подання: текст коду або файл.</p>
 
-    <div class="form-actions">
-      <button type="submit" class="btn btn-primary">Надіслати на перевірку</button>
-      <a class="btn btn-secondary" href="/submissions?task_id={{ task.id }}">Подання по задачі</a>
-    </div>
-  </form>
-</section>
+    <form class="form-stack" method="post" action="/tasks/{{ task.id }}/submit" enctype="multipart/form-data">
+      <div class="field">
+        <label for="student_name">1. ПІБ або ідентифікатор студента <span class="required-mark" aria-hidden="true">*</span></label>
+        <input
+          id="student_name"
+          name="student_name"
+          type="text"
+          maxlength="{{ max_student_name_length }}"
+          required
+          autocomplete="name"
+          placeholder="Наприклад: Олена Коваль"
+        >
+        <p class="field-hint">Від 1 до {{ max_student_name_length }} символів.</p>
+      </div>
+
+      <fieldset class="submission-option {% if not is_package %}is-recommended{% endif %}">
+        <legend>
+          2А. Вставити код Python
+          {% if not is_package %}<span class="option-tag">Зручно для 1 файлу</span>{% endif %}
+        </legend>
+        <div class="field">
+          <label for="code_text">Вміст <code>{{ task.entry_file }}</code> (до {{ max_code_kb }} КБ)</label>
+          <textarea
+            id="code_text"
+            name="code_text"
+            rows="6"
+            spellcheck="false"
+            placeholder="Вставте код модуля {{ task.entry_file }}..."
+          ></textarea>
+          <p class="field-hint">Збережеться як <code>{{ task.entry_file }}</code>. Залиште порожнім, якщо завантажуєте файл нижче.</p>
+        </div>
+      </fieldset>
+
+      <div class="or-divider" aria-hidden="true"><span>або</span></div>
+
+      <fieldset class="submission-option {% if is_package %}is-recommended{% endif %}">
+        <legend>
+          2Б. Завантажити файл
+          {% if is_package %}<span class="option-tag">Рекомендовано (.zip пакет)</span>{% endif %}
+        </legend>
+        <div class="field">
+          <label for="file">Файл <code>.py</code> або архів <code>.zip</code> (до {{ max_file_mb }} МБ)</label>
+          <input class="file-drop" id="file" name="file" type="file" accept=".py,.zip">
+          <p class="field-hint">
+            {% if is_package %}
+              Для цієї задачі упакуйте пакет із <code>{{ task.entry_file }}</code> у <code>.zip</code> (можна з однією зовнішньою текою).
+            {% else %}
+              Одиночний <code>.py</code> файл будь-якої назви автоматично перейменується в <code>{{ task.entry_file }}</code>.
+            {% endif %}
+          </p>
+        </div>
+      </fieldset>
+
+      <div class="form-actions">
+        <button type="submit" class="btn btn-primary btn-block">Надіслати на перевірку</button>
+      </div>
+    </form>
+  </section>
+</div>
 {% endblock %}

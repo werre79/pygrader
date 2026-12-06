@@ -179,11 +179,16 @@ def test_web_submit_empty_invalid_oversized_and_render(
         assert index_resp.status_code == 200
         assert "task_01_grade_stats" in index_resp.text
         assert "task_02_mini_package" in index_resp.text
+        assert "Файл .py або текст коду" in index_resp.text
+        assert "Архів .zip (пакет)" in index_resp.text
+        assert "Розпочати перевірку" in index_resp.text
 
         task_resp = client.get("/tasks/task_01_grade_stats")
         assert task_resp.status_code == 200
         assert "/tasks/task_01_grade_stats/submit" in task_resp.text
         assert "solution.py" in task_resp.text
+        assert "2А. Вставити код Python" in task_resp.text
+        assert "2Б. Завантажити файл" in task_resp.text
 
         assert client.get("/tasks/unknown").status_code == 404
         assert client.get("/submissions/not-a-uuid").status_code == 404
@@ -269,6 +274,9 @@ def test_web_submit_empty_invalid_oversized_and_render(
         assert done_html.status_code == 200
         assert '<meta http-equiv="refresh"' not in done_html.text
         assert "PASSED" in done_html.text
+        assert "Усі тести пройдено" in done_html.text
+        assert "Спробувати ще раз" in done_html.text
+        assert '<progress class="score-progress"' in done_html.text
         assert "100.00" in done_html.text
         assert "test_visible_basic" in done_html.text
         assert "3 / 3" in done_html.text

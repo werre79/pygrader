@@ -5,8 +5,9 @@
 <section class="page-head">
   <div>
     <h1>Історія перевірок</h1>
-    <p class="muted">Фільтруйте подання за задачею чи статусом виконання.</p>
+    <p class="muted">Фільтруйте подання за задачею чи статусом виконання та відкривайте детальні звіти.</p>
   </div>
+  <a class="btn btn-secondary" href="/">До каталогу задач</a>
 </section>
 
 <section class="card">
@@ -16,7 +17,7 @@
       <select id="task_id" name="task_id">
         <option value="">Усі задачі</option>
         {% for task in tasks %}
-        <option value="{{ task.id }}" {% if selected_task_id == task.id %}selected{% endif %}>{{ task.id }} — {{ task.title }}</option>
+        <option value="{{ task.id }}" {% if selected_task_id == task.id %}selected{% endif %}>{{ task.title }} ({{ task.id }})</option>
         {% endfor %}
       </select>
     </div>
@@ -45,7 +46,7 @@
     <table class="data-table">
       <thead>
         <tr>
-          <th scope="col">ID</th>
+          <th scope="col">Звіт</th>
           <th scope="col">Студент</th>
           <th scope="col">Задача</th>
           <th scope="col">Файл</th>
@@ -58,14 +59,14 @@
       <tbody>
         {% for sub in submissions %}
         <tr>
-          <td class="mono nowrap"><a href="/submissions/{{ sub.submission_id }}">{{ sub.submission_id[:8] }}</a></td>
+          <td class="mono nowrap"><a href="/submissions/{{ sub.submission_id }}">{{ sub.submission_id[:8] }} →</a></td>
           <td class="nowrap">{{ sub.student_name }}</td>
           <td class="mono nowrap"><a href="/tasks/{{ sub.task_id }}">{{ sub.task_id }}</a></td>
           <td class="mono nowrap">{{ sub.filename }}</td>
           <td class="nowrap"><span class="badge status-badge status-{{ sub.status.lower().replace('_', '-') }}">{{ sub.status }}</span></td>
           <td class="nowrap">
             {% if sub.score is not none %}
-              {{ "%.2f"|format(sub.score) }}
+              <strong>{{ "%.2f"|format(sub.score) }}</strong>
             {% else %}
               Н/Д
             {% endif %}
@@ -80,21 +81,24 @@
 
   <nav class="pagination" aria-label="Пагінація історії">
     {% if prev_offset is not none %}
-    <a class="btn btn-secondary" href="/submissions?task_id={{ selected_task_id | urlencode }}&status={{ selected_status | urlencode }}&limit={{ limit }}&offset={{ prev_offset }}">Попередня</a>
+    <a class="btn btn-secondary" href="/submissions?task_id={{ selected_task_id | urlencode }}&status={{ selected_status | urlencode }}&limit={{ limit }}&offset={{ prev_offset }}">← Попередня</a>
     {% else %}
-    <span class="btn btn-disabled" aria-disabled="true">Попередня</span>
+    <span class="btn btn-disabled" aria-disabled="true">← Попередня</span>
     {% endif %}
 
     <span class="muted">Зміщення: {{ offset }} · на сторінці: {{ submissions | length }}</span>
 
     {% if next_offset is not none %}
-    <a class="btn btn-secondary" href="/submissions?task_id={{ selected_task_id | urlencode }}&status={{ selected_status | urlencode }}&limit={{ limit }}&offset={{ next_offset }}">Наступна</a>
+    <a class="btn btn-secondary" href="/submissions?task_id={{ selected_task_id | urlencode }}&status={{ selected_status | urlencode }}&limit={{ limit }}&offset={{ next_offset }}">Наступна →</a>
     {% else %}
-    <span class="btn btn-disabled" aria-disabled="true">Наступна</span>
+    <span class="btn btn-disabled" aria-disabled="true">Наступна →</span>
     {% endif %}
   </nav>
   {% else %}
-  <p class="muted">Подань за обраним фільтром не знайдено.</p>
+  <div class="empty-state">
+    <p class="muted">Подань за обраним фільтром не знайдено.</p>
+    <a class="btn btn-secondary" href="/submissions">Показати всі подання</a>
+  </div>
   {% endif %}
 </section>
 {% endblock %}

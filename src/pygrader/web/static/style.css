@@ -373,6 +373,10 @@ h2 {
   background: var(--accent-hover);
 }
 
+.btn-block {
+  width: 100%;
+}
+
 .btn-secondary {
   background: var(--surface);
   color: var(--text);
@@ -580,6 +584,238 @@ h2 {
   justify-content: space-between;
   gap: 0.75rem;
   margin-top: 1rem;
+}
+
+.workflow-strip {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.75rem;
+}
+
+.workflow-step {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.7rem;
+  padding: 0.85rem 1rem;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+
+.workflow-step strong {
+  display: block;
+  font-size: 0.94rem;
+}
+
+.workflow-step span {
+  display: block;
+  font-size: 0.84rem;
+  color: var(--text-muted);
+}
+
+.step-num {
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+  width: 1.65rem;
+  height: 1.65rem;
+  border-radius: 999px;
+  background: var(--info-bg);
+  color: var(--info-fg);
+  border: 1px solid var(--info-bd);
+  font-size: 0.82rem;
+  font-weight: 700;
+}
+
+.format-py {
+  background: var(--info-bg);
+  color: var(--info-fg);
+  border-color: var(--info-bd);
+  font-family: var(--font-sans);
+}
+
+.format-zip {
+  background: var(--warn-bg);
+  color: var(--warn-fg);
+  border-color: var(--warn-bd);
+  font-family: var(--font-sans);
+}
+
+.task-heading {
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+}
+
+.rules-panel {
+  display: grid;
+  gap: 0.55rem;
+  padding: 0.85rem 0.95rem;
+  border-radius: 8px;
+  background: var(--surface-muted);
+  border: 1px solid var(--border);
+  font-size: 0.88rem;
+}
+
+.rules-row {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+}
+
+.rules-label {
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.rules-value {
+  color: var(--text);
+}
+
+.weight-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+}
+
+.weight-chip {
+  display: inline-block;
+  padding: 0.14rem 0.5rem;
+  border-radius: 6px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  font-size: 0.8rem;
+  font-weight: 600;
+}
+
+.task-workspace {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr);
+  gap: 1.25rem;
+  align-items: start;
+}
+
+.task-detail h1 {
+  margin-top: 0.7rem;
+}
+
+.task-aux-links {
+  margin-top: 1rem;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.6rem;
+}
+
+.submission-option {
+  margin: 0;
+  padding: 0.95rem 1rem;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+}
+
+.submission-option.is-recommended {
+  border-color: var(--info-bd);
+  background: #f8fbff;
+}
+
+.submission-option legend {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  padding-inline: 0.35rem;
+  font-weight: 700;
+  font-size: 0.94rem;
+}
+
+.option-tag {
+  padding: 0.1rem 0.45rem;
+  border-radius: 999px;
+  background: var(--info-bg);
+  color: var(--info-fg);
+  font-size: 0.75rem;
+  font-weight: 600;
+}
+
+.or-divider {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  color: var(--text-muted);
+  font-size: 0.85rem;
+  font-weight: 600;
+}
+
+.or-divider::before,
+.or-divider::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--border);
+}
+
+.file-drop {
+  width: 100%;
+  padding: 0.75rem;
+  border: 1.5px dashed var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+}
+
+.verdict-title-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.65rem;
+  margin-bottom: 0.25rem;
+}
+
+.verdict-title-row h1 {
+  margin: 0;
+}
+
+.score-hero {
+  margin: 0.85rem 0 1rem;
+  padding: 0.85rem 1rem;
+  border-radius: 8px;
+  background: var(--surface-muted);
+  border: 1px solid var(--border);
+}
+
+.score-hero-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.75rem;
+  margin-bottom: 0.5rem;
+}
+
+.score-progress {
+  display: block;
+  width: 100%;
+  height: 0.65rem;
+  border: none;
+  border-radius: 999px;
+  overflow: hidden;
+  accent-color: var(--accent);
+}
+
+.empty-state {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.75rem;
+}
+
+@media (max-width: 900px) {
+  .task-workspace {
+    grid-template-columns: 1fr;
+  }
+
+  .workflow-strip {
+    grid-template-columns: 1fr;
+  }
 }
 
 @media (max-width: 640px) {

@@ -4,17 +4,41 @@
 {% block content %}
 <section class="page-head">
   <div>
-    <h1>Банк навчальних задач</h1>
-    <p class="muted">Оберіть завдання для перегляду умови, обмежень ресурсів та надсилання рішення.</p>
+    <h1>Оберіть задачу для перевірки</h1>
+    <p class="muted">Кожна задача містить налаштовані тести та правила якості коду. Оберіть завдання, щоб надіслати рішення.</p>
   </div>
   <div class="health-pill {% if docker_health.available and docker_health.image_present %}health-ok{% else %}health-warn{% endif %}" role="status">
     {% if docker_health.available and docker_health.image_present %}
-      Docker готовий{% if docker_health.cgroup_version %} (cgroup v{{ docker_health.cgroup_version }}){% endif %}
+      Docker готовий{% if docker_health.cgroup_version %} · cgroup v{{ docker_health.cgroup_version }}{% endif %}
     {% elif docker_health.available %}
       Образ пісочниці відсутній
     {% else %}
       Docker недоступний
     {% endif %}
+  </div>
+</section>
+
+<section class="workflow-strip" aria-label="Як працює перевірка">
+  <div class="workflow-step">
+    <span class="step-num" aria-hidden="true">1</span>
+    <div>
+      <strong>Оберіть задачу</strong>
+      <span>Перевірте формат (<code>.py</code> або <code>.zip</code>)</span>
+    </div>
+  </div>
+  <div class="workflow-step">
+    <span class="step-num" aria-hidden="true">2</span>
+    <div>
+      <strong>Надішліть код</strong>
+      <span>Вставте код у форму або завантажте файл</span>
+    </div>
+  </div>
+  <div class="workflow-step">
+    <span class="step-num" aria-hidden="true">3</span>
+    <div>
+      <strong>Отримайте звіт</strong>
+      <span>Тести в Docker + оцінка стилю Ruff (0–100)</span>
+    </div>
   </div>
 </section>
 
@@ -27,27 +51,54 @@
 {% if tasks %}
 <div class="card-grid">
   {% for task in tasks %}
+  {% set is_package = "/" in task.entry_file %}
   <article class="card task-card">
     <div class="task-card-top">
-      <span class="badge badge-neutral">{{ task.profile }}</span>
-      <code class="mono-tag">{{ task.entry_file }}</code>
+      <span class="badge {% if is_package %}format-zip{% else %}format-py{% endif %}">
+        {% if is_package %}Архів .zip (пакет){% else %}Файл .py або текст коду{% endif %}
+      </span>
+      <code class="mono-tag" title="Очікуваний файл входу">{{ task.entry_file }}</code>
     </div>
-    <h2 class="card-title"><a href="/tasks/{{ task.id }}">{{ task.title }}</a></h2>
-    <p class="task-id mono">{{ task.id }}</p>
+
+    <div class="task-heading">
+      <h2 class="card-title"><a href="/tasks/{{ task.id }}">{{ task.title }}</a></h2>
+      <span class="task-id mono">{{ task.id }}</span>
+    </div>
+
     <p class="task-desc">{{ task.description }}</p>
-    <dl class="compact-meta">
-      <div><dt>Ліміти</dt><dd>{{ task.limits.timeout_s }} с · {{ task.limits.memory_mb }} МБ · {{ task.limits.pids_limit }} PID</dd></div>
-      <div><dt>Ваги</dt><dd>{{ "%.0f"|format(task.weights.visible_tests) }} / {{ "%.0f"|format(task.weights.hidden_tests) }} / {{ "%.0f"|format(task.weights.static_analysis) }}</dd></div>
-    </dl>
+
+    <div class="rules-panel" aria-label="Правила перевірки">
+      <div class="rules-row">
+        <span class="rules-label">Оцінювання (100 б.)</span>
+        <div class="weight-chips">
+          <span class="weight-chip">{{ "%.0f"|format(task.weights.visible_tests) }} б. видимі</span>
+          <span class="weight-chip">{{ "%.0f"|format(task.weights.hidden_tests) }} б. приховані</span>
+          <span class="weight-chip">{{ "%.0f"|format(task.weights.static_analysis) }} б. стиль</span>
+        </div>
+      </div>
+      <div class="rules-row">
+        <span class="rules-label">Правила коду (Ruff)</span>
+        <span class="rules-value">
+          складність ≤ {{ task.ruff_rules.max_complexity }},
+          штраф −{{ "%.1f"|format(task.ruff_rules.penalty_per_issue) }} / зауваження{% if task.ruff_rules.block_on_violation %}, блокує {{ task.ruff_rules.block_codes | join(', ') }}{% endif %}
+        </span>
+      </div>
+      <div class="rules-row">
+        <span class="rules-label">Ліміти пісочниці</span>
+        <span class="rules-value">{{ task.limits.timeout_s }} с · {{ task.limits.memory_mb }} МБ · {{ task.limits.pids_limit }} PID</span>
+      </div>
+    </div>
+
     <div class="card-actions">
-      <a class="btn btn-primary" href="/tasks/{{ task.id }}">Відкрити та надіслати</a>
+      <a class="btn btn-primary btn-block" href="/tasks/{{ task.id }}">Розпочати перевірку →</a>
     </div>
   </article>
   {% endfor %}
 </div>
 {% else %}
 <section class="card empty-state">
-  <p>Задач не знайдено.</p>
+  <h2>Задач поки немає</h2>
+  <p class="muted">Додайте теку задачі в каталог <code>tasks/</code> із файлом <code>task.json</code> та тестами <code>tests_visible/</code> і <code>tests_hidden/</code>.</p>
 </section>
 {% endif %}
 {% endblock %}
