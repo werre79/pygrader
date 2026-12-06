@@ -15,12 +15,6 @@
 </div>
 {% endif %}
 
-{% if config_error %}
-<div class="notice notice-bad" role="alert">
-  <strong>Помилка конфігурації задач:</strong> {{ config_error }}
-</div>
-{% endif %}
-
 {% if tasks %}
 <ul class="task-list">
   {% for task in tasks %}

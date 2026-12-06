@@ -395,8 +395,6 @@ def _run_phases(
                 static_analysis=static_res,
             )
 
-    task_dir = tests_root
-
     def run_suite_step(
         suite_dir: Path,
         *,
@@ -431,7 +429,7 @@ def _run_phases(
         return raw_suite, False, (None if is_infra else 0.0), reason
 
     vis_raw, vis_ok, vis_score_override, vis_reason = run_suite_step(
-        task_dir / "tests_visible",
+        tests_root / "tests_visible",
         include_cases=True,
         label="Visible suite",
         empty_msg="Visible test suite returned zero test cases",
@@ -449,7 +447,7 @@ def _run_phases(
         )
 
     hid_raw, hid_ok, hid_score_override, hid_reason = run_suite_step(
-        task_dir / "tests_hidden",
+        tests_root / "tests_hidden",
         include_cases=False,
         label="Hidden suite",
         empty_msg="Hidden test suite returned zero test cases",
@@ -508,14 +506,13 @@ def execute_grading(
     storage: SubmissionStorage,
     explainer: FeedbackExplainer | None = None,
     *,
+    tests_root: Path,
     owner: str = "cli",
-    tests_root: Path | None = None,
 ) -> GradingResult:
     """Execute Phases 2–4 for a staged submission and guarantee terminal DB state.
 
-    ``tests_root`` holds ``tests_visible/`` and ``tests_hidden/`` (default
-    ``settings.tasks_dir / task.id``); it is fixed at submit time so queued jobs never
-    see a task edited after submission.
+    ``tests_root`` holds ``tests_visible/`` and ``tests_hidden/``; it is fixed at submit time
+    so queued jobs never see a task edited after submission.
     """
     elapsed_ms = start_stopwatch()
 
@@ -545,7 +542,7 @@ def execute_grading(
             settings=settings,
             owner=owner,
             elapsed_ms=elapsed_ms,
-            tests_root=tests_root if tests_root is not None else settings.tasks_dir / task.id,
+            tests_root=tests_root,
         )
     except InvalidSubmissionError as exc:
         final_result = _derive_result(

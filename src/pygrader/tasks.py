@@ -1,4 +1,4 @@
-"""Task directory discovery and JSON specification validation."""
+"""Loading and validating a built-in task's ``task.json``."""
 
 from __future__ import annotations
 
@@ -41,13 +41,3 @@ def load_task(task_id: str, tasks_dir: Path) -> TaskSpec:
         raise InfraConfigError(f"Task ID mismatch in {spec_path}: expected {task_id}, got {spec.id}")
     return spec
 
-
-def list_tasks(tasks_dir: Path) -> list[TaskSpec]:
-    """Return sorted specifications for all tasks containing ``task.json``."""
-    if not tasks_dir.is_dir():
-        return []
-    specs: list[TaskSpec] = []
-    for entry in sorted(tasks_dir.iterdir(), key=lambda p: p.name):
-        if entry.is_dir() and (entry / "task.json").is_file():
-            specs.append(load_task(entry.name, tasks_dir))
-    return specs

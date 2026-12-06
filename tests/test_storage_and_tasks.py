@@ -5,7 +5,7 @@ import pytest
 
 from pygrader.models import GradingResult, ScoreBreakdown
 from pygrader.storage import SubmissionStorage
-from pygrader.tasks import InfraConfigError, TaskNotFoundError, list_tasks, load_task
+from pygrader.tasks import InfraConfigError, TaskNotFoundError, load_task
 
 
 def _make_result(
@@ -154,12 +154,6 @@ def test_load_task_errors_and_listing(tmp_path):
     )
     spec = load_task("task_01", tasks_dir)
     assert spec.id == "task_01" and spec.weights.total == 100.0
-
-    # list_tasks skips malformed task.json? Wait: load_task raises InfraConfigError if called directly;
-    # clean directory with only good_dir lists cleanly:
-    bad_json_dir.joinpath("task.json").unlink()
-    bad_weights_dir.joinpath("task.json").unlink()
-    assert [t.id for t in list_tasks(tasks_dir)] == ["task_01"]
 
 
 def test_storage_closes_connections_and_skips_wal_pragma_on_reads(tmp_path, monkeypatch):
