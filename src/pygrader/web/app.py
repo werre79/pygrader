@@ -287,6 +287,7 @@ def create_app(
             session_cookie=SESSION_COOKIE,
             same_site="lax",
             https_only=False,
+            max_age=None,  # browser-session cookie
         )
     def _trial_context(_request: Request, task_id: str, version: int) -> dict[str, object]:
         """Trial-run state for the admin version page (status is read from ``trials.db``)."""
