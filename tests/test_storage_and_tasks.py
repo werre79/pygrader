@@ -301,3 +301,18 @@ def test_list_submissions_clamps_extreme_offset_and_limit(tmp_path):
         "sub-clamp"
     ]
 
+
+
+def test_list_submissions_orders_by_instant_across_utc_offsets(tmp_path):
+    storage = SubmissionStorage(tmp_path / "db.sqlite")
+    storage.init_db()
+    # 10:30 UTC is later than 12:00+02:00 (= 10:00 UTC) although it sorts earlier as text.
+    storage.save_result(_make_result("legacy-local", created_at="2026-12-06T12:00:00+02:00"))
+    storage.save_result(_make_result("new-utc", created_at="2026-12-06T10:30:00+00:00"))
+    assert [r.submission_id for r in storage.list_submissions()] == ["new-utc", "legacy-local"]
+
+
+def test_now_iso_is_utc():
+    from pygrader.grader import _now_iso
+
+    assert _now_iso().endswith("+00:00")

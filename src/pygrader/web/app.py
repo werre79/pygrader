@@ -8,9 +8,10 @@ import json
 import threading
 import time
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from concurrent.futures import Executor, ThreadPoolExecutor
 from contextlib import asynccontextmanager
+from datetime import datetime
 from pathlib import Path
 from typing import cast, get_args
 
@@ -150,6 +151,17 @@ class MaxBodySizeMiddleware:
         await self.app(scope, replay_receive, send)
 
 
+def _local_time(raw: str) -> str:
+    """Render a stored ISO-8601 timestamp in the server's local timezone as ``YYYY-MM-DD HH:MM``."""
+    try:
+        parsed = datetime.fromisoformat(raw)
+    except (TypeError, ValueError):
+        return raw
+    if parsed.tzinfo is None:
+        return parsed.strftime("%Y-%m-%d %H:%M")
+    return parsed.astimezone().strftime("%Y-%m-%d %H:%M")
+
+
 class _DockerHealthCache:
     """Thread-safe TTL cache around ``check_docker_health`` for HTML page rendering."""
 
@@ -167,6 +179,34 @@ class _DockerHealthCache:
                 self._value = check_docker_health(self._settings.docker_bin, self._settings.cs1_image)
                 self._expires_at = now + self._ttl_s
             return self._value
+
+
+QUEUE_FULL_RETRY_AFTER_S = 30
+QUEUE_FULL_MESSAGE = "Черга перевірок переповнена. Спробуйте надіслати розв’язок за хвилину."
+
+
+class _GradingSlots:
+    """Counts submissions queued or running in the worker pool and caps them."""
+
+    def __init__(self, limit: int) -> None:
+        self._limit = max(1, limit)
+        self._in_use = 0
+        self._lock = threading.Lock()
+
+    def try_acquire(self) -> bool:
+        with self._lock:
+            if self._in_use >= self._limit:
+                return False
+            self._in_use += 1
+            return True
+
+    def release(self) -> None:
+        with self._lock:
+            self._in_use = max(0, self._in_use - 1)
+
+
+class _QueueFullError(Exception):
+    """Raised when no grading slot is free; nothing has been staged or recorded."""
 
 
 class ApiSubmissionRequest(BaseModel):
@@ -234,10 +274,11 @@ def _enqueue_grading(
     submission_dir: Path,
     settings: Settings,
     storage: SubmissionStorage,
+    on_done: Callable[[], None] = lambda: None,
 ) -> GradingResult | None:
     """Queue grading; on dispatch failure mark the persisted row ``INFRA_ERROR`` and return it."""
     try:
-        executor.submit(
+        future = executor.submit(
             execute_grading,
             pending.submission_id,
             task,
@@ -247,8 +288,10 @@ def _enqueue_grading(
             owner="web",
         )
     except Exception as exc:  # noqa: BLE001 — guarantee failed queue dispatch leaves no orphan PENDING row
+        on_done()
         cleanup_tree(submission_dir)
         return record_infra_error(pending, f"Failed to enqueue grading task: {exc}", settings, storage)
+    future.add_done_callback(lambda _f: on_done())
     return None
 
 
@@ -260,7 +303,9 @@ def create_app(
     active_settings = settings if settings is not None else get_settings()
     storage = SubmissionStorage(active_settings.db_path)
     templates = Jinja2Templates(directory=str(_TEMPLATES_DIR))
+    templates.env.filters["local_time"] = _local_time
     health_cache = _DockerHealthCache(active_settings)
+    grading_slots = _GradingSlots(active_settings.max_queued_submissions)
 
     @asynccontextmanager
     async def lifespan(fastapi_app: FastAPI) -> AsyncIterator[None]:
@@ -306,6 +351,33 @@ def create_app(
             raise HTTPException(status_code=503, detail="Grading worker pool is not initialized")
         return pool
 
+    def _stage_and_enqueue(task: TaskSpec, sub_input: SubmissionInput) -> GradingResult:
+        """Stage a valid submission and queue it, holding a grading slot until the job ends.
+
+        Returns ``PENDING`` when queued, ``INVALID_SUBMISSION`` or ``INFRA_ERROR`` otherwise.
+        """
+        pool = _active_executor()
+        if not grading_slots.try_acquire():
+            raise _QueueFullError
+        try:
+            staged, sub_dir = prepare_submission(task, sub_input, active_settings, storage)
+        except BaseException:
+            grading_slots.release()
+            raise
+        if sub_dir is None:
+            grading_slots.release()
+            return staged
+        failed = _enqueue_grading(
+            pool,
+            staged,
+            task,
+            sub_dir,
+            active_settings,
+            storage,
+            on_done=grading_slots.release,
+        )
+        return failed or staged
+
     @fastapi_app.get("/", response_class=HTMLResponse)
     def index(request: Request) -> HTMLResponse:
         try:
@@ -344,8 +416,8 @@ def create_app(
         )
 
     @fastapi_app.post("/tasks/{task_id}/submit")
-    async def submit_html(request: Request, task_id: str) -> RedirectResponse:
-        pool = _active_executor()
+    async def submit_html(request: Request, task_id: str) -> Response:
+        _active_executor()
         task = _load_task_or_404(task_id, active_settings)
         invalid_reason: str | None = None
         sub_input: SubmissionInput | None = None
@@ -391,18 +463,16 @@ def create_app(
                 storage,
             )
         else:
-            result, sub_dir = await run_in_threadpool(
-                prepare_submission, task, sub_input, active_settings, storage
-            )
-            if sub_dir is not None:
-                await run_in_threadpool(
-                    _enqueue_grading,
-                    pool,
-                    result,
-                    task,
-                    sub_dir,
-                    active_settings,
-                    storage,
+            try:
+                result = await run_in_threadpool(_stage_and_enqueue, task, sub_input)
+            except _QueueFullError:
+                return HTMLResponse(
+                    "<!doctype html><html lang=\"uk\"><meta charset=\"utf-8\">"
+                    "<title>Черга переповнена — PyGrader</title>"
+                    f"<p>{QUEUE_FULL_MESSAGE}</p>"
+                    f"<p><a href=\"/tasks/{task.id}\">Повернутися до задачі</a></p></html>",
+                    status_code=503,
+                    headers={"Retry-After": str(QUEUE_FULL_RETRY_AFTER_S)},
                 )
 
         return RedirectResponse(url=f"/submissions/{result.submission_id}", status_code=303)
@@ -496,7 +566,7 @@ def create_app(
 
     @fastapi_app.post("/api/v1/tasks/{task_id}/submissions", status_code=202)
     def api_submit(task_id: str, payload: ApiSubmissionRequest) -> JSONResponse:
-        pool = _active_executor()
+        _active_executor()
         task = _load_task_or_404(task_id, active_settings)
         clean_student, field_error = _validate_submission_fields(
             payload.student_name, payload.code_text or "", has_file=False
@@ -538,27 +608,20 @@ def create_app(
                 file_bytes=file_bytes,
             )
 
-        result, sub_dir = prepare_submission(task, sub_input, active_settings, storage)
-        if sub_dir is None:
-            if result.status == "INVALID_SUBMISSION":
-                raise HTTPException(status_code=422, detail=result.error_reason)
+        try:
+            result = _stage_and_enqueue(task, sub_input)
+        except _QueueFullError as exc:
+            raise HTTPException(
+                status_code=503,
+                detail=QUEUE_FULL_MESSAGE,
+                headers={"Retry-After": str(QUEUE_FULL_RETRY_AFTER_S)},
+            ) from exc
+        if result.status == "INVALID_SUBMISSION":
+            raise HTTPException(status_code=422, detail=result.error_reason)
+        if result.status != "PENDING":
             raise HTTPException(
                 status_code=500,
-                detail=result.error_reason or "Failed to stage submission",
-            )
-
-        enqueue_failed = _enqueue_grading(
-            pool,
-            result,
-            task,
-            sub_dir,
-            active_settings,
-            storage,
-        )
-        if enqueue_failed is not None:
-            raise HTTPException(
-                status_code=500,
-                detail=enqueue_failed.error_reason or "Failed to enqueue grading task",
+                detail=result.error_reason or "Failed to stage or enqueue submission",
             )
         return JSONResponse(
             status_code=202,

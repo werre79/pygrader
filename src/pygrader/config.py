@@ -38,6 +38,8 @@ class Settings:
     ruff_bin: str | None = None
     docker_bin: str = "docker"
     max_workers: int = 2
+    # Upper bound on submissions queued or running in the web worker pool (excess → HTTP 503).
+    max_queued_submissions: int = 20
 
 
 def get_settings() -> Settings:

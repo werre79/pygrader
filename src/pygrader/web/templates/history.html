@@ -52,7 +52,7 @@
         <td>{{ titles.get(sub.task_id, sub.task_id) }}</td>
         <td>{{ st.pill(sub.status) }}</td>
         <td class="num">{% if sub.score is not none %}{{ "%.2f"|format(sub.score) }}{% else %}—{% endif %}</td>
-        <td class="nowrap muted">{{ sub.created_at[:16] | replace("T", " ") }}</td>
+        <td class="nowrap muted">{{ sub.created_at | local_time }}</td>
       </tr>
       {% endfor %}
     </tbody>

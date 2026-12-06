@@ -841,13 +841,14 @@ def run_sandboxed_pytest(
     def elapsed_ms() -> int:
         return max(0, round((time.monotonic() - started) * 1000))
 
-    # Container runs as SANDBOX_UID (not the host user) on a --read-only rootfs, so report_dir needs 0o777.
     tmp_path = Path(tempfile.mkdtemp(prefix="pygrader_run_"))
     try:
         staging_dir = tmp_path / "tests"
         report_dir = tmp_path / "report"
         report_dir.mkdir(parents=True, exist_ok=True)
-        os.chmod(tmp_path, 0o755)
+        # mkdtemp leaves tmp_path at 0o700: Docker bind-mounts the subdirectories directly, so
+        # the container never traverses it, while other host users cannot read staged hidden
+        # tests or plant a junit.xml. Only the mounted report_dir must be writable by SANDBOX_UID.
         os.chmod(report_dir, 0o777)
 
         try:

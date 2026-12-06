@@ -139,7 +139,8 @@ class SubmissionStorage:
         params.extend([safe_limit, safe_offset])
         query = (
             f"SELECT report_json FROM submissions {where_sql} "
-            "ORDER BY created_at DESC, rowid DESC LIMIT ? OFFSET ?"
+            # julianday() compares instants, so legacy local-offset rows sort correctly with UTC ones.
+            "ORDER BY julianday(created_at) DESC, rowid DESC LIMIT ? OFFSET ?"
         )
         with contextlib.closing(self._connect()) as conn, conn:
             rows = conn.execute(query, params).fetchall()
