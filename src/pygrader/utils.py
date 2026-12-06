@@ -5,6 +5,8 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import time
+from collections.abc import Callable
 from pathlib import Path, PurePosixPath
 
 SAFE_TASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
@@ -77,3 +79,13 @@ def cleanup_tree(path: Path, *, fallback_ignore_errors: bool = True, retries: in
             return
     if fallback_ignore_errors and path.exists():
         shutil.rmtree(path, ignore_errors=True)
+
+
+def start_stopwatch(clock: Callable[[], float] = time.monotonic) -> Callable[[], int]:
+    """Start timing now; the returned function gives whole elapsed milliseconds (never < 0)."""
+    started = clock()
+
+    def elapsed_ms() -> int:
+        return max(0, round((clock() - started) * 1000))
+
+    return elapsed_ms
