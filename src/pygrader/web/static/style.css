@@ -195,3 +195,16 @@ p { margin: 0 0 1rem; }
 @media (prefers-reduced-motion: reduce) {
   * { transition: none !important; animation: none !important; }
 }
+
+/* Teacher area */
+.admin-head { display: flex; align-items: center; justify-content: space-between; gap: 1rem; }
+.inline-form { display: inline; margin: 0; }
+.link-btn { background: none; border: 0; padding: 0; color: var(--accent); font: inherit; cursor: pointer; text-decoration: underline; }
+.admin-table { width: 100%; border-collapse: collapse; background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); }
+.admin-table th, .admin-table td { text-align: left; padding: 0.75rem 1rem; vertical-align: top; border-top: 1px solid var(--line); }
+.admin-actions { display: flex; flex-direction: column; gap: 0.35rem; }
+.field input[type="password"], .field input[type="number"] { width: 100%; font: inherit; padding: 0.5rem 0.75rem; border: 1px solid var(--line); border-radius: var(--radius); }
+.field-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr)); gap: 1rem; }
+.hint { color: var(--muted); font-size: 0.875rem; margin: 0.35rem 0 0; }
+.errors { margin: 0; padding-left: 1.25rem; }
+.file-src { max-height: 20rem; overflow: auto; background: var(--bg, #f6f6f6); padding: 0.75rem; border: 1px solid var(--line); border-radius: var(--radius); font-size: 0.85rem; }
