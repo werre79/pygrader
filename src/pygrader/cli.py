@@ -79,11 +79,14 @@ def _write_json_out(path_str: str | None, payload: str) -> None:
     out_path.write_text(payload, encoding="utf-8")
 
 
+def _missing_file_error(file_path: Path) -> str | None:
+    return None if file_path.is_file() else f"Submission file not found: {file_path}"
+
+
 def _load_checked_submission(
     file_path: Path, student_name: str
 ) -> tuple[grader.SubmissionInput | None, str | None]:
-    if not file_path.exists() or not file_path.is_file():
-        return None, f"Submission file not found: {file_path}"
+    """Read an existing submission file, refusing oversized ones before reading them."""
     # Check file size via stat() before reading bytes so huge local files never exhaust RAM.
     file_size = file_path.stat().st_size
     if file_size > grader.MAX_SUBMISSION_BYTES:
@@ -238,8 +241,9 @@ def _cmd_list_tasks(settings: Settings) -> int:
 
 def _cmd_check(args: argparse.Namespace, settings: Settings) -> int:
     file_path = Path(args.path)
-    if not file_path.exists() or not file_path.is_file():
-        print(f"Submission file not found: {file_path}", file=sys.stderr)
+    missing = _missing_file_error(file_path)
+    if missing is not None:
+        print(missing, file=sys.stderr)
         return 2
 
     try:
@@ -274,7 +278,10 @@ def _cmd_check(args: argparse.Namespace, settings: Settings) -> int:
 
 def _cmd_benchmark(args: argparse.Namespace, settings: Settings) -> int:
     file_path = Path(args.path)
-    submission_input, pre_err = _load_checked_submission(file_path, args.student)
+    pre_err = _missing_file_error(file_path)
+    submission_input = None
+    if pre_err is None:
+        submission_input, pre_err = _load_checked_submission(file_path, args.student)
     if pre_err is not None or submission_input is None:
         print(f"Error: {pre_err}", file=sys.stderr)
         return 2

@@ -12,7 +12,7 @@ from collections.abc import AsyncIterator
 from concurrent.futures import Executor, ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import cast
+from typing import cast, get_args
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
@@ -28,9 +28,9 @@ from pygrader.grader import (
     MAX_STUDENT_NAME_LENGTH,
     MAX_SUBMISSION_BYTES,
     SubmissionInput,
-    _write_results_json,
     execute_grading,
     prepare_submission,
+    record_infra_error,
     record_invalid_submission,
     validate_student_name,
 )
@@ -42,7 +42,7 @@ from pygrader.sandbox import (
 )
 from pygrader.storage import SubmissionStorage
 from pygrader.tasks import InfraConfigError, TaskNotFoundError, list_tasks, load_task
-from pygrader.utils import cleanup_tree, sanitize_utf8_text
+from pygrader.utils import cleanup_tree
 
 MAX_HTTP_BODY_BYTES = 3 * 1024 * 1024
 MAX_CODE_TEXT_BYTES = 512 * 1024
@@ -55,20 +55,7 @@ _WEB_DIR = Path(__file__).resolve().parent
 _TEMPLATES_DIR = _WEB_DIR / "templates"
 _STATIC_DIR = _WEB_DIR / "static"
 
-ALL_STATUSES: tuple[SubmissionStatus, ...] = (
-    "PENDING",
-    "RUNNING",
-    "PASSED",
-    "PARTIAL",
-    "FAILED",
-    "SYNTAX_ERROR",
-    "POLICY_VIOLATION",
-    "TIMEOUT",
-    "OOM_KILLED",
-    "SANDBOX_ERROR",
-    "INVALID_SUBMISSION",
-    "INFRA_ERROR",
-)
+ALL_STATUSES: tuple[SubmissionStatus, ...] = get_args(SubmissionStatus)
 
 
 class MaxBodySizeMiddleware:
@@ -222,18 +209,37 @@ async def _read_upload_bounded(upload: StarletteUploadFile, max_bytes: int) -> b
     return b"".join(chunks)
 
 
+def _validate_submission_fields(
+    student_name: str, code_text: str, *, has_file: bool
+) -> tuple[str, str | None]:
+    """Shared HTML/API checks: student name, pasted-code encoding and size, code-vs-file choice."""
+    clean_student, name_error = validate_student_name(student_name)
+    if name_error is not None:
+        return clean_student, name_error
+    try:
+        raw_code = code_text.encode("utf-8")
+    except UnicodeEncodeError:
+        return clean_student, "Submitted code text must be valid UTF-8"
+    if len(raw_code) > MAX_CODE_TEXT_BYTES:
+        return clean_student, f"Submitted code text exceeds {MAX_CODE_TEXT_BYTES} bytes limit"
+    if has_file and code_text.lstrip("\ufeff").strip():
+        return clean_student, "Provide either pasted code or an uploaded file, not both"
+    return clean_student, None
+
+
 def _enqueue_grading(
     executor: Executor,
-    submission_id: str,
+    pending: GradingResult,
     task: TaskSpec,
     submission_dir: Path,
     settings: Settings,
     storage: SubmissionStorage,
 ) -> GradingResult | None:
+    """Queue grading; on dispatch failure mark the persisted row ``INFRA_ERROR`` and return it."""
     try:
         executor.submit(
             execute_grading,
-            submission_id,
+            pending.submission_id,
             task,
             submission_dir,
             settings,
@@ -242,32 +248,7 @@ def _enqueue_grading(
         )
     except Exception as exc:  # noqa: BLE001 — guarantee failed queue dispatch leaves no orphan PENDING row
         cleanup_tree(submission_dir)
-        existing = storage.get_submission(submission_id)
-        err_msg = sanitize_utf8_text(f"Failed to enqueue grading task: {exc}")[:500]
-        if existing is not None:
-            failed = existing.model_copy(
-                update={
-                    "status": "INFRA_ERROR",
-                    "score": None,
-                    "breakdown": None,
-                    "error_reason": err_msg,
-                }
-            )
-            storage.update_result(failed)
-            _write_results_json(settings.runs_dir / submission_id, failed)
-            return failed
-        return GradingResult(
-            submission_id=submission_id,
-            task_id=task.id,
-            student_name="unknown",
-            filename=task.entry_file,
-            created_at="",
-            duration_ms=0,
-            status="INFRA_ERROR",
-            error_reason=err_msg,
-            score=None,
-            max_score=round(task.weights.total, 2),
-        )
+        return record_infra_error(pending, f"Failed to enqueue grading task: {exc}", settings, storage)
     return None
 
 
@@ -377,26 +358,12 @@ def create_app(
             code_text = raw_code if isinstance(raw_code, str) else ""
             upload = raw_file if isinstance(raw_file, StarletteUploadFile) else None
 
-            clean_student, name_error = validate_student_name(student_name)
             has_file = upload is not None and bool(upload.filename)
             upload_name = upload.filename if has_file and upload is not None else None
-            has_code = bool(code_text.lstrip("\ufeff").strip())
-            code_encode_error: str | None = None
-            raw_code_bytes = b""
-            try:
-                raw_code_bytes = code_text.encode("utf-8")
-            except UnicodeEncodeError:
-                code_encode_error = "Submitted code text must be valid UTF-8"
-
-            if name_error is not None:
-                invalid_reason = name_error
-            elif code_encode_error is not None:
-                invalid_reason = code_encode_error
-            elif len(raw_code_bytes) > MAX_CODE_TEXT_BYTES:
-                invalid_reason = f"Submitted code text exceeds {MAX_CODE_TEXT_BYTES} bytes limit"
-            elif has_file and has_code:
-                invalid_reason = "Provide either pasted code or an uploaded file, not both"
-            elif has_file and upload is not None:
+            clean_student, invalid_reason = _validate_submission_fields(
+                student_name, code_text, has_file=has_file
+            )
+            if invalid_reason is None and has_file and upload is not None:
                 file_bytes = await _read_upload_bounded(upload, MAX_SUBMISSION_BYTES)
                 if file_bytes is None:
                     invalid_reason = (
@@ -408,7 +375,7 @@ def create_app(
                         file_name=upload.filename,
                         file_bytes=file_bytes,
                     )
-            else:
+            elif invalid_reason is None:
                 sub_input = SubmissionInput(student_name=clean_student, code_text=code_text)
 
         # Disk I/O, zip extraction and SQLite (busy_timeout up to 5 s) must not block the event loop.
@@ -431,7 +398,7 @@ def create_app(
                 await run_in_threadpool(
                     _enqueue_grading,
                     pool,
-                    result.submission_id,
+                    result,
                     task,
                     sub_dir,
                     active_settings,
@@ -531,9 +498,11 @@ def create_app(
     def api_submit(task_id: str, payload: ApiSubmissionRequest) -> JSONResponse:
         pool = _active_executor()
         task = _load_task_or_404(task_id, active_settings)
-        clean_student, name_error = validate_student_name(payload.student_name)
-        if name_error is not None:
-            raise HTTPException(status_code=422, detail=name_error)
+        clean_student, field_error = _validate_submission_fields(
+            payload.student_name, payload.code_text or "", has_file=False
+        )
+        if field_error is not None:
+            raise HTTPException(status_code=422, detail=field_error)
 
         has_code = payload.code_text is not None
         has_file = payload.file_base64 is not None
@@ -546,17 +515,6 @@ def create_app(
         if payload.code_text is not None:
             if not payload.code_text.lstrip("\ufeff").strip():
                 raise HTTPException(status_code=422, detail="Submitted code text is empty")
-            try:
-                encoded_code = payload.code_text.encode("utf-8")
-            except UnicodeEncodeError as exc:
-                raise HTTPException(
-                    status_code=422, detail="Submitted code text must be valid UTF-8"
-                ) from exc
-            if len(encoded_code) > MAX_CODE_TEXT_BYTES:
-                raise HTTPException(
-                    status_code=422,
-                    detail=f"Submitted code text exceeds {MAX_CODE_TEXT_BYTES} bytes limit",
-                )
             sub_input = SubmissionInput(student_name=clean_student, code_text=payload.code_text)
         else:
             assert payload.file_base64 is not None
@@ -591,7 +549,7 @@ def create_app(
 
         enqueue_failed = _enqueue_grading(
             pool,
-            result.submission_id,
+            result,
             task,
             sub_dir,
             active_settings,

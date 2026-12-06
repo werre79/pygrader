@@ -721,3 +721,49 @@ def test_infra_error_reasons_strip_host_paths(
 
     monkeypatch.setattr(grader, "ingest_submission", staging_fails)
     assert_clean(grader.grade_submission("task_01_grade_stats", submit, settings))
+
+
+def test_record_infra_error_updates_pending_row_and_results_json(tmp_path: Path) -> None:
+    from pygrader import grader
+
+    settings = _make_settings(tmp_path)
+    storage = SubmissionStorage(settings.db_path)
+    storage.init_db()
+    task = grader.load_task("task_01_grade_stats", settings.tasks_dir)
+    pending, sub_dir = grader.prepare_submission(
+        task,
+        grader.SubmissionInput(student_name="Q", code_text=_valid_solution_code()),
+        settings,
+        storage,
+    )
+    assert pending.status == "PENDING" and sub_dir is not None
+
+    failed = grader.record_infra_error(
+        pending, f"Failed to enqueue grading task: queue at {settings.runs_dir}", settings, storage
+    )
+    assert failed.status == "INFRA_ERROR"
+    assert failed.score is None and failed.breakdown is None
+    assert (failed.student_name, failed.created_at) == (pending.student_name, pending.created_at)
+    assert str(settings.runs_dir) not in (failed.error_reason or "")
+    stored = storage.get_submission(pending.submission_id)
+    assert stored is not None and stored.status == "INFRA_ERROR"
+    on_disk = json.loads(
+        (settings.runs_dir / pending.submission_id / "results.json").read_text(encoding="utf-8")
+    )
+    assert on_disk["status"] == "INFRA_ERROR"
+
+
+def test_cli_missing_submission_file_exits_2_without_recording(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from pygrader import cli
+
+    _make_settings(tmp_path)
+    monkeypatch.setenv("PYGRADER_BASE_DIR", str(tmp_path))
+    missing = tmp_path / "nope.py"
+
+    assert cli.main(["check", "task_01_grade_stats", str(missing)]) == 2
+    assert cli.main(["benchmark", "task_01_grade_stats", str(missing), "--runs", "1"]) == 2
+    err = capsys.readouterr().err
+    assert err.count("Submission file not found") == 2
+    assert not (tmp_path / "data" / "pygrader.db").exists()
