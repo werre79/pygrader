@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import statistics
 import subprocess
 import sys
@@ -67,6 +68,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve = sub.add_parser("serve", help="Start FastAPI web UI and API server")
     p_serve.add_argument("--host", default="127.0.0.1")
     p_serve.add_argument("--port", type=_port_int, default=8000)
+    p_serve.add_argument(
+        "--workers",
+        type=_positive_int,
+        default=None,
+        help="Parallel grading workers (sets PYGRADER_MAX_WORKERS; default 2)",
+    )
 
     return parser
 
@@ -383,12 +390,15 @@ def _cmd_benchmark(args: argparse.Namespace, settings: Settings) -> int:
 def _cmd_serve(args: argparse.Namespace) -> int:
     import uvicorn
 
+    if args.workers is not None:
+        # The ASGI app builds its Settings on import, so pass the value through the env.
+        os.environ["PYGRADER_MAX_WORKERS"] = str(args.workers)
     uvicorn.run("pygrader.web.app:app", host=args.host, port=args.port)
     return 0
 
 
 def main(argv: list[str] | None = None) -> int:
-    """CLI entry point for ``python -m pygrader``."""
+    """CLI entry point for ``python -m pygrader`` and the ``pygrader`` console script."""
     parser = build_parser()
     args = parser.parse_args(argv)
     settings = get_settings()

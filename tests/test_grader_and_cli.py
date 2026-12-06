@@ -795,3 +795,24 @@ def test_terminal_result_is_reinserted_when_row_vanished_mid_run(tmp_path: Path)
     assert stored.created_at == pending.created_at
     assert failed.status == "INFRA_ERROR"
     assert (settings.runs_dir / pending.submission_id / "results.json").is_file()
+
+
+def test_cli_serve_workers_flag_reaches_web_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+    import os
+
+    import uvicorn
+
+    from pygrader import cli
+    from pygrader.config import get_settings
+
+    seen: dict[str, object] = {}
+
+    def fake_run(app_path: str, **kwargs: object) -> None:
+        seen.update(kwargs, app=app_path, max_workers=get_settings().max_workers)
+
+    monkeypatch.delenv("PYGRADER_MAX_WORKERS", raising=False)
+    monkeypatch.setattr(uvicorn, "run", fake_run)
+    monkeypatch.setattr(os, "environ", dict(os.environ))  # keep the flag's env write local
+    assert cli.main(["serve", "--port", "8123", "--workers", "3"]) == 0
+    assert seen["app"] == "pygrader.web.app:app"
+    assert (seen["port"], seen["max_workers"]) == (8123, 3)
