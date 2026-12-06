@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import re
 import tempfile
-import time
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -26,7 +25,12 @@ from pygrader.sandbox import run_sandboxed_pytest
 from pygrader.static_analysis import InfraToolError, analyze_submission
 from pygrader.storage import SubmissionNotFoundError, SubmissionStorage
 from pygrader.tasks import InfraConfigError, load_task
-from pygrader.utils import cleanup_tree, sanitize_display_filename, sanitize_utf8_text
+from pygrader.utils import (
+    cleanup_tree,
+    sanitize_display_filename,
+    sanitize_utf8_text,
+    start_stopwatch,
+)
 
 MAX_STUDENT_NAME_LENGTH = 120
 MAX_ERROR_REASON_LENGTH = 500
@@ -247,10 +251,7 @@ def prepare_submission(
     storage: SubmissionStorage,
 ) -> tuple[GradingResult, Path | None]:
     """Run Phase 1 ingestion and persist either ``PENDING`` or ``INVALID_SUBMISSION``."""
-    started = time.monotonic()
-
-    def elapsed_ms() -> int:
-        return max(0, round((time.monotonic() - started) * 1000))
+    elapsed_ms = start_stopwatch()
 
     clean_student, name_error = validate_student_name(submission.student_name)
     if name_error is not None:
@@ -496,10 +497,7 @@ def execute_grading(
     owner: str = "cli",
 ) -> GradingResult:
     """Execute Phases 2–4 for a staged submission and guarantee terminal DB state."""
-    started = time.monotonic()
-
-    def elapsed_ms() -> int:
-        return max(0, round((time.monotonic() - started) * 1000))
+    elapsed_ms = start_stopwatch()
 
     existing = storage.get_submission(submission_id)
     row_existed = existing is not None

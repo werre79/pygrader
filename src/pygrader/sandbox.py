@@ -21,7 +21,7 @@ from pygrader.models import (
     VisibleSuiteResult,
 )
 from pygrader.suite_discovery import stage_tests_with_canary
-from pygrader.utils import cleanup_tree
+from pygrader.utils import cleanup_tree, start_stopwatch
 
 MAX_STREAM_BYTES = 64 * 1024
 # The task wall-clock limit starts when Docker reports the container as started,
@@ -525,10 +525,7 @@ def run_sandboxed_pytest(
     docker_bin: str = "docker",
 ) -> tuple[VisibleSuiteResult | HiddenSuiteResult, str | None]:
     """Execute one pytest suite inside a hardened non-networked Docker container."""
-    started = time.monotonic()
-
-    def elapsed_ms() -> int:
-        return max(0, round((time.monotonic() - started) * 1000))
+    elapsed_ms = start_stopwatch(clock=time.monotonic)
 
     tmp_path = Path(tempfile.mkdtemp(prefix="pygrader_run_"))
     try:
