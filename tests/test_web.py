@@ -10,7 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
-import httpx
+import httpx2
 import pytest
 from fastapi.testclient import TestClient
 
@@ -404,14 +404,14 @@ async def test_max_body_size_middleware_rejects_streamed_body_without_content_le
     monkeypatch.setattr("pygrader.web.app.cleanup_orphan_containers", lambda *_a, **_kw: 0)
     app = create_app(settings=settings, executor=_DeferredExecutor())
 
-    # Wrap via ASGI directly using httpx AsyncClient without a Content-Length header
+    # Wrap via ASGI directly using httpx2 AsyncClient without a Content-Length header
     async def chunk_stream() -> Any:
         chunk = b"x" * (512 * 1024)
         for _ in range(7):  # 3.5 MB > 3 MB
             yield chunk
 
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(transport=transport, base_url="http://testserver") as client:
         resp = await client.post(
             "/tasks/task_01_grade_stats/submit",
             content=chunk_stream(),
@@ -431,7 +431,7 @@ async def test_max_body_size_middleware_rejects_streamed_body_without_content_le
             yield chunk
         yield b"\r\n--b1--\r\n"
 
-    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+    async with httpx2.AsyncClient(transport=transport, base_url="http://testserver") as client:
         mp_resp = await client.post(
             "/tasks/task_01_grade_stats/submit",
             content=multipart_stream(),
