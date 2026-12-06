@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 
+import pygrader.sandbox as sandbox_mod
 from pygrader.config import Settings, resolve_ruff_bin
 from pygrader.grader import SubmissionInput, grade_submission
 from pygrader.models import HiddenSuiteResult, VisibleSuiteResult
@@ -686,9 +687,13 @@ def test_6a_dos_infinite_loop_timeout(fast_timeout_settings: Settings) -> None:
         fast_timeout_settings,
     )
     elapsed = time.monotonic() - started
-    assert elapsed < 7.0
     assert res.status == "TIMEOUT"
     assert res.score == 0.0
+    # The 3 s limit (+ margin) is counted from container start, so the upper bound only needs
+    # slack for Docker start/teardown and Ruff on a slow host; it still proves the loop was killed.
+    limit_s = 3 + sandbox_mod.TIMEOUT_MARGIN_S
+    assert elapsed < limit_s + 7.0
+    assert res.visible_suite is not None and res.visible_suite.duration_ms >= 3000
     assert _active_pygrader_containers() == []
 
 
