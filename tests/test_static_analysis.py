@@ -201,3 +201,23 @@ def test_check_syntax_rejects_symlink_and_ruff_caps_huge_outputs_preserving_pena
     assert any(issue.code == "S307" for issue in issues)
     # 130 * 2 E702 + 1 S307 = 261 findings -> sum of penalties stays exact
     assert sum(issue.penalty for issue in issues) == pytest.approx(261 * 1.5)
+
+
+def test_ruff_policy_is_not_a_security_boundary_dynamic_bypasses_go_undetected(tmp_path):
+    """Characterizes the documented limit: banned APIs reached dynamically pass Ruff unflagged."""
+    (tmp_path / "solution.py").write_text(
+        "import importlib\n"
+        "\n"
+        'proc = __import__("subprocess")\n'
+        'sock = importlib.import_module("socket")\n'
+        'ev = getattr(__builtins__, "ev" + "al")\n',
+        encoding="utf-8",
+    )
+    codes = {issue.code for issue in run_ruff(tmp_path, RuffRulesConfig())}
+    assert not codes & {"TID251", "S102", "S307"}
+
+    (tmp_path / "solution.py").write_text(
+        "import subprocess\n\nx = eval('1')\nprint(subprocess)\n", encoding="utf-8"
+    )
+    direct = {issue.code for issue in run_ruff(tmp_path, RuffRulesConfig())}
+    assert {"TID251", "S307"} <= direct
