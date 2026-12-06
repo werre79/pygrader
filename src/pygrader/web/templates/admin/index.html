@@ -1,0 +1,47 @@
+{% extends "base.html" %}
+{% block title %}Задачі викладача — PyGrader{% endblock %}
+{% block content %}
+<div class="admin-head">
+  <h1>Задачі викладача</h1>
+  {% include "admin/_logout.html" %}
+</div>
+<p><a class="btn btn-primary" href="/admin/tasks/new">Нова задача</a></p>
+
+{% for error in errors %}
+<div class="notice notice-bad" role="alert"><strong>Задачу не завантажено:</strong> {{ error }}</div>
+{% endfor %}
+
+<table class="admin-table">
+  <thead>
+    <tr><th scope="col">Задача</th><th scope="col">Стан</th><th scope="col">Дії</th></tr>
+  </thead>
+  <tbody>
+  {% for row in rows %}
+    <tr>
+      <td><strong>{{ row.title }}</strong><br><code>{{ row.task_id }}</code></td>
+      <td>
+        {% if row.source == "builtin" %}
+          <span class="pill pill-wait">вбудована</span>
+        {% else %}
+          {% if row.meta.published_version %}<span class="pill pill-ok">опублікована v{{ row.meta.published_version }}</span>{% else %}<span class="pill pill-warn">не опублікована</span>{% endif %}
+          {% if row.meta.latest_version != row.meta.published_version %}<span class="pill pill-wait">чернетка v{{ row.meta.latest_version }}</span>{% endif %}
+          {% if row.meta.hidden %}<span class="pill pill-bad">прихована</span>{% endif %}
+        {% endif %}
+      </td>
+      <td class="admin-actions">
+        {% if row.source == "builtin" %}
+          <a href="/admin/tasks/new?copy_from={{ row.task_id }}">Створити копію</a>
+        {% else %}
+          <a href="/admin/tasks/{{ row.task_id }}/versions/{{ row.meta.latest_version }}">Остання версія</a>
+          <a href="/admin/tasks/{{ row.task_id }}/edit">Редагувати</a>
+          <form method="post" action="/admin/tasks/{{ row.task_id }}/{{ 'unhide' if row.meta.hidden else 'hide' }}" class="inline-form">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <button class="link-btn" type="submit">{{ "Показати студентам" if row.meta.hidden else "Приховати" }}</button>
+          </form>
+        {% endif %}
+      </td>
+    </tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% endblock %}

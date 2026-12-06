@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+{% block title %}Вхід для викладача — PyGrader{% endblock %}
+{% block content %}
+<h1>Вхід для викладача</h1>
+{% if error %}<div class="notice notice-bad" role="alert">{{ error }}</div>{% endif %}
+<form class="submit" method="post" action="/admin/login">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+  <input type="hidden" name="next" value="{{ next }}">
+  <div class="field">
+    <label for="password">Пароль</label>
+    <input id="password" name="password" type="password" required autocomplete="current-password" autofocus>
+  </div>
+  <button class="btn btn-primary" type="submit">Увійти</button>
+</form>
+{% endblock %}

@@ -13,6 +13,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import cast, get_args
+from urllib.parse import quote
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
@@ -21,6 +22,7 @@ from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile as StarletteUploadFile
+from starlette.middleware.sessions import SessionMiddleware
 
 from pygrader.config import Settings, get_settings
 from pygrader.grader import (
@@ -43,6 +45,14 @@ from pygrader.storage import SubmissionStorage
 from pygrader.task_store import ResolvedTask, TaskStore
 from pygrader.tasks import InfraConfigError, TaskNotFoundError
 from pygrader.utils import cleanup_tree
+from pygrader.web.admin import (
+    SESSION_COOKIE,
+    AdminDisabled,
+    CsrfFailed,
+    LoginRequired,
+    build_admin_router,
+    load_or_create_secret,
+)
 from pygrader.web.middleware import MAX_HTTP_BODY_BYTES, MaxBodySizeMiddleware
 
 MAX_CODE_TEXT_BYTES = 512 * 1024
@@ -249,6 +259,35 @@ def create_app(
         lifespan=lifespan,
     )
     fastapi_app.add_middleware(MaxBodySizeMiddleware, max_bytes=MAX_HTTP_BODY_BYTES)
+    if active_settings.admin_password is not None:
+        fastapi_app.add_middleware(
+            SessionMiddleware,
+            secret_key=load_or_create_secret(active_settings),
+            session_cookie=SESSION_COOKIE,
+            same_site="lax",
+            https_only=False,
+        )
+    fastapi_app.include_router(build_admin_router(templates))
+
+    @fastapi_app.exception_handler(AdminDisabled)
+    def _admin_disabled(request: Request, _exc: AdminDisabled) -> HTMLResponse:
+        return templates.TemplateResponse(
+            request=request, name="admin/disabled.html", context={"active_nav": "admin"}, status_code=404
+        )
+
+    @fastapi_app.exception_handler(LoginRequired)
+    def _login_required(_request: Request, exc: LoginRequired) -> RedirectResponse:
+        return RedirectResponse(f"/admin/login?next={quote(exc.next_path)}", status_code=303)
+
+    @fastapi_app.exception_handler(CsrfFailed)
+    def _csrf_failed(_request: Request, _exc: CsrfFailed) -> HTMLResponse:
+        return HTMLResponse(
+            "<!doctype html><html lang=\"uk\"><meta charset=\"utf-8\"><title>403</title>"
+            "<p>Форму відхилено: застарілий або відсутній токен безпеки. "
+            "Оновіть сторінку й спробуйте ще раз.</p></html>",
+            status_code=403,
+        )
+
     fastapi_app.mount("/static", StaticFiles(directory=str(_STATIC_DIR)), name="static")
     fastapi_app.state.settings = active_settings
     fastapi_app.state.storage = storage
