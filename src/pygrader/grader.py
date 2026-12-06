@@ -24,7 +24,8 @@ from pygrader.models import (
 from pygrader.sandbox import run_sandboxed_pytest
 from pygrader.static_analysis import InfraToolError, analyze_submission
 from pygrader.storage import SubmissionNotFoundError, SubmissionStorage
-from pygrader.tasks import InfraConfigError, load_task
+from pygrader.task_store import TaskStore
+from pygrader.tasks import InfraConfigError
 from pygrader.utils import (
     cleanup_tree,
     sanitize_display_filename,
@@ -591,8 +592,11 @@ def grade_submission(
     """Synchronously ingest, analyze, test, and persist a single submission."""
     active_storage = storage if storage is not None else SubmissionStorage(settings.db_path)
     active_storage.init_db()
-    task = load_task(task_id, settings.tasks_dir)
-    pending, submission_dir = prepare_submission(task, submission, settings, active_storage)
+    resolved = TaskStore.from_settings(settings).resolve_published(task_id)
+    task = resolved.spec
+    pending, submission_dir = prepare_submission(
+        task, submission, settings, active_storage, task_version=resolved.version
+    )
     if submission_dir is None:
         return pending
     return execute_grading(
@@ -602,4 +606,5 @@ def grade_submission(
         settings,
         active_storage,
         owner="cli",
+        tests_root=resolved.root,
     )

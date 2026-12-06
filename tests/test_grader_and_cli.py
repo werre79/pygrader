@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from pygrader import tasks as tasks_mod
 from pygrader.config import Settings, resolve_ruff_bin
 from pygrader.models import (
     HiddenSuiteResult,
@@ -729,7 +730,7 @@ def test_record_infra_error_updates_pending_row_and_results_json(tmp_path: Path)
     settings = _make_settings(tmp_path)
     storage = SubmissionStorage(settings.db_path)
     storage.init_db()
-    task = grader.load_task("task_01_grade_stats", settings.tasks_dir)
+    task = tasks_mod.load_task("task_01_grade_stats", settings.tasks_dir)
     pending, sub_dir = grader.prepare_submission(
         task,
         grader.SubmissionInput(student_name="Q", code_text=_valid_solution_code()),
@@ -777,7 +778,7 @@ def test_terminal_result_is_reinserted_when_row_vanished_mid_run(tmp_path: Path)
     settings = _make_settings(tmp_path)
     storage = SubmissionStorage(settings.db_path)
     storage.init_db()
-    task = grader.load_task("task_01_grade_stats", settings.tasks_dir)
+    task = tasks_mod.load_task("task_01_grade_stats", settings.tasks_dir)
     pending, sub_dir = grader.prepare_submission(
         task,
         grader.SubmissionInput(student_name="Gone", code_text=_valid_solution_code()),
@@ -901,3 +902,27 @@ def test_execute_grading_uses_given_tests_root(
     )
 
     assert seen == [version_root / "tests_visible", version_root / "tests_hidden"]
+
+
+def test_cli_list_tasks_includes_published_web_task(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from pygrader import cli
+    from pygrader.task_store import TaskStore
+
+    settings = _make_settings(tmp_path)
+    store = TaskStore.from_settings(settings)
+    store.create_version(
+        "demo_sum",
+        TaskSpec(id="demo_sum", title="Сума", description="d", entry_file="solution.py"),
+        visible={"test_v.py": b"def test_a():\n    assert True\n"},
+        hidden={"test_h.py": b"def test_b():\n    assert True\n"},
+        reference=("solution.py", b"x = 1\n"),
+        base_version=None,
+    )
+    store.publish("demo_sum", 1)
+    monkeypatch.setattr(cli, "get_settings", lambda: settings)
+
+    assert cli.main(["list-tasks"]) == 0
+    out = capsys.readouterr().out
+    assert "demo_sum" in out and "task_01_grade_stats" in out

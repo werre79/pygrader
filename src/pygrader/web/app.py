@@ -40,7 +40,8 @@ from pygrader.sandbox import (
     cleanup_orphan_containers,
 )
 from pygrader.storage import SubmissionStorage
-from pygrader.tasks import InfraConfigError, TaskNotFoundError, list_tasks, load_task
+from pygrader.task_store import ResolvedTask, TaskStore
+from pygrader.tasks import InfraConfigError, TaskNotFoundError
 from pygrader.utils import cleanup_tree
 from pygrader.web.middleware import MAX_HTTP_BODY_BYTES, MaxBodySizeMiddleware
 
@@ -132,9 +133,10 @@ def _validate_uuid(submission_id: str) -> str:
     return str(parsed)
 
 
-def _load_task_or_404(task_id: str, settings: Settings) -> TaskSpec:
+def _load_task_or_404(task_id: str, settings: Settings) -> ResolvedTask:
+    """The published, non-hidden version students may see and submit to."""
     try:
-        return load_task(task_id, settings.tasks_dir)
+        return TaskStore.from_settings(settings).resolve_published(task_id)
     except TaskNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except InfraConfigError as exc:
@@ -258,16 +260,24 @@ def create_app(
             raise HTTPException(status_code=503, detail="Grading worker pool is not initialized")
         return pool
 
-    def _stage_and_enqueue(task: TaskSpec, sub_input: SubmissionInput) -> GradingResult:
+    def _published_specs() -> list[TaskSpec]:
+        # Broken tasks are skipped here and reported only on the admin page.
+        resolved, _errors = TaskStore.from_settings(active_settings).list_published()
+        return [r.spec for r in resolved]
+
+    def _stage_and_enqueue(resolved: ResolvedTask, sub_input: SubmissionInput) -> GradingResult:
         """Stage a valid submission and queue it, holding a grading slot until the job ends.
 
         Returns ``PENDING`` when queued, ``INVALID_SUBMISSION`` or ``INFRA_ERROR`` otherwise.
         """
         pool = _active_executor()
+        task = resolved.spec
         if not grading_slots.try_acquire():
             raise _QueueFullError
         try:
-            staged, sub_dir = prepare_submission(task, sub_input, active_settings, storage)
+            staged, sub_dir = prepare_submission(
+                task, sub_input, active_settings, storage, task_version=resolved.version
+            )
         except BaseException:
             grading_slots.release()
             raise
@@ -282,17 +292,14 @@ def create_app(
             active_settings,
             storage,
             on_done=grading_slots.release,
+            tests_root=resolved.root,
         )
         return failed or staged
 
     @fastapi_app.get("/", response_class=HTMLResponse)
     def index(request: Request) -> HTMLResponse:
-        try:
-            tasks = list_tasks(active_settings.tasks_dir)
-            config_error = None
-        except InfraConfigError as exc:
-            tasks = []
-            config_error = str(exc)
+        tasks = _published_specs()
+        config_error = None
         health = health_cache.get()
         return templates.TemplateResponse(
             request=request,
@@ -307,7 +314,7 @@ def create_app(
 
     @fastapi_app.get("/tasks/{task_id}", response_class=HTMLResponse)
     def task_detail(request: Request, task_id: str) -> HTMLResponse:
-        task = _load_task_or_404(task_id, active_settings)
+        task = _load_task_or_404(task_id, active_settings).spec
         health = health_cache.get()
         return templates.TemplateResponse(
             request=request,
@@ -325,7 +332,8 @@ def create_app(
     @fastapi_app.post("/tasks/{task_id}/submit")
     async def submit_html(request: Request, task_id: str) -> Response:
         _active_executor()
-        task = _load_task_or_404(task_id, active_settings)
+        resolved = _load_task_or_404(task_id, active_settings)
+        task = resolved.spec
         invalid_reason: str | None = None
         sub_input: SubmissionInput | None = None
         async with request.form(max_part_size=MAX_HTTP_BODY_BYTES) as form:
@@ -371,7 +379,7 @@ def create_app(
             )
         else:
             try:
-                result = await run_in_threadpool(_stage_and_enqueue, task, sub_input)
+                result = await run_in_threadpool(_stage_and_enqueue, resolved, sub_input)
             except _QueueFullError:
                 return HTMLResponse(
                     "<!doctype html><html lang=\"uk\"><meta charset=\"utf-8\">"
@@ -405,10 +413,7 @@ def create_app(
         prev_offset = max(0, offset - limit) if offset > 0 else None
         next_offset = offset + limit if has_next else None
 
-        try:
-            tasks = list_tasks(active_settings.tasks_dir)
-        except InfraConfigError:
-            tasks = []
+        tasks = _published_specs()
 
         return templates.TemplateResponse(
             request=request,
@@ -436,9 +441,9 @@ def create_app(
 
         task: TaskSpec | None = None
         try:
-            task = load_task(result.task_id, active_settings.tasks_dir)
-        except (TaskNotFoundError, InfraConfigError):
-            task = None
+            task = _load_task_or_404(result.task_id, active_settings).spec
+        except HTTPException:
+            task = None  # hidden/removed task: the result's own snapshot still renders
 
         return templates.TemplateResponse(
             request=request,
@@ -465,16 +470,12 @@ def create_app(
 
     @fastapi_app.get("/api/v1/tasks")
     def api_list_tasks() -> list[dict[str, object]]:
-        try:
-            tasks = list_tasks(active_settings.tasks_dir)
-        except InfraConfigError as exc:
-            raise HTTPException(status_code=500, detail=str(exc)) from exc
-        return [task.model_dump() for task in tasks]
+        return [task.model_dump() for task in _published_specs()]
 
     @fastapi_app.post("/api/v1/tasks/{task_id}/submissions", status_code=202)
     def api_submit(task_id: str, payload: ApiSubmissionRequest) -> JSONResponse:
         _active_executor()
-        task = _load_task_or_404(task_id, active_settings)
+        resolved = _load_task_or_404(task_id, active_settings)
         clean_student, field_error = _validate_submission_fields(
             payload.student_name, payload.code_text or "", has_file=False
         )
@@ -516,7 +517,7 @@ def create_app(
             )
 
         try:
-            result = _stage_and_enqueue(task, sub_input)
+            result = _stage_and_enqueue(resolved, sub_input)
         except _QueueFullError as exc:
             raise HTTPException(
                 status_code=503,
