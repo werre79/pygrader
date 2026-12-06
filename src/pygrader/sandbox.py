@@ -34,6 +34,10 @@ MAX_STREAM_BYTES = 64 * 1024
 MAX_JUNIT_BYTES = 1024 * 1024
 MAX_REPORT_DIR_BYTES = 4 * 1024 * 1024
 MAX_REPORT_FILES = 100
+# The task wall-clock limit starts when Docker reports the container as started,
+# so a cold Docker daemon is never charged to the student as a TIMEOUT.
+TIMEOUT_MARGIN_S = 2.0  # JUnit write / interpreter teardown slack after timeout_s
+CONTAINER_START_GRACE_S = 30.0  # budget for `docker run` to start the container (infra)
 
 # Dedicated sandbox identity: must not match the host user (typically UID 1000) or root,
 # so a container escape does not inherit ownership of the operator's files.
@@ -707,6 +711,12 @@ def _force_remove_container(docker_bin: str, container_name: str) -> None:
         pass
 
 
+def _container_has_started(docker_bin: str, container_name: str) -> bool:
+    """Whether Docker has moved the container past ``created`` (running or already exited)."""
+    state = _inspect_container_state(docker_bin, container_name)
+    return state.has_state_details and state.status not in ("", "created")
+
+
 @dataclass(slots=True)
 class _ContainerExecution:
     returncode: int | None
@@ -732,6 +742,7 @@ def _run_container_with_watchdog(
     watchdog_err: str | None = None
     container_state = _ContainerState()
     returncode: int | None = None
+    start_err: str | None = None
 
     try:
         try:
@@ -752,14 +763,24 @@ def _run_container_with_watchdog(
         t_out.start()
         t_err.start()
 
-        # Allow +2.0 s beyond task timeout_s for Docker container startup/teardown overhead.
-        deadline = time.monotonic() + timeout_s + 2.0
+        spawned = time.monotonic()
+        deadline: float | None = None  # set once the container has actually started
         while proc.poll() is None:
             watchdog_err = _check_report_dir_limits(report_dir)
             if watchdog_err is not None:
                 _kill_container(docker_bin, container_name)
                 break
-            if time.monotonic() >= deadline:
+            now = time.monotonic()
+            if deadline is None:
+                if _container_has_started(docker_bin, container_name):
+                    deadline = now + timeout_s + TIMEOUT_MARGIN_S
+                elif now - spawned >= CONTAINER_START_GRACE_S:
+                    start_err = (
+                        f"Docker container did not start within {CONTAINER_START_GRACE_S:.0f}s"
+                    )
+                    _kill_container(docker_bin, container_name)
+                    break
+            elif now >= deadline:
                 timed_out = True
                 _kill_container(docker_bin, container_name)
                 break
@@ -774,12 +795,14 @@ def _run_container_with_watchdog(
         t_out.join(timeout=2)
         t_err.join(timeout=2)
 
-        if watchdog_err is None and not timed_out:
+        if watchdog_err is None and not timed_out and start_err is None:
             # Inspect cgroup/runtime state before rm -f deletes container metadata (hence no --rm).
             container_state = _inspect_container_state(docker_bin, container_name)
     finally:
         _force_remove_container(docker_bin, container_name)
 
+    if start_err is not None:
+        return start_err
     return _ContainerExecution(
         returncode=returncode,
         timed_out=timed_out,

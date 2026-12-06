@@ -509,6 +509,39 @@ def test_default_executor_runs_web_owner_and_oversized_upload_rejected(
     assert observed_owners == ["web", "web"]
 
 
+def test_lifespan_leaves_live_cli_run_untouched(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sqlite3
+    import subprocess
+
+    settings = _make_settings(tmp_path)
+    storage = SubmissionStorage(settings.db_path)
+    storage.init_db()
+    cli_id = "44444444-4444-4444-8444-444444444444"
+    _seed_result(storage, cli_id, status="RUNNING", score=None)
+    cli_sub_dir = settings.runs_dir / cli_id / "submission"
+    cli_sub_dir.mkdir(parents=True)
+    (cli_sub_dir / "solution.py").write_text("x = 1\n", encoding="utf-8")
+
+    monkeypatch.setattr("pygrader.web.app.cleanup_orphan_containers", lambda *_a, **_kw: 0)
+    cli_process = subprocess.Popen(["sleep", "30"])  # stands in for a running `pygrader check`
+    try:
+        with sqlite3.connect(settings.db_path) as conn:
+            conn.execute(
+                "UPDATE submissions SET owner_pid = ? WHERE id = ?", (cli_process.pid, cli_id)
+            )
+        app = create_app(settings=settings, executor=_DeferredExecutor())
+        with TestClient(app):
+            row = storage.get_submission(cli_id)
+            assert row is not None and row.status == "RUNNING"
+            assert (cli_sub_dir / "solution.py").is_file()
+    finally:
+        cli_process.kill()
+        cli_process.wait()
+
+
 def test_lifespan_and_enqueue_failure_clean_staged_submission_dirs_and_write_results(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

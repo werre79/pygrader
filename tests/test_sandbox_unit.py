@@ -301,7 +301,10 @@ def test_run_sandboxed_pytest_flags_timeout_oom_and_cleanup(tmp_path, monkeypatc
         mp.setattr(sandbox_mod.time, "monotonic", lambda: fake_t["now"])
         mp.setattr(sandbox_mod.time, "sleep", lambda s: fake_t.__setitem__("now", fake_t["now"] + s))
         mp.setattr(sandbox_mod.subprocess, "Popen", make_fake_popen("timeout"))
-        mp.setattr(sandbox_mod.subprocess, "run", make_fake_subproc_run("false"))
+        # The wall-clock limit starts once inspect reports the container as started.
+        mp.setattr(
+            sandbox_mod.subprocess, "run", make_fake_subproc_run("false|running||2026-12-06T10:00:00Z")
+        )
         t_res, _ = run_sandboxed_pytest(
             sub_dir, tests_dir, TaskLimits(timeout_s=5), "pygrader-cs1:latest", include_cases=True
         )
@@ -558,7 +561,7 @@ def test_live_watchdog_kills_active_run_and_recovers_chmod000(tmp_path, monkeypa
         assert r_inf.verdict == "INFRA_ERROR"
 
 
-def test_timeout_uses_cold_start_plus_two_seconds_margin(tmp_path, monkeypatch):
+def test_timeout_uses_timeout_plus_two_seconds_margin_after_container_start(tmp_path, monkeypatch):
     sub_dir = tmp_path / "sub"
     sub_dir.mkdir()
     (sub_dir / "solution.py").write_text("x = 1\n", encoding="utf-8")
@@ -596,14 +599,16 @@ def test_timeout_uses_cold_start_plus_two_seconds_margin(tmp_path, monkeypatch):
     monkeypatch.setattr(
         sandbox_mod.subprocess,
         "run",
-        lambda cmd, **kw: subprocess.CompletedProcess(args=cmd, returncode=0, stdout="false\n", stderr=""),
+        lambda cmd, **kw: subprocess.CompletedProcess(
+            args=cmd, returncode=0, stdout="false|running||2026-12-06T10:00:00Z\n", stderr=""
+        ),
     )
 
     res, _ = run_sandboxed_pytest(
         sub_dir, tests_dir, TaskLimits(timeout_s=3), "pygrader-cs1:latest", include_cases=True
     )
     assert res.verdict == "TIMEOUT"
-    # Expected deadline = timeout_s + 2.0 = 5.0 s -> elapsed simulated >= 5.0 s
+    # Container is started at the first poll: deadline = timeout_s + TIMEOUT_MARGIN_S = 5.0 s
     assert sum(sleep_calls) >= 5.0
 
 
@@ -905,3 +910,98 @@ def test_sandbox_workdir_is_private_to_host_user_while_container_runs(tmp_path, 
     # Other host users cannot reach staged hidden tests or plant a junit.xml.
     assert modes["workdir"] == 0o700
     assert modes["report"] == 0o777
+
+
+class _FakeClock:
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.now += seconds
+
+
+def _install_watchdog_fakes(monkeypatch, tmp_path, *, start_at, finish_at):
+    """Fake Docker: the container starts at ``start_at`` (None = never) and exits at ``finish_at``."""
+    clock = _FakeClock()
+    kills: list[str] = []
+
+    class _Proc:
+        stdout = io.BytesIO(b"")
+        stderr = io.BytesIO(b"")
+
+        def poll(self):
+            if kills or (finish_at is not None and clock.now >= finish_at):
+                return 137 if kills else 0
+            return None
+
+        def wait(self, timeout=None):
+            return self.poll() if self.poll() is not None else 0
+
+        def kill(self):
+            kills.append("proc")
+
+    def fake_inspect(_bin, _name):
+        started = start_at is not None and clock.now >= start_at
+        return sandbox_mod._ContainerState(
+            inspect_ok=True,
+            has_state_details=True,
+            status="running" if started else "created",
+            started_at="2026-12-06T10:00:00Z" if started else "0001-01-01T00:00:00Z",
+        )
+
+    monkeypatch.setattr(sandbox_mod, "time", clock)
+    monkeypatch.setattr(sandbox_mod.subprocess, "Popen", lambda *_a, **_kw: _Proc())
+    monkeypatch.setattr(sandbox_mod, "_inspect_container_state", fake_inspect)
+    monkeypatch.setattr(sandbox_mod, "_kill_container", lambda _b, name: kills.append(name))
+    monkeypatch.setattr(sandbox_mod, "_force_remove_container", lambda *_a: None)
+    monkeypatch.setattr(sandbox_mod, "_check_report_dir_limits", lambda _d: None)
+    report_dir = tmp_path / "report"
+    report_dir.mkdir()
+    return clock, kills, report_dir
+
+
+def _run_watchdog(report_dir, timeout_s=3):
+    return sandbox_mod._run_container_with_watchdog(
+        ["docker", "run"],
+        docker_bin="docker",
+        container_name="pygrader_cli_x",
+        report_dir=report_dir,
+        timeout_s=timeout_s,
+    )
+
+
+def test_watchdog_does_not_charge_slow_container_start_to_the_student(monkeypatch, tmp_path):
+    # Cold Docker: container needs 10 s to start, then the tests run 4 s (< 3 s + margin).
+    _clock, kills, report_dir = _install_watchdog_fakes(
+        monkeypatch, tmp_path, start_at=10.0, finish_at=14.0
+    )
+    outcome = _run_watchdog(report_dir, timeout_s=3)
+    assert not isinstance(outcome, str)
+    assert outcome.timed_out is False
+    assert outcome.returncode == 0
+    assert kills == []
+
+
+def test_watchdog_times_out_relative_to_container_start(monkeypatch, tmp_path):
+    clock, kills, report_dir = _install_watchdog_fakes(
+        monkeypatch, tmp_path, start_at=10.0, finish_at=None
+    )
+    outcome = _run_watchdog(report_dir, timeout_s=3)
+    assert not isinstance(outcome, str)
+    assert outcome.timed_out is True
+    assert kills[0] == "pygrader_cli_x"
+    assert 10.0 + 3 <= clock.now <= 10.0 + 3 + sandbox_mod.TIMEOUT_MARGIN_S + 1.0
+
+
+def test_watchdog_reports_infra_error_when_container_never_starts(monkeypatch, tmp_path):
+    clock, kills, report_dir = _install_watchdog_fakes(
+        monkeypatch, tmp_path, start_at=None, finish_at=None
+    )
+    outcome = _run_watchdog(report_dir, timeout_s=3)
+    assert isinstance(outcome, str)
+    assert "did not start" in outcome
+    assert kills[0] == "pygrader_cli_x"
+    assert clock.now >= sandbox_mod.CONTAINER_START_GRACE_S

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import os
 import sqlite3
 from pathlib import Path
 
@@ -20,7 +21,8 @@ CREATE TABLE IF NOT EXISTS submissions (
     max_score REAL NOT NULL,
     duration_ms INTEGER NOT NULL,
     created_at TEXT NOT NULL,
-    report_json TEXT NOT NULL
+    report_json TEXT NOT NULL,
+    owner_pid INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_submissions_task_status_created
     ON submissions (task_id, status, created_at DESC);
@@ -29,6 +31,30 @@ CREATE INDEX IF NOT EXISTS idx_submissions_status_created
 """
 
 INTERRUPTED_REASON = "Перевірку перервано через перезапуск сервера — надішліть повторно"
+
+
+def _pid_is_alive(pid: int) -> bool:
+    """Return whether a process with ``pid`` exists on this host (signal 0 probe)."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True  # exists, but belongs to another user
+    except OSError:
+        return False
+    return True
+
+
+def _owner_is_gone(owner_pid: int | None) -> bool:
+    """A row is orphaned if its owner is unknown (legacy row), is us, or no longer runs.
+
+    Our own PID is treated as gone: recovery runs at startup, before this process
+    has enqueued anything, so a match can only be a recycled PID of a dead owner.
+    """
+    if owner_pid is None or owner_pid == os.getpid():
+        return True
+    return not _pid_is_alive(owner_pid)
 
 
 class SubmissionStorage:
@@ -55,17 +81,20 @@ class SubmissionStorage:
         """Create schema and indexes if absent and enable WAL mode."""
         with contextlib.closing(self._connect(enable_wal=True)) as conn, conn:
             conn.executescript(_SCHEMA_SQL)
+            columns = {row["name"] for row in conn.execute("PRAGMA table_info(submissions)")}
+            if "owner_pid" not in columns:
+                conn.execute("ALTER TABLE submissions ADD COLUMN owner_pid INTEGER")
 
     def save_result(self, result: GradingResult) -> None:
-        """Insert a new submission row into SQLite."""
+        """Insert a new submission row owned by the current process."""
         report_json = result.model_dump_json()
         with contextlib.closing(self._connect()) as conn, conn:
             conn.execute(
                 """
                 INSERT INTO submissions (
                     id, task_id, student_name, filename, status,
-                    score, max_score, duration_ms, created_at, report_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    score, max_score, duration_ms, created_at, report_json, owner_pid
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     result.submission_id,
@@ -78,6 +107,7 @@ class SubmissionStorage:
                     result.duration_ms,
                     result.created_at,
                     report_json,
+                    os.getpid(),
                 ),
             )
 
@@ -147,13 +177,20 @@ class SubmissionStorage:
         return [GradingResult.model_validate_json(row["report_json"]) for row in rows]
 
     def recover_interrupted_runs(self, runs_dir: Path | None = None) -> int:
-        """Transition unfinished ``PENDING``/``RUNNING`` rows after restart to ``INFRA_ERROR``."""
+        """Transition orphaned ``PENDING``/``RUNNING`` rows to ``INFRA_ERROR`` after restart.
+
+        Rows still owned by another live process (e.g. a concurrent ``pygrader check``)
+        are left alone, together with their staged ``submission/`` directory.
+        """
         recovered_records: list[GradingResult] = []
         with contextlib.closing(self._connect()) as conn, conn:
             rows = conn.execute(
-                "SELECT id, report_json FROM submissions WHERE status IN ('PENDING', 'RUNNING')"
+                "SELECT id, report_json, owner_pid FROM submissions "
+                "WHERE status IN ('PENDING', 'RUNNING')"
             ).fetchall()
             for row in rows:
+                if not _owner_is_gone(row["owner_pid"]):
+                    continue
                 parsed = GradingResult.model_validate_json(row["report_json"])
                 recovered = parsed.model_copy(
                     update={

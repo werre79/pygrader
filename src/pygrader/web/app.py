@@ -310,11 +310,9 @@ def create_app(
     @asynccontextmanager
     async def lifespan(fastapi_app: FastAPI) -> AsyncIterator[None]:
         storage.init_db()
+        # Recovery also purges each orphaned row's staged submission/ dir; dirs of
+        # runs owned by another live process (a concurrent CLI check) stay intact.
         storage.recover_interrupted_runs(runs_dir=active_settings.runs_dir)
-        if active_settings.runs_dir.is_dir():
-            for staged_sub in active_settings.runs_dir.glob("*/submission"):
-                if staged_sub.is_dir():
-                    cleanup_tree(staged_sub)
         cleanup_orphan_containers(active_settings.docker_bin, owner="web")
 
         owns_executor = executor is None

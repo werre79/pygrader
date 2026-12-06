@@ -316,3 +316,85 @@ def test_now_iso_is_utc():
     from pygrader.grader import _now_iso
 
     assert _now_iso().endswith("+00:00")
+
+
+def _spawn_dead_pid() -> int:
+    import subprocess
+
+    proc = subprocess.Popen(["true"])
+    proc.wait()
+    return proc.pid
+
+
+def _set_owner_pid(db_path, submission_id: str, pid: int | None) -> None:
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("UPDATE submissions SET owner_pid = ? WHERE id = ?", (pid, submission_id))
+
+
+def test_save_result_records_owning_process_pid(tmp_path):
+    import os
+
+    storage = SubmissionStorage(tmp_path / "pygrader.db")
+    storage.init_db()
+    storage.save_result(_make_result("s-own", status="PENDING", score=None))
+    with sqlite3.connect(tmp_path / "pygrader.db") as conn:
+        (pid,) = conn.execute("SELECT owner_pid FROM submissions WHERE id = 's-own'").fetchone()
+    assert pid == os.getpid()
+
+
+def test_recover_skips_unfinished_rows_owned_by_another_live_process(tmp_path):
+    import subprocess
+
+    db_path = tmp_path / "pygrader.db"
+    runs_dir = tmp_path / "runs"
+    storage = SubmissionStorage(db_path)
+    storage.init_db()
+    for sid in ("s-live", "s-dead", "s-legacy"):
+        storage.save_result(_make_result(sid, status="RUNNING", score=None))
+        (runs_dir / sid / "submission").mkdir(parents=True)
+
+    live = subprocess.Popen(["sleep", "30"])
+    try:
+        _set_owner_pid(db_path, "s-live", live.pid)
+        _set_owner_pid(db_path, "s-dead", _spawn_dead_pid())
+        _set_owner_pid(db_path, "s-legacy", None)
+
+        assert storage.recover_interrupted_runs(runs_dir=runs_dir) == 2
+    finally:
+        live.kill()
+        live.wait()
+
+    live_row = storage.get_submission("s-live")
+    assert live_row is not None and live_row.status == "RUNNING"
+    assert (runs_dir / "s-live" / "submission").is_dir()
+    assert not (runs_dir / "s-live" / "results.json").exists()
+    for sid in ("s-dead", "s-legacy"):
+        row = storage.get_submission(sid)
+        assert row is not None and row.status == "INFRA_ERROR"
+        assert not (runs_dir / sid / "submission").exists()
+
+
+def test_init_db_adds_owner_pid_column_to_legacy_database(tmp_path):
+    db_path = tmp_path / "pygrader.db"
+    legacy = _make_result("s-old", status="PENDING", score=None)
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "CREATE TABLE submissions (id TEXT PRIMARY KEY, task_id TEXT NOT NULL, "
+            "student_name TEXT NOT NULL, filename TEXT NOT NULL, status TEXT NOT NULL, "
+            "score REAL, max_score REAL NOT NULL, duration_ms INTEGER NOT NULL, "
+            "created_at TEXT NOT NULL, report_json TEXT NOT NULL)"
+        )
+        conn.execute(
+            "INSERT INTO submissions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                legacy.submission_id, legacy.task_id, legacy.student_name, legacy.filename,
+                legacy.status, None, legacy.max_score, 0, legacy.created_at,
+                legacy.model_dump_json(),
+            ),
+        )
+    storage = SubmissionStorage(db_path)
+    storage.init_db()
+    storage.init_db()  # idempotent
+    assert storage.recover_interrupted_runs() == 1
+    row = storage.get_submission("s-old")
+    assert row is not None and row.status == "INFRA_ERROR"
