@@ -8,7 +8,7 @@ import sqlite3
 from pathlib import Path
 
 from pygrader.models import GradingResult
-from pygrader.utils import cleanup_tree
+from pygrader.utils import cleanup_tree, pid_is_alive
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS submissions (
@@ -37,19 +37,6 @@ class SubmissionNotFoundError(LookupError):
 INTERRUPTED_REASON = "Перевірку перервано через перезапуск сервера — надішліть повторно"
 
 
-def _pid_is_alive(pid: int) -> bool:
-    """Return whether a process with ``pid`` exists on this host (signal 0 probe)."""
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True  # exists, but belongs to another user
-    except OSError:
-        return False
-    return True
-
-
 def _owner_is_gone(owner_pid: int | None) -> bool:
     """A row is orphaned if its owner is unknown (legacy row), is us, or no longer runs.
 
@@ -58,7 +45,7 @@ def _owner_is_gone(owner_pid: int | None) -> bool:
     """
     if owner_pid is None or owner_pid == os.getpid():
         return True
-    return not _pid_is_alive(owner_pid)
+    return not pid_is_alive(owner_pid)
 
 
 class SubmissionStorage:

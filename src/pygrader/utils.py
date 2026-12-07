@@ -81,6 +81,19 @@ def cleanup_tree(path: Path, *, fallback_ignore_errors: bool = True, retries: in
         shutil.rmtree(path, ignore_errors=True)
 
 
+def pid_is_alive(pid: int) -> bool:
+    """Return whether a process with ``pid`` exists on this host (signal 0 probe)."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True  # exists, but belongs to another user
+    except OSError:
+        return False
+    return True
+
+
 def start_stopwatch(clock: Callable[[], float] = time.monotonic) -> Callable[[], int]:
     """Start timing now; the returned function gives whole elapsed milliseconds (never < 0)."""
     started = clock()

@@ -136,6 +136,28 @@ def test_lifespan_recovers_stuck_jobs_and_cleans_web_containers(
         assert recovered.error_reason == INTERRUPTED_REASON
 
 
+def test_lifespan_cleans_orphan_run_dirs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = _make_settings(tmp_path)
+    calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+
+    def fake_cleanup_run_dirs(*args: Any, **kwargs: Any) -> int:
+        calls.append((args, kwargs))
+        return 0
+
+    monkeypatch.setattr("pygrader.web.app.cleanup_orphan_containers", lambda *_a, **_kw: 0)
+    monkeypatch.setattr("pygrader.web.app.cleanup_orphan_run_dirs", fake_cleanup_run_dirs)
+    monkeypatch.setattr("pygrader.web.app.check_docker_health", _healthy)
+
+    app = create_app(settings=settings, executor=_DeferredExecutor())
+    with TestClient(app) as client:
+        assert client.get("/api/v1/health").status_code == 200
+
+    assert calls == [((settings.docker_bin, settings.cs1_image), {"owner": "web"})]
+
+
 @pytest.fixture
 def web(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNamespace]:
     """A started app with healthy fake Docker and a deferred (manually drained) executor."""

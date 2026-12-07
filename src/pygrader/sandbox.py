@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+import re
+import stat
 import subprocess
 import tempfile
 import threading
@@ -21,7 +23,7 @@ from pygrader.models import (
     VisibleSuiteResult,
 )
 from pygrader.suite_discovery import stage_tests_with_canary
-from pygrader.utils import cleanup_tree, start_stopwatch
+from pygrader.utils import cleanup_tree, pid_is_alive, start_stopwatch
 
 MAX_STREAM_BYTES = 64 * 1024
 # The task wall-clock limit starts when Docker reports the container as started,
@@ -33,6 +35,12 @@ CONTAINER_START_GRACE_S = 30.0  # budget for `docker run` to start the container
 # so a container escape does not inherit ownership of the operator's files.
 SANDBOX_UID = 10001
 SANDBOX_USER = f"{SANDBOX_UID}:{SANDBOX_UID}"
+
+# Run dir names carry the creating PID, so a later server start can tell dirs left by a
+# crashed process from dirs a live concurrent process (e.g. `pygrader check`) still uses.
+RUN_DIR_PREFIX = "pygrader_run_p"
+# At most 9 digits: a larger number is no Linux PID (and would overflow os.kill).
+RUN_DIR_RE = re.compile(rf"^{re.escape(RUN_DIR_PREFIX)}(\d{{1,9}})_")
 
 
 @dataclass(slots=True)
@@ -316,6 +324,53 @@ def _cleanup_temp_dir(path: Path, docker_bin: str, image: str, *, owner: str = "
         cleanup_tree(path, fallback_ignore_errors=True, retries=1)
 
 
+def cleanup_orphan_run_dirs(
+    docker_bin: str,
+    image: str,
+    *,
+    tmp_root: Path | None = None,
+    owner: str = "web",
+) -> int:
+    """Remove sandbox run dirs left by processes that died without cleanup (e.g. SIGKILL).
+
+    A dir is orphaned when the PID in its name no longer runs or equals ours: this runs at
+    server startup, before this process creates any run dir, so a match is a recycled PID
+    (same rule as ``storage._owner_is_gone``). Dirs without the PID marker (older versions),
+    symlinks, dirs of other users and other entries are left alone.
+    Returns the number of dirs removed; never raises OSError.
+    """
+    root = tmp_root if tmp_root is not None else Path(tempfile.gettempdir())
+    try:
+        entries = sorted(root.iterdir())
+    except OSError:
+        return 0
+    own_pid = os.getpid()
+    own_uid = os.getuid()
+    removed = 0
+    for entry in entries:
+        match = RUN_DIR_RE.match(entry.name)
+        if match is None:
+            continue
+        try:
+            entry_stat = entry.lstat()
+        except OSError:
+            continue
+        # The temp root is world-writable: only real dirs we own (as mkdtemp creates them)
+        # count, never a symlink or a look-alike planted by another local user.
+        if not stat.S_ISDIR(entry_stat.st_mode) or entry_stat.st_uid != own_uid:
+            continue
+        pid = int(match.group(1))
+        if pid != own_pid and pid_is_alive(pid):
+            continue
+        try:
+            _cleanup_temp_dir(entry, docker_bin, image, owner=owner)
+        except OSError:
+            continue
+        if not entry.exists():
+            removed += 1
+    return removed
+
+
 @dataclass(slots=True)
 class _ContainerState:
     oom_killed: bool = False
@@ -527,7 +582,7 @@ def run_sandboxed_pytest(
     """Execute one pytest suite inside a hardened non-networked Docker container."""
     elapsed_ms = start_stopwatch(clock=time.monotonic)
 
-    tmp_path = Path(tempfile.mkdtemp(prefix="pygrader_run_"))
+    tmp_path = Path(tempfile.mkdtemp(prefix=f"{RUN_DIR_PREFIX}{os.getpid()}_"))
     try:
         staging_dir = tmp_path / "tests"
         report_dir = tmp_path / "report"
