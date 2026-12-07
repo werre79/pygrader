@@ -19,6 +19,7 @@ from pygrader.models import HiddenSuiteResult, TaskLimits, VisibleSuiteResult
 from pygrader.sandbox import (
     check_docker_health,
     cleanup_orphan_containers,
+    cleanup_orphan_run_dirs,
     run_sandboxed_pytest,
 )
 from pygrader.suite_discovery import (
@@ -910,3 +911,95 @@ def test_discover_rejects_testcase_inheriting_tests_from_local_class(tmp_path):
     )
     with pytest.raises(ValueError, match="inherit"):
         discover_expected_test_names(tests_dir)
+
+
+def _make_run_dir(tmp_root: Path, name: str) -> Path:
+    run_dir = tmp_root / name
+    (run_dir / "tests").mkdir(parents=True)
+    (run_dir / "tests" / "test_hidden.py").write_text("def test_x():\n    pass\n", encoding="utf-8")
+    (run_dir / "report").mkdir()
+    return run_dir
+
+
+def test_cleanup_orphan_run_dirs_removes_dead_pid_dirs(tmp_path, monkeypatch, fake_docker):
+    run_dir = _make_run_dir(tmp_path, "pygrader_run_p999999_abc")
+    monkeypatch.setattr(sandbox_mod, "pid_is_alive", lambda _pid: False)
+
+    assert cleanup_orphan_run_dirs("docker", "img", tmp_root=tmp_path) == 1
+    assert not run_dir.exists()
+
+
+def test_cleanup_orphan_run_dirs_keeps_live_pid_dirs(tmp_path, monkeypatch, fake_docker):
+    # A concurrent `pygrader check` (live PID other than ours) still uses its run dir.
+    assert os.getpid() != 999999
+    run_dir = _make_run_dir(tmp_path, "pygrader_run_p999999_abc")
+    monkeypatch.setattr(sandbox_mod, "pid_is_alive", lambda _pid: True)
+
+    assert cleanup_orphan_run_dirs("docker", "img", tmp_root=tmp_path) == 0
+    assert (run_dir / "tests" / "test_hidden.py").is_file()
+
+
+def test_cleanup_orphan_run_dirs_removes_dirs_of_own_pid(tmp_path, monkeypatch, fake_docker):
+    # Startup runs before this process grades anything: a dir with our PID belongs to a
+    # dead process whose PID was recycled (same rule as storage._owner_is_gone).
+    run_dir = _make_run_dir(tmp_path, f"pygrader_run_p{os.getpid()}_abc")
+    monkeypatch.setattr(sandbox_mod, "pid_is_alive", lambda _pid: True)
+
+    assert cleanup_orphan_run_dirs("docker", "img", tmp_root=tmp_path) == 1
+    assert not run_dir.exists()
+
+
+def test_cleanup_orphan_run_dirs_ignores_legacy_and_foreign_dirs(
+    tmp_path, monkeypatch, fake_docker
+):
+    legacy = _make_run_dir(tmp_path, "pygrader_run_abc123")
+    foreign = _make_run_dir(tmp_path, "other_dir")
+    not_a_dir = tmp_path / "pygrader_run_p999999_file"
+    not_a_dir.write_text("x", encoding="utf-8")
+    monkeypatch.setattr(sandbox_mod, "pid_is_alive", lambda _pid: False)
+
+    assert cleanup_orphan_run_dirs("docker", "img", tmp_root=tmp_path) == 0
+    assert legacy.is_dir() and foreign.is_dir() and not_a_dir.is_file()
+
+
+def test_cleanup_orphan_run_dirs_missing_tmp_root_returns_zero(tmp_path, fake_docker):
+    assert cleanup_orphan_run_dirs("docker", "img", tmp_root=tmp_path / "missing") == 0
+
+
+def test_run_dir_name_carries_pid(tmp_path, monkeypatch, fake_docker, fake_clock, staged_task):
+    sub_dir, tests_dir = staged_task
+    fake_docker.behavior = _ok_junit
+    recorded_prefixes: list[str] = []
+    real_mkdtemp = sandbox_mod.tempfile.mkdtemp
+
+    def recording_mkdtemp(*, prefix: str) -> str:
+        recorded_prefixes.append(prefix)
+        return real_mkdtemp(prefix=prefix, dir=tmp_path)
+
+    monkeypatch.setattr(sandbox_mod.tempfile, "mkdtemp", recording_mkdtemp)
+    res, err = run_sandboxed_pytest(
+        sub_dir, tests_dir, TaskLimits(), "pygrader-cs1:latest", include_cases=True
+    )
+
+    assert res.verdict == "OK" and err is None
+    assert recorded_prefixes == [f"pygrader_run_p{os.getpid()}_"]
+    assert sandbox_mod.RUN_DIR_PREFIX == "pygrader_run_p"
+
+
+def test_cleanup_orphan_run_dirs_skips_symlinks_and_other_users_dirs(
+    tmp_path, monkeypatch, fake_docker
+):
+    # /tmp is world-writable: another local user may plant a name matching our pattern.
+    scan_root = tmp_path / "scan"
+    scan_root.mkdir()
+    victim = _make_run_dir(tmp_path, "victim")
+    (scan_root / "pygrader_run_p999998_link").symlink_to(victim, target_is_directory=True)
+    foreign_owner = _make_run_dir(scan_root, "pygrader_run_p999999_abc")
+    monkeypatch.setattr(sandbox_mod, "pid_is_alive", lambda _pid: False)
+    real_uid = os.getuid()
+    monkeypatch.setattr(sandbox_mod.os, "getuid", lambda: real_uid + 1)
+
+    assert cleanup_orphan_run_dirs("docker", "img", tmp_root=scan_root) == 0
+    assert (victim / "tests" / "test_hidden.py").is_file()
+    assert (foreign_owner / "tests" / "test_hidden.py").is_file()
+    assert fake_docker.run_cmds == []

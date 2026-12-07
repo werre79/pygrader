@@ -40,6 +40,7 @@ from pygrader.sandbox import (
     DockerHealth,
     check_docker_health,
     cleanup_orphan_containers,
+    cleanup_orphan_run_dirs,
 )
 from pygrader.storage import SubmissionStorage
 from pygrader.task_store import ResolvedTask, TaskStore
@@ -256,6 +257,8 @@ def create_app(
         trial_storage.init_db()
         trial_storage.recover_interrupted_runs(runs_dir=active_settings.runs_dir)
         cleanup_orphan_containers(active_settings.docker_bin, owner="web")
+        # Temp run dirs (staged hidden tests + report) of processes killed mid-run.
+        cleanup_orphan_run_dirs(active_settings.docker_bin, active_settings.cs1_image, owner="web")
 
         owns_executor = executor is None
         active_executor = (
