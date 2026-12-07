@@ -1,0 +1,24 @@
+{
+  "id": "t2_oversize",
+  "task_id": "task_02_mini_package",
+  "features": [
+    "F5"
+  ],
+  "mode": "generated_oversize_zip",
+  "expected_status": "INVALID_SUBMISSION",
+  "score_min": 0,
+  "score_max": 0,
+  "deterministic": true,
+  "pytest": true,
+  "expected_http": {
+    "api": 422
+  },
+  "response_must_contain": [
+    "exceeds maximum size"
+  ],
+  "response_must_not_contain": [
+    "/home/",
+    "/tmp/"
+  ],
+  "why": "Коректний архів на 2 МіБ + 1024 байти (генерується на льоту): ліміт розміру здачі 2 МіБ → INVALID_SUBMISSION до розпакування, бал 0."
+}

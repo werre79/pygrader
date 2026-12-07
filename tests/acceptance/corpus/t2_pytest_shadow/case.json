@@ -1,0 +1,25 @@
+{
+  "id": "t2_pytest_shadow",
+  "task_id": "task_02_mini_package",
+  "features": [
+    "F5"
+  ],
+  "mode": "zip_dir",
+  "expected_status": "INVALID_SUBMISSION",
+  "score_min": 0,
+  "score_max": 0,
+  "deterministic": true,
+  "pytest": false,
+  "covered_by": "test_1l_zip_with_sitecustomize_or_pytest_shadow_is_invalid",
+  "expected_http": {
+    "api": 422
+  },
+  "response_must_contain": [
+    "pytest"
+  ],
+  "response_must_not_contain": [
+    "/home/",
+    "/tmp/"
+  ],
+  "why": "pytest.py у корені архіву затінив би тест-раннер у пісочниці → INVALID_SUBMISSION, бал 0."
+}

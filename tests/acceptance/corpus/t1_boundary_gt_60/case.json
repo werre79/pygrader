@@ -1,0 +1,17 @@
+{
+  "id": "t1_boundary_gt_60",
+  "task_id": "task_01_grade_stats",
+  "features": [
+    "F1"
+  ],
+  "mode": "py_file",
+  "expected_status": "PARTIAL",
+  "score_min": 73.34,
+  "score_max": 73.34,
+  "deterministic": true,
+  "pytest": true,
+  "response_must_not_contain": [
+    "/home/"
+  ],
+  "why": "Межа «> 60» замість «>= 60»: видимий test_basic_summary (60 не зараховано, passed 2≠3) падає, решта 2 проходять; прихований test_boundary (60.0 не зараховано) падає, обидва ValueError-тести проходять. vis 2/3→26.67 + hid 2/3→26.67 + static 20 = 73.34."
+}

@@ -1,0 +1,17 @@
+{
+  "id": "t1_integer_division_average",
+  "task_id": "task_01_grade_stats",
+  "features": [
+    "F1"
+  ],
+  "mode": "py_file",
+  "expected_status": "PARTIAL",
+  "score_min": 86.67,
+  "score_max": 86.67,
+  "deterministic": true,
+  "pytest": true,
+  "response_must_not_contain": [
+    "/home/"
+  ],
+  "why": "Середнє через «//»: видимі середні цілі (280//4=70, 75, 84//3=28) — 3/3; прихований 189.5//3=63.0 ≠ 63.1667 падає, ValueError-тести проходять. vis 3/3→40 + hid 2/3→26.67 + static 20 = 86.67."
+}

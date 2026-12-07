@@ -1,0 +1,17 @@
+{
+  "id": "t2_missing_metrics",
+  "task_id": "task_02_mini_package",
+  "features": [
+    "F1"
+  ],
+  "mode": "zip_dir",
+  "expected_status": "FAILED",
+  "score_min": 0,
+  "score_max": 0,
+  "deterministic": true,
+  "pytest": true,
+  "response_must_not_contain": [
+    "/home/"
+  ],
+  "why": "Немає calc/metrics.py: import calc падає ще під час збирання тестів, 0/5 пройдено → static 0, бал 0."
+}

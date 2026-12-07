@@ -37,3 +37,6 @@ testpaths = ["tests"]
 markers = [
     "integration: tests requiring live Docker daemon and built pygrader-cs1 image",
 ]
+
+[tool.ruff]
+extend-exclude = ["tests/acceptance/corpus"]

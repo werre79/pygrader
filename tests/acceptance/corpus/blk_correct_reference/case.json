@@ -1,0 +1,17 @@
+{
+  "id": "blk_correct_reference",
+  "task_id": "course_day_blocked",
+  "features": [
+    "F1"
+  ],
+  "mode": "py_file",
+  "expected_status": "PASSED",
+  "score_min": 100,
+  "score_max": 100,
+  "deterministic": true,
+  "pytest": false,
+  "response_must_not_contain": [
+    "/home/"
+  ],
+  "why": "Еталон викладача для course_day_blocked (код t1_correct_clean): vis 3/3→40 + hid 3/3→40 + static 20 = 100."
+}
