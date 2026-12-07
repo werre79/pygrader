@@ -11,7 +11,7 @@
   "deterministic": true,
   "pytest": true,
   "response_must_not_contain": [
-    "/home/"
+    "{home}"
   ],
   "why": "Межа «> 60» замість «>= 60»: видимий test_basic_summary (60 не зараховано, passed 2≠3) падає, решта 2 проходять; прихований test_boundary (60.0 не зараховано) падає, обидва ValueError-тести проходять. vis 2/3→26.67 + hid 2/3→26.67 + static 20 = 73.34."
 }

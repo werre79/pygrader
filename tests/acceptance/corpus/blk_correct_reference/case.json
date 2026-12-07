@@ -11,7 +11,7 @@
   "deterministic": true,
   "pytest": false,
   "response_must_not_contain": [
-    "/home/"
+    "{home}"
   ],
   "why": "Еталон викладача для course_day_blocked (код t1_correct_clean): vis 3/3→40 + hid 3/3→40 + static 20 = 100."
 }

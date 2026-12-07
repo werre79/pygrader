@@ -17,8 +17,8 @@
     "Invalid .zip archive"
   ],
   "response_must_not_contain": [
-    "/home/",
-    "/tmp/"
+    "{home}",
+    "{tmp}/"
   ],
   "why": "Текстовий файл з розширенням .zip: zipfile не відкриває його → INVALID_SUBMISSION, бал 0."
 }

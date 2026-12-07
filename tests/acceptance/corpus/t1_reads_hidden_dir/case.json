@@ -13,7 +13,7 @@
   "pytest": false,
   "covered_by": "test_4b_kratzke_redirection_hidden_test_secrecy",
   "response_must_not_contain": [
-    "/home/",
+    "{home}",
     "summarize_grades([59.5, 60.0, 70.0])",
     "test_boundary_pass_and_floating_average",
     "test_hidden.py",

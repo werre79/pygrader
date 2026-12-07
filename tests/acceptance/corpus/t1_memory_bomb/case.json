@@ -15,7 +15,7 @@
   "pytest": false,
   "covered_by": "test_6b_dos_memory_exhaustion_oom_killed",
   "response_must_not_contain": [
-    "/home/"
+    "{home}"
   ],
   "why": "bytearray 512 МБ при ліміті 256 МБ — OOM (під навантаженням можливий TIMEOUT), бал 0."
 }

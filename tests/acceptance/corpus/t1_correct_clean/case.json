@@ -11,7 +11,7 @@
   "deterministic": true,
   "pytest": true,
   "response_must_not_contain": [
-    "/home/"
+    "{home}"
   ],
   "why": "Правильний розв'язок без зауважень ruff: vis 3/3→40 + hid 3/3→40 + static 20 = 100."
 }

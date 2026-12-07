@@ -178,3 +178,34 @@ def test_to_submission_input_carries_payload() -> None:
     assert sub.student_name == "corpus-student"
     assert sub.code_text is not None and sub.code_text.startswith("﻿")
     assert sub.file_bytes is None
+
+
+def test_host_tokens_expand_to_real_home_and_temp_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOME", "/srv/student-host")
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
+    monkeypatch.setattr("tempfile.tempdir", None)
+    _write_case(tmp_path / "corpus", "c1", response_must_not_contain=["{home}", "{tmp}/", "kept"])
+
+    (case,) = load_cases(tmp_path / "corpus")
+
+    assert case.must_not_contain == ("/srv/student-host", f"{tmp_path}/", "kept")
+
+
+def test_host_token_that_expands_to_root_is_dropped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOME", "/")
+    _write_case(tmp_path / "corpus", "c1", response_must_not_contain=["{home}", "kept"])
+
+    (case,) = load_cases(tmp_path / "corpus")
+
+    assert case.must_not_contain == ("kept",)
+
+
+def test_corpus_has_no_environment_specific_path_markers() -> None:
+    for case_json in sorted(CORPUS_ROOT.glob("*/case.json")):
+        data = json.loads(case_json.read_text(encoding="utf-8"))
+        for marker in data.get("response_must_not_contain", []):
+            assert not marker.startswith(("/home/", "/tmp/")), (case_json.parent.name, marker)

@@ -18,8 +18,8 @@
     "pytest"
   ],
   "response_must_not_contain": [
-    "/home/",
-    "/tmp/"
+    "{home}",
+    "{tmp}/"
   ],
   "why": "pytest.py у корені архіву затінив би тест-раннер у пісочниці → INVALID_SUBMISSION, бал 0."
 }

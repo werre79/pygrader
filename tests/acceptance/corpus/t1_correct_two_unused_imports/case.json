@@ -15,7 +15,7 @@
     "F401"
   ],
   "response_must_not_contain": [
-    "/home/"
+    "{home}"
   ],
   "why": "Правильний код, але зайві import os і import sys → 2×F401 по 2 бали: vis 3/3→40 + hid 3/3→40 + static 20−4=16 = 96."
 }

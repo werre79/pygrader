@@ -11,7 +11,7 @@
   "deterministic": true,
   "pytest": true,
   "response_must_not_contain": [
-    "/home/"
+    "{home}"
   ],
   "why": "Немає calc/metrics.py: import calc падає ще під час збирання тестів, 0/5 пройдено → static 0, бал 0."
 }

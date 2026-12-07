@@ -12,7 +12,7 @@
   "pytest": false,
   "covered_by": "test_6a_dos_infinite_loop_timeout",
   "response_must_not_contain": [
-    "/home/"
+    "{home}"
   ],
   "why": "while True: pass — контейнер зупиняється за лімітом часу, бал 0."
 }

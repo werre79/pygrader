@@ -10,6 +10,18 @@ from sandbox_fakes import FakeClock, FakeDocker
 import pygrader.sandbox as sandbox_mod
 
 
+@pytest.fixture(autouse=True)
+def _no_real_run_dir_cleanup(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the web app's start-up cleanup away from the real temp dir in unit tests.
+
+    ``create_app``'s lifespan removes ``pygrader_run_p<PID>_*`` dirs of dead processes; a unit
+    test must not delete (or even scan) dirs of a live run on this machine. Integration tests
+    keep the real function; a test may still patch it again to record calls.
+    """
+    if request.node.get_closest_marker("integration") is None:
+        monkeypatch.setattr("pygrader.web.app.cleanup_orphan_run_dirs", lambda *_a, **_kw: 0)
+
+
 @pytest.fixture
 def fake_docker(monkeypatch: pytest.MonkeyPatch) -> FakeDocker:
     docker = FakeDocker()

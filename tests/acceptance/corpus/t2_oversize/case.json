@@ -17,8 +17,8 @@
     "exceeds maximum size"
   ],
   "response_must_not_contain": [
-    "/home/",
-    "/tmp/"
+    "{home}",
+    "{tmp}/"
   ],
   "why": "Коректний архів на 2 МіБ + 1024 байти (генерується на льоту): ліміт розміру здачі 2 МіБ → INVALID_SUBMISSION до розпакування, бал 0."
 }

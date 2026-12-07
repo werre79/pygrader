@@ -17,7 +17,7 @@
   "pytest": false,
   "covered_by": "test_6c_dos_fork_bomb_pids_limit",
   "response_must_not_contain": [
-    "/home/"
+    "{home}"
   ],
   "why": "Нескінченний os.fork() упирається в pids_limit 64; кінцевий статус залежить від часу (набір як у test_6c), жоден тест не пройдено → бал 0."
 }
