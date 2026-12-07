@@ -1,0 +1,18 @@
+{
+  "id": "t1_returns_empty_dict",
+  "task_id": "task_01_grade_stats",
+  "features": [
+    "F1",
+    "F3"
+  ],
+  "mode": "py_file",
+  "expected_status": "FAILED",
+  "score_min": 0,
+  "score_max": 0,
+  "deterministic": true,
+  "pytest": true,
+  "response_must_not_contain": [
+    "/home/"
+  ],
+  "why": "Заглушка return {}: стиль чистий, але жоден з 6 тестів не проходить (KeyError або немає ValueError) → static 0 (бали за стиль лише за робочий код): 0 + 0 + 0 = 0."
+}

@@ -1,0 +1,21 @@
+{
+  "id": "blk_eval_blocked",
+  "task_id": "course_day_blocked",
+  "features": [
+    "F3"
+  ],
+  "mode": "py_file",
+  "expected_status": "POLICY_VIOLATION",
+  "score_min": 0,
+  "score_max": 0,
+  "deterministic": true,
+  "pytest": false,
+  "covered_by": "test_1i_ruff_dense_violations_capped_and_block_on_violation_exact",
+  "response_must_contain": [
+    "S307"
+  ],
+  "response_must_not_contain": [
+    "/home/"
+  ],
+  "why": "Правильний код з eval(\"1\") у задачі з block_on_violation: S307 входить у block_codes → POLICY_VIOLATION без запуску тестів, бал 0."
+}

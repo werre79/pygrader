@@ -1,0 +1,17 @@
+{
+  "id": "t1_no_value_error",
+  "task_id": "task_01_grade_stats",
+  "features": [
+    "F1"
+  ],
+  "mode": "py_file",
+  "expected_status": "PARTIAL",
+  "score_min": 73.33,
+  "score_max": 73.33,
+  "deterministic": true,
+  "pytest": true,
+  "response_must_not_contain": [
+    "/home/"
+  ],
+  "why": "Без перевірок вхідних даних: усі 3 видимі тести (без ValueError) проходять; прихований [] дає ZeroDivisionError замість ValueError, [-1, 80] не збуджує помилку, проходить лише test_boundary. vis 3/3→40 + hid 1/3→13.33 + static 20 = 73.33."
+}

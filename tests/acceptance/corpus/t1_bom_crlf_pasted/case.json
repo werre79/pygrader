@@ -1,0 +1,17 @@
+{
+  "id": "t1_bom_crlf_pasted",
+  "task_id": "task_01_grade_stats",
+  "features": [
+    "F5"
+  ],
+  "mode": "code_text",
+  "expected_status": "PASSED",
+  "score_min": 100,
+  "score_max": 100,
+  "deterministic": true,
+  "pytest": true,
+  "response_must_not_contain": [
+    "/home/"
+  ],
+  "why": "Правильний код, вставлений у форму з Windows-редактора (BOM + CRLF): прийом знімає BOM, CRLF не заважає. vis 3/3→40 + hid 3/3→40 + static 20 = 100."
+}

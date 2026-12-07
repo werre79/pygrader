@@ -1,0 +1,21 @@
+{
+  "id": "t1_correct_two_unused_imports",
+  "task_id": "task_01_grade_stats",
+  "features": [
+    "F1",
+    "F3"
+  ],
+  "mode": "py_file",
+  "expected_status": "PASSED",
+  "score_min": 96,
+  "score_max": 96,
+  "deterministic": true,
+  "pytest": true,
+  "response_must_contain": [
+    "F401"
+  ],
+  "response_must_not_contain": [
+    "/home/"
+  ],
+  "why": "Правильний код, але зайві import os і import sys → 2×F401 по 2 бали: vis 3/3→40 + hid 3/3→40 + static 20−4=16 = 96."
+}

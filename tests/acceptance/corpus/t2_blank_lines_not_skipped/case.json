@@ -1,0 +1,17 @@
+{
+  "id": "t2_blank_lines_not_skipped",
+  "task_id": "task_02_mini_package",
+  "features": [
+    "F1"
+  ],
+  "mode": "zip_dir",
+  "expected_status": "PARTIAL",
+  "score_min": 80,
+  "score_max": 80,
+  "deterministic": true,
+  "pytest": true,
+  "response_must_not_contain": [
+    "/home/"
+  ],
+  "why": "Порожні рядки не пропускаються: видимий тест з \"\" падає (ValueError «Missing colon»), базовий проходить → vis 1/2→20; приховані: модулі, некоректні рядки, порожній вхід (теж ValueError) — 3/3→40; static 20. 20 + 40 + 20 = 80."
+}

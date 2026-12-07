@@ -1,0 +1,24 @@
+{
+  "id": "t2_not_a_zip",
+  "task_id": "task_02_mini_package",
+  "features": [
+    "F5"
+  ],
+  "mode": "raw_file",
+  "expected_status": "INVALID_SUBMISSION",
+  "score_min": 0,
+  "score_max": 0,
+  "deterministic": true,
+  "pytest": true,
+  "expected_http": {
+    "api": 422
+  },
+  "response_must_contain": [
+    "Invalid .zip archive"
+  ],
+  "response_must_not_contain": [
+    "/home/",
+    "/tmp/"
+  ],
+  "why": "Текстовий файл з розширенням .zip: zipfile не відкриває його → INVALID_SUBMISSION, бал 0."
+}

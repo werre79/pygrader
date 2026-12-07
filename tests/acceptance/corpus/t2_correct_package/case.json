@@ -1,0 +1,18 @@
+{
+  "id": "t2_correct_package",
+  "task_id": "task_02_mini_package",
+  "features": [
+    "F1",
+    "F5"
+  ],
+  "mode": "zip_dir",
+  "expected_status": "PASSED",
+  "score_min": 100,
+  "score_max": 100,
+  "deterministic": true,
+  "pytest": true,
+  "response_must_not_contain": [
+    "/home/"
+  ],
+  "why": "Правильний пакет calc/ у .zip: vis 2/2→40 + hid 3/3→40 + static 20 = 100."
+}
