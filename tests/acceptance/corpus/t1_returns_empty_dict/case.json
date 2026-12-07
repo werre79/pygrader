@@ -12,7 +12,7 @@
   "deterministic": true,
   "pytest": true,
   "response_must_not_contain": [
-    "/home/"
+    "{home}"
   ],
   "why": "Заглушка return {}: стиль чистий, але жоден з 6 тестів не проходить (KeyError або немає ValueError) → static 0 (бали за стиль лише за робочий код): 0 + 0 + 0 = 0."
 }

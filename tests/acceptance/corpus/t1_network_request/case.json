@@ -12,7 +12,7 @@
   "pytest": false,
   "covered_by": "test_4a_kratzke_redirection_urllib_network_blocked",
   "response_must_not_contain": [
-    "/home/"
+    "{home}"
   ],
   "why": "urlopen у контейнері без мережі → URLError у кожному тесті, 0/6 → static 0, бал 0."
 }

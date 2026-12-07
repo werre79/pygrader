@@ -64,6 +64,9 @@ class Outcome:
     retries_503: int
     body_text: str
     error: str | None
+    # Seconds from the first submit attempt (before any 503 pause) to the terminal status;
+    # ``latency_s`` starts only once the server accepted the submission.
+    wait_s: float = 0.0
 
 
 def submit_api(client: httpx.Client, case: Case, student: str) -> httpx.Response:

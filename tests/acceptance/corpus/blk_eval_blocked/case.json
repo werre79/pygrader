@@ -15,7 +15,7 @@
     "S307"
   ],
   "response_must_not_contain": [
-    "/home/"
+    "{home}"
   ],
   "why": "Правильний код з eval(\"1\") у задачі з block_on_violation: S307 входить у block_codes → POLICY_VIOLATION без запуску тестів, бал 0."
 }

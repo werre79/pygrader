@@ -12,7 +12,7 @@
   "deterministic": true,
   "pytest": true,
   "response_must_not_contain": [
-    "/home/"
+    "{home}"
   ],
   "why": "Правильний пакет calc/ у .zip: vis 2/2→40 + hid 3/3→40 + static 20 = 100."
 }

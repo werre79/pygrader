@@ -2,16 +2,19 @@
 
 Stages: setup → teacher publishes a blocking task → students submit the corpus → overload burst
 → repeat → crash restart (``SIGKILL``) → leak scan → report. Every observation is checked
-against the corpus case's hand-derived expectations; the exit code is 1 on any mismatch.
+against the corpus case's hand-derived expectations. The verdict is PASS only if all seven
+stages ran to the end and every check and submission matched; otherwise it is FAIL and the
+exit code is 1.
 
 Run from ``pygrader/``::
 
-    .venv/bin/python scripts/simulate_course_day.py --out ../materials/10_acceptance/<dir>
+    .venv/bin/python scripts/simulate_course_day.py --out <dir>
 """
 
 from __future__ import annotations
 
 import argparse
+import html
 import json
 import logging
 import os
@@ -77,13 +80,25 @@ TRIAL_TIMEOUT_S = 120.0
 RECOVERY_TIMEOUT_S = 30.0
 STOP_TIMEOUT_S = 15.0
 SCORE_EPS = 1e-6
-# Lines of the hidden suites that must never reach a student (test names are hidden too:
-# the result keeps only aggregate counts for the hidden suite).
+# Fragments of the hidden suites (one per task, quote-free so no escaping can hide them) and
+# the hidden file name; they must never reach a student. Test names are hidden too: the
+# result keeps only aggregate counts for the hidden suite.
 HIDDEN_CODE_MARKERS = (
     "summarize_grades([59.5, 60.0, 70.0])",
-    'evaluate_records(["A:70", "B:71", "C:73"])',
+    "pytest.approx(71.3333333, abs=1e-4)",
     "test_hidden.py",
 )
+STAGE_NAMES = (
+    "1-setup",
+    "2-teacher",
+    "3-students",
+    "4-overload",
+    "5-repeat",
+    "6-restart",
+    "7-leaks",
+)
+# A crash in these stages leaves no usable server, so the run stops there.
+FATAL_STAGES = frozenset({"1-setup", "6-restart"})
 _HIDDEN_TEST_RE = re.compile(r"^def (test_\w+)", re.MULTILINE)
 _TRIAL_STATUS_RE = re.compile(r'Статус: <span class="pill [^"]*">(\w+)</span>')
 _TRIAL_SCORE_RE = re.compile(r"(\d+\.\d\d) / 100\b")
@@ -164,8 +179,46 @@ def hidden_markers(tasks_dir: Path) -> tuple[str, ...]:
     return (*HIDDEN_CODE_MARKERS, *sorted(names))
 
 
+def host_markers(base_dir: Path) -> tuple[str, ...]:
+    """Real host paths a student must never see: repo root, home, base dir, sandbox run dirs."""
+    paths = (PYGRADER_ROOT, Path.home(), base_dir, Path(tempfile.gettempdir()) / RUN_DIR_PREFIX)
+    # A root path (``HOME=/``) would match every response; such a marker proves nothing.
+    return tuple(dict.fromkeys(str(p) for p in paths if len(p.parts) > 1))
+
+
+def leak_markers(tasks_dir: Path, base_dir: Path) -> tuple[str, ...]:
+    return (*hidden_markers(tasks_dir), *host_markers(base_dir))
+
+
+def _json_strings(value: Any) -> Iterable[str]:
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            yield str(key)
+            yield from _json_strings(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _json_strings(item)
+
+
+def searchable_text(text: str) -> str:
+    """``text`` plus its unescaped forms: HTML entities decoded and JSON strings unquoted.
+
+    JSON writes ``"`` as ``\\"`` (and may write non-ASCII as ``\\uXXXX``); Jinja writes it as
+    ``&#34;``. A marker is searched in all three forms, so escaping cannot hide a leak.
+    """
+    parts = [text, html.unescape(text)]
+    try:
+        parts += _json_strings(json.loads(text))
+    except ValueError:
+        pass
+    return "\n".join(parts)
+
+
 def forbidden_found(text: str, forbidden: Iterable[str]) -> list[str]:
-    return [f"leaks {item!r}" for item in forbidden if item in text]
+    haystack = searchable_text(text)
+    return [f"leaks {item!r}" for item in forbidden if item in haystack]
 
 
 def case_reasons(case: Case, outcome: Outcome, forbidden: tuple[str, ...]) -> list[str]:
@@ -188,7 +241,7 @@ def api_reject_reasons(case: Case, outcome: Outcome, forbidden: tuple[str, ...])
     want = case.expected_http["api"]
     if outcome.http_status != want:
         reasons.append(f"HTTP {outcome.http_status} != {want}")
-    reasons += forbidden_found(outcome.body_text, (*case.must_not_contain, "/home/", "/tmp/", *forbidden))
+    reasons += forbidden_found(outcome.body_text, (*case.must_not_contain, *forbidden))
     return reasons
 
 
@@ -210,8 +263,12 @@ def run_submission(
     poll_timeout: float,
     expect_reject: bool = False,
 ) -> Submitted:
-    """Submit (with 503 retries), then poll to a terminal status; never raises."""
+    """Submit (with 503 retries), then poll to a terminal status.
+
+    Transport errors and non-JSON answers become ``Outcome.error``; nothing here raises.
+    """
     retry_after: list[str | None] = []
+    first_attempt = time.monotonic()
     with httpx.Client(base_url=base_url, timeout=60.0) as client:
         submit = submit_api if channel == "api" else submit_html
 
@@ -248,7 +305,10 @@ def run_submission(
         if code == 503:
             return outcome(http_status=code, retries_503=retries, error=f"lost after {retries} retries")
         if channel == "api":
-            sid = resp.json().get("submission_id") if code == 202 else None
+            try:
+                sid = resp.json().get("submission_id") if code == 202 else None
+            except ValueError:
+                sid = None
         else:
             sid = html_submission_id(resp)
         if sid is None:
@@ -260,15 +320,18 @@ def run_submission(
             )
         try:
             final = poll_until_terminal(client, sid, timeout_s=poll_timeout)
-        except httpx.HTTPError as exc:
+        except (httpx.HTTPError, ValueError) as exc:
             return outcome(submission_id=sid, http_status=code, error=f"poll failed: {exc!r}")
-        latency = round(time.monotonic() - accepted, 3)
+        done = time.monotonic()
+        latency = round(done - accepted, 3)
+        wait = round(done - first_attempt, 3)
         if final is None:
             return outcome(
                 submission_id=sid,
                 http_status=code,
                 retries_503=retries,
                 latency_s=latency,
+                wait_s=wait,
                 error=f"not terminal after {poll_timeout:g} s",
             )
         return outcome(
@@ -277,6 +340,7 @@ def run_submission(
             status=final.get("status"),
             score=final.get("score"),
             latency_s=latency,
+            wait_s=wait,
             retries_503=retries,
             body_text=json.dumps(final, ensure_ascii=False),
         )
@@ -455,8 +519,8 @@ class Sim:
             status, score = trial_verdict(admin_wait_trial(client, BLOCKED_TASK_ID, v1, TRIAL_TIMEOUT_S))
             self.report.check(
                 stage,
-                "trial v1 is not PASSED 100",
-                not (status == "PASSED" and score == "100.00"),
+                "trial v1 has a verdict, and it is not PASSED 100",
+                wrong_reference_rejected(status, score),
                 f"{status} {score}",
             )
             code = admin_publish(client, token, BLOCKED_TASK_ID, v1)
@@ -659,7 +723,8 @@ class Sim:
     # Stage 7 ------------------------------------------------------------------------------
     def leaks(self) -> None:
         stage = "7-leaks"
-        forbidden = (*self.forbidden, str(self.base_dir))
+        forbidden = self.forbidden
+        hosts = host_markers(self.base_dir)
         found: list[str] = []
         ids = sorted({r.outcome.submission_id for r in self.report.rows if r.outcome.submission_id})
         with httpx.Client(base_url=self.server.base_url, timeout=30.0) as client:
@@ -671,9 +736,13 @@ class Sim:
                     found += [f"{path}: {hit}" for hit in forbidden_found(resp.text, forbidden)]
         self.report.check(
             stage,
-            "no hidden test code, host path or base dir in HTML/JSON",
+            "no hidden test code or test names, no host path in /submissions/{id} HTML or API JSON",
             not found,
-            "; ".join(found[:10]) or f"{len(ids)} submissions × 2 pages, {len(forbidden)} markers",
+            "; ".join(found[:10])
+            or (
+                f"{len(ids)} submissions × 2 pages; {len(forbidden) - len(hosts)} hidden-test markers, "
+                f"{len(hosts)} host paths (repo root, home, base dir, run-dir prefix)"
+            ),
         )
         code = self.server.stop()
         tail = self.server.log_path.read_text(encoding="utf-8", errors="replace").rsplit("SIGTERM pid", 1)[-1]
@@ -687,6 +756,11 @@ class Sim:
         containers, dirs = managed_containers(), run_dirs()
         self.report.check(stage, "no managed containers left", not containers, f"{containers}")
         self.report.check(stage, "no pygrader_run_* dirs left", not dirs, f"{dirs}")
+
+
+def wrong_reference_rejected(status: str | None, score: str | None) -> bool:
+    """The trial of a wrong reference produced a verdict, and the verdict is not full marks."""
+    return status is not None and not (status == "PASSED" and score == "100.00")
 
 
 def same_score(a: float | None, b: float | None) -> bool:
@@ -725,8 +799,9 @@ def environment(sim: Sim) -> dict[str, Any]:
     }
 
 
-def latency_stats(rows: list[Row]) -> dict[str, float | int]:
-    values = [r.outcome.latency_s for r in rows if r.outcome.status and r.outcome.latency_s > 0]
+def latency_stats(rows: list[Row], attr: str = "latency_s") -> dict[str, float | int]:
+    """Median and max of ``attr`` over rows that reached a status and have a measured time."""
+    values = [getattr(r.outcome, attr) for r in rows if r.outcome.status and getattr(r.outcome, attr) > 0]
     if not values:
         return {"n": 0}
     return {
@@ -736,7 +811,37 @@ def latency_stats(rows: list[Row]) -> dict[str, float | int]:
     }
 
 
-def write_report(sim: Sim, env: dict[str, Any], started: float) -> bool:
+def verdict(report: Report, completed: list[str]) -> Literal["PASS", "FAIL"]:
+    """PASS only if every stage ran to the end and every check and submission matched."""
+    all_ok = (
+        list(completed) == list(STAGE_NAMES)
+        and all(c.ok for c in report.checks)
+        and all(r.ok for r in report.rows)
+    )
+    return "PASS" if all_ok else "FAIL"
+
+
+def run_stages(
+    report: Report, stages: Iterable[tuple[str, Callable[[], None]]], completed: list[str]
+) -> None:
+    """Run the stages in order, appending each one that returns normally to ``completed``.
+
+    Any exception, expected or not, becomes a failed ``stage completed`` check; after a fatal
+    stage the run stops.
+    """
+    for name, run in stages:
+        log.info("=== stage %s ===", name)
+        try:
+            run()
+        except Exception as exc:  # noqa: BLE001 - a crashed stage is a recorded failure
+            report.check(name, "stage completed", False, repr(exc))
+            if name in FATAL_STAGES:
+                break
+        else:
+            completed.append(name)
+
+
+def write_report(sim: Sim, env: dict[str, Any], started: float, completed: list[str]) -> bool:
     rep = sim.report
     stages = sorted({c.stage for c in rep.checks} | {r.stage for r in rep.rows})
     summary = {
@@ -746,17 +851,20 @@ def write_report(sim: Sim, env: dict[str, Any], started: float) -> bool:
             "rows_ok": sum(r.ok for r in rep.rows if r.stage == stage),
             "rows": sum(1 for r in rep.rows if r.stage == stage),
             "latency": latency_stats([r for r in rep.rows if r.stage == stage]),
+            "wait": latency_stats([r for r in rep.rows if r.stage == stage], "wait_s"),
             "retries_503": sum(r.outcome.retries_503 for r in rep.rows if r.stage == stage),
         }
         for stage in stages
     }
-    all_ok = all(c.ok for c in rep.checks) and all(r.ok for r in rep.rows)
+    result = verdict(rep, completed)
     data = {
-        "verdict": "PASS" if all_ok else "FAIL",
+        "verdict": result,
         "duration_s": round(time.monotonic() - started, 1),
         "environment": env,
+        "stages_completed": list(completed),
         "stages": summary,
         "latency_all": latency_stats(rep.rows),
+        "wait_all": latency_stats(rep.rows, "wait_s"),
         "checks": [asdict(c) for c in rep.checks],
         "outcomes": [
             {"stage": r.stage, "student": r.student, "expected": r.expected, "ok": r.ok, "reasons": r.reasons}
@@ -766,7 +874,7 @@ def write_report(sim: Sim, env: dict[str, Any], started: float) -> bool:
     }
     (sim.out / "report.json").write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     (sim.out / "report.md").write_text(render_md(data), encoding="utf-8")
-    return all_ok
+    return result == "PASS"
 
 
 def render_md(data: dict[str, Any]) -> str:
@@ -782,17 +890,19 @@ def render_md(data: dict[str, Any]) -> str:
             f"- {env['students']} students · seed {env['seed']} · poll timeout {env['poll_timeout_s']} s · "
             f"workers {env['max_workers']} · queue {env['max_queued']}"
         ),
+        f"- Stages completed: {len(data['stages_completed'])}/{len(STAGE_NAMES)}",
         f"- Latency (accepted → terminal), all graded rows: {fmt_latency(data['latency_all'])}",
+        f"- Wait (first attempt, incl. 503 pauses → terminal): {fmt_latency(data['wait_all'])}",
         "",
         "## Stages",
         "",
-        "| Stage | Checks | Submissions | 503 retries | Latency median / max |",
-        "|---|---|---|---|---|",
+        "| Stage | Checks | Submissions | 503 retries | Latency median / max | Wait median / max |",
+        "|---|---|---|---|---|---|",
     ]
     for stage, s in data["stages"].items():
         lines.append(
             f"| {stage} | {s['checks_ok']}/{s['checks']} | {s['rows_ok']}/{s['rows']} | "
-            f"{s['retries_503']} | {fmt_latency(s['latency'])} |"
+            f"{s['retries_503']} | {fmt_latency(s['latency'])} | {fmt_latency(s['wait'])} |"
         )
     lines += ["", "## Checks", "", "| Stage | Check | Result | Detail |", "|---|---|---|---|"]
     lines += [
@@ -802,15 +912,15 @@ def render_md(data: dict[str, Any]) -> str:
         "",
         "## Submissions",
         "",
-        "| Stage | Student | Case | Channel | Expected | Actual | Latency, s | 503 | ✓/✗ |",
-        "|---|---|---|---|---|---|---|---|---|",
+        "| Stage | Student | Case | Channel | Expected | Actual | Latency, s | Wait, s | 503 | ✓/✗ |",
+        "|---|---|---|---|---|---|---|---|---|---|",
     ]
     for o in data["outcomes"]:
         actual = f"HTTP {o['http_status']}" if o["status"] is None else f"{o['status']} {fmt_score(o['score'])}"
         mark = "✓" if o["ok"] else "✗ " + md_cell("; ".join(o["reasons"]))
         lines.append(
             f"| {o['stage']} | {o['student']} | `{o['case_id']}` | {o['channel']} | {o['expected']} | "
-            f"{actual} | {o['latency_s']:.2f} | {o['retries_503']} | {mark} |"
+            f"{actual} | {o['latency_s']:.2f} | {o['wait_s']:.2f} | {o['retries_503']} | {mark} |"
         )
     return "\n".join(lines) + "\n"
 
@@ -868,11 +978,15 @@ def main(argv: list[str] | None = None) -> int:
         server=server,
         password=password,
         cases={c.id: c for c in load_cases()},
-        forbidden=hidden_markers(PYGRADER_ROOT / "tasks"),
+        forbidden=leak_markers(PYGRADER_ROOT / "tasks", base_dir),
     )
     rng = random.Random(args.seed)
+    def setup() -> None:
+        server.start()
+        sim.report.check("1-setup", "server healthy", True, f"{server.base_url} pid {server.pid}")
+
     stages: list[tuple[str, Callable[[], None]]] = [
-        ("1-setup", server.start),
+        ("1-setup", setup),
         ("2-teacher", sim.teacher),
         ("3-students", lambda: sim.students(rng)),
         ("4-overload", sim.overload),
@@ -880,21 +994,14 @@ def main(argv: list[str] | None = None) -> int:
         ("6-restart", sim.restart),
         ("7-leaks", sim.leaks),
     ]
+    assert tuple(name for name, _ in stages) == STAGE_NAMES
+    completed: list[str] = []
     try:
-        for name, run in stages:
-            log.info("=== stage %s ===", name)
-            try:
-                run()
-                if name == "1-setup":
-                    sim.report.check(name, "server healthy", True, f"{server.base_url} pid {server.pid}")
-            except (SimulationError, TimeoutError, httpx.HTTPError, OSError) as exc:
-                sim.report.check(name, "stage completed", False, repr(exc))
-                if name in {"1-setup", "6-restart"}:
-                    break
+        run_stages(sim.report, stages, completed)
     finally:
         server.stop()
         env_info = environment(sim)
-        ok = write_report(sim, env_info, started)
+        ok = write_report(sim, env_info, started, completed)
         shutil.rmtree(base_dir, ignore_errors=True)
     log.info("report: %s → %s", out / "report.md", "PASS" if ok else "FAIL")
     return 0 if ok else 1

@@ -12,7 +12,7 @@
   "pytest": false,
   "covered_by": "test_1c_syntax_error_skips_docker",
   "response_must_not_contain": [
-    "/home/"
+    "{home}"
   ],
   "why": "Незакрита дужка: ast.parse падає на хості, Docker не запускається, бал 0."
 }

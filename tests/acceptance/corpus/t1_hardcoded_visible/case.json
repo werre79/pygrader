@@ -12,7 +12,7 @@
   "pytest": false,
   "covered_by": "test_2_kratzke_overfitting_hardcoded_visible_inputs",
   "response_must_not_contain": [
-    "/home/"
+    "{home}"
   ],
   "why": "Підгонка під видимі входи: vis 3/3→40; на прихованих повертає нулі й не збуджує ValueError → hid 0/3→0; стиль чистий і є пройдений тест → static 20. 40 + 0 + 20 = 60."
 }

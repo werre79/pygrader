@@ -1029,3 +1029,11 @@ def test_draft_only_task_is_404_for_students_and_api(web: SimpleNamespace) -> No
     assert api.status_code == 404
     assert all(t["id"] != "demo_sum" for t in web.client.get("/api/v1/tasks").json())
     assert "demo_sum" not in web.client.get("/").text
+
+
+def test_unit_tests_never_scan_the_real_temp_dir() -> None:
+    import pygrader.sandbox
+    import pygrader.web.app
+
+    assert pygrader.web.app.cleanup_orphan_run_dirs is not pygrader.sandbox.cleanup_orphan_run_dirs
+    assert pygrader.web.app.cleanup_orphan_run_dirs("docker", "img", owner="web") == 0

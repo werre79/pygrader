@@ -1,7 +1,9 @@
 """Acceptance corpus of realistic student submissions: loader and payload builders.
 
 Each case lives in ``tests/acceptance/corpus/<case_id>/`` as ``case.json`` plus a ``files/``
-directory. The pytest acceptance test and the course-day simulation script both read the
+directory. ``response_must_not_contain`` may use the host tokens ``{home}`` and ``{tmp}``: the
+loader replaces them with this machine's home and temp directories, so a leak check looks for
+the real host paths instead of a guessed ``/home/``. The pytest acceptance test and the course-day simulation script both read the
 corpus through this module, so the expectations are written once.
 """
 
@@ -10,7 +12,9 @@ from __future__ import annotations
 import io
 import json
 import random
+import tempfile
 import zipfile
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, get_args
@@ -50,6 +54,13 @@ _OPTIONAL_KEYS = frozenset(
 )
 
 
+# Host-path tokens for ``response_must_not_contain``; resolved at load time, on this machine.
+HOST_TOKENS: dict[str, Callable[[], Path]] = {
+    "{home}": Path.home,
+    "{tmp}": lambda: Path(tempfile.gettempdir()),
+}
+
+
 class CorpusCaseError(ValueError):
     """Raised when a corpus case directory holds malformed or contradictory metadata."""
 
@@ -79,6 +90,24 @@ def _str_tuple(case_id: str, key: str, value: object) -> tuple[str, ...]:
     if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
         raise CorpusCaseError(f"case {case_id}: {key} must be a list of strings")
     return tuple(value)
+
+
+def _expand_host_tokens(markers: tuple[str, ...]) -> tuple[str, ...]:
+    """Replace host tokens with real paths; drop a marker whose path is the filesystem root.
+
+    A root (``HOME=/`` in some containers) would turn the marker into ``/``, which every
+    response contains, so such a marker cannot tell a leak from normal output.
+    """
+    expanded: list[str] = []
+    for marker in markers:
+        value: str | None = marker
+        for token, resolve in HOST_TOKENS.items():
+            if value is not None and token in value:
+                path = resolve()
+                value = value.replace(token, str(path)) if len(path.parts) > 1 else None
+        if value is not None:
+            expanded.append(value)
+    return tuple(expanded)
 
 
 def _optional_score(case_id: str, key: str, value: object) -> float | None:
@@ -164,8 +193,8 @@ def _parse_case(case_dir: Path) -> Case:
         deterministic=data["deterministic"],
         expected_http=dict(expected_http),
         must_contain=_str_tuple(label, "response_must_contain", data.get("response_must_contain", [])),
-        must_not_contain=_str_tuple(
-            label, "response_must_not_contain", data.get("response_must_not_contain", [])
+        must_not_contain=_expand_host_tokens(
+            _str_tuple(label, "response_must_not_contain", data.get("response_must_not_contain", []))
         ),
         covered_by=covered_by,
         pytest=data["pytest"],
