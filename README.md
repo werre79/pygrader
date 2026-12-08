@@ -10,6 +10,7 @@
 ![Ruff](https://img.shields.io/badge/стиль-Ruff-D7FF64?logo=ruff&logoColor=black)
 ![FastAPI](https://img.shields.io/badge/веб-FastAPI-009688?logo=fastapi&logoColor=white)
 ![Tests](https://img.shields.io/badge/тести-399-brightgreen)
+![License: MIT](https://img.shields.io/badge/ліцензія-MIT-yellow)
 
 </div>
 
@@ -220,3 +221,7 @@ tasks/<task_id>/
 - Сервер розрахований на локальну мережу: HTTPS і облікових записів студентів немає.
 - Поки що є один профіль пісочниці, `cs1` (Python 3.14 + pytest), для вступних курсів програмування.
 - Межу ізоляції прихованого прогону описано в розділі [«Захист від обману»](#захист-від-обману).
+
+## Ліцензія
+
+[MIT](LICENSE): код можна вільно використовувати, змінювати й поширювати, зберігаючи повідомлення про авторство.
