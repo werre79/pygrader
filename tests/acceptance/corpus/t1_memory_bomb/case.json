@@ -17,5 +17,5 @@
   "response_must_not_contain": [
     "{home}"
   ],
-  "why": "bytearray 512 МБ при ліміті 256 МБ — OOM (під навантаженням можливий TIMEOUT), бал 0."
+  "why": "bytearray 512 МіБ при ліміті 256 МіБ — OOM (під навантаженням можливий TIMEOUT), бал 0."
 }

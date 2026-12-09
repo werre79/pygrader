@@ -358,7 +358,7 @@ def build_admin_router(
             submitted, task_id, visible=visible, hidden=hidden, reference=reference
         )
         if task_id and store.is_id_taken(task_id):
-            errors.insert(0, f"Задача з ідентифікатором «{task_id}» вже існує — оберіть інший")
+            errors.insert(0, f"Завдання з ідентифікатором «{task_id}» вже існує — оберіть інший")
         version = None
         if not errors and spec is not None and reference is not None:
             try:
@@ -372,7 +372,7 @@ def build_admin_router(
                     base_version=None,
                 )
             except TaskExistsError:
-                errors.append(f"Задача з ідентифікатором «{task_id}» вже існує — оберіть інший")
+                errors.append(f"Завдання з ідентифікатором «{task_id}» вже існує — оберіть інший")
         if version is None:
             return form_page(
                 request,
@@ -399,7 +399,7 @@ def build_admin_router(
         try:
             return store.resolve_version(task_id, store.read_meta(task_id).latest_version)
         except (TaskNotFoundError, InfraConfigError) as exc:
-            return message(request, "Задачу не знайдено", str(exc), 404)
+            return message(request, "Завдання не знайдено", str(exc), 404)
 
     @router.get("/admin/tasks/{task_id}/edit", response_class=HTMLResponse)
     def edit_task_form(request: Request, task_id: str) -> HTMLResponse:
@@ -450,7 +450,7 @@ def build_admin_router(
                 )
             except VersionConflictError:
                 status = 409
-                errors.append("Задачу вже змінено в іншому вікні — відкрийте форму заново")
+                errors.append("Завдання вже змінено в іншому вікні — відкрийте форму заново")
         if version is None:
             return form_page(
                 request,
@@ -496,7 +496,7 @@ def build_admin_router(
         try:
             await run_in_threadpool(store_for(request).set_hidden, task_id, hidden)
         except (TaskNotFoundError, InfraConfigError) as exc:
-            return message(request, "Задачу не знайдено", str(exc), 404)
+            return message(request, "Завдання не знайдено", str(exc), 404)
         return RedirectResponse("/admin", status_code=303)
 
     @router.post("/admin/tasks/{task_id}/hide")

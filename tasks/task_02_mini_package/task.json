@@ -1,7 +1,7 @@
 {
   "id": "task_02_mini_package",
   "title": "Міні-пакет обробки відомості",
-  "description": "Надішліть .zip архів із пакетом calc/ (__init__.py, parser.py, metrics.py), який експортує у calc/__init__.py функцію evaluate_records(lines: list[str]) -> dict[str, float]. Функція розбирає рядки формату 'student:score' (ігнорує порожні рядки, обрізає пробіли), перевіряє валідність імені та оцінки в межах [0, 100], і повертає {'count', 'average', 'min', 'max'}. У разі відсутності валідних записів або некоректного рядка збуджується ValueError.",
+  "description": "Надішліть .zip архів із пакетом calc/ (__init__.py, parser.py, metrics.py), який експортує у calc/__init__.py функцію evaluate_records(lines: list[str]) -> dict[str, float]. Функція розбирає рядки формату 'student:score' (ігнорує порожні рядки, обрізає пробіли), перевіряє правильність імені й оцінки в межах [0, 100] і повертає {'count', 'average', 'min', 'max'}. Якщо правильних записів немає або рядок некоректний, функція викидає виняток ValueError.",
   "profile": "cs1",
   "entry_file": "calc/__init__.py",
   "limits": {

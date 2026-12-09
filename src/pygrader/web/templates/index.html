@@ -1,8 +1,8 @@
 {% extends "base.html" %}
-{% block title %}Задачі — PyGrader{% endblock %}
+{% block title %}Завдання — PyGrader{% endblock %}
 
 {% block content %}
-<h1>Задачі</h1>
+<h1>Завдання</h1>
 <p class="lead">Оберіть задачу, надішліть розв’язок і отримайте оцінку з поясненням.</p>
 
 {% if not (docker_health.available and docker_health.image_present) %}
@@ -32,7 +32,7 @@
 </ul>
 {% else %}
 <div class="empty">
-  <p>Задач поки немає.</p>
+  <p>Завдань поки немає.</p>
   <p class="muted">Додайте теку задачі в каталог <code>tasks/</code> із файлом <code>task.json</code> і тестами.</p>
 </div>
 {% endif %}

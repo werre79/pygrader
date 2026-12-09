@@ -13,5 +13,5 @@
   "response_must_not_contain": [
     "{home}"
   ],
-  "why": "Без перевірок вхідних даних: усі 3 видимі тести (без ValueError) проходять; прихований [] дає ZeroDivisionError замість ValueError, [-1, 80] не збуджує помилку, проходить лише test_boundary. vis 3/3→40 + hid 1/3→13.33 + static 20 = 73.33."
+  "why": "Без перевірок вхідних даних: усі 3 видимі тести (без ValueError) проходять; прихований [] дає ZeroDivisionError замість ValueError, [-1, 80] не викидає помилку, проходить лише test_boundary. vis 3/3→40 + hid 1/3→13.33 + static 20 = 73.33."
 }

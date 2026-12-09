@@ -1,19 +1,19 @@
 {% extends "base.html" %}
-{% block title %}Задачі викладача — PyGrader{% endblock %}
+{% block title %}Завдання викладача — PyGrader{% endblock %}
 {% block content %}
 <div class="admin-head">
-  <h1>Задачі викладача</h1>
+  <h1>Завдання викладача</h1>
   {% include "admin/_logout.html" %}
 </div>
 <p><a class="btn btn-primary" href="/admin/tasks/new">Нова задача</a></p>
 
 {% for error in errors %}
-<div class="notice notice-bad" role="alert"><strong>Задачу не завантажено:</strong> {{ error }}</div>
+<div class="notice notice-bad" role="alert"><strong>Завдання не завантажено:</strong> {{ error }}</div>
 {% endfor %}
 
 <table class="admin-table">
   <thead>
-    <tr><th scope="col">Задача</th><th scope="col">Стан</th><th scope="col">Дії</th></tr>
+    <tr><th scope="col">Завдання</th><th scope="col">Стан</th><th scope="col">Дії</th></tr>
   </thead>
   <tbody>
   {% for row in rows %}
