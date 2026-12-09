@@ -128,7 +128,7 @@
   <dl>
     <dt>Статус</dt><dd><code>{{ result.status }}</code></dd>
     <dt>Бал</dt><dd>{% if result.score is not none %}{{ "%.2f"|format(result.score) }} / {{ "%.2f"|format(result.max_score) }}{% else %}Н/Д{% endif %}</dd>
-    <dt>Задача</dt><dd><code>{{ result.task_id }}</code></dd>
+    <dt>Завдання</dt><dd><code>{{ result.task_id }}</code></dd>
     <dt>Файл</dt><dd><code>{{ result.filename }}</code></dd>
     <dt>Тривалість</dt><dd>{{ result.duration_ms }} мс</dd>
     <dt>ID подання</dt><dd><code>{{ result.submission_id }}</code></dd>

@@ -15,14 +15,14 @@
 {% endmacro %}
 {% block title %}{% if mode == "new" %}Нова задача{% else %}Редагування {{ task_id }}{% endif %} — PyGrader{% endblock %}
 {% block content %}
-<a class="back-link" href="/admin">← Задачі викладача</a>
+<a class="back-link" href="/admin">← Завдання викладача</a>
 <h1>{% if mode == "new" %}Нова задача{% else %}Редагування задачі <code>{{ task_id }}</code>{% endif %}</h1>
 {% if copy_from %}<p class="lead">Копія задачі <code>{{ copy_from }}</code>: порожні поля файлів беруть тести з оригіналу; еталонний розв'язок потрібно завантажити.</p>{% endif %}
 {% if mode == "edit" %}<p class="lead">Збереження створить нову версію-чернетку. Студенти бачитимуть попередню опубліковану версію, доки ви не опублікуєте нову.</p>{% endif %}
 
 {% if errors %}
 <div class="notice notice-bad" role="alert">
-  <strong>Задачу не збережено. Виправте помилки:</strong>
+  <strong>Завдання не збережено. Виправте помилки:</strong>
   <ul class="errors">{% for e in errors %}<li>{{ e }}</li>{% endfor %}</ul>
 </div>
 {% endif %}
@@ -61,7 +61,7 @@
     <legend>Обмеження на один запуск</legend>
     <div class="field-row">
       {{ num("timeout_s", "Час, с", "1", "від %g до %g" % bounds.timeout_s) }}
-      {{ num("memory_mb", "Пам'ять, МБ", "1", "від %g до %g" % bounds.memory_mb) }}
+      {{ num("memory_mb", "Пам’ять, МіБ", "1", "від %g до %g" % bounds.memory_mb) }}
       {{ num("cpus", "Процесори", "0.1", "від %g до %g" % bounds.cpus) }}
       {{ num("pids_limit", "Процеси", "1", "від %g до %g" % bounds.pids_limit) }}
     </div>
@@ -70,7 +70,7 @@
 
   <fieldset class="field">
     <legend>Файли</legend>
-    <p class="hint">Разом не більше {{ max_body_mb }} МБ за одне збереження. Файли тестів — <code>test_*.py</code> або <code>*_test.py</code>; допоміжні файли (дані, модулі) можна додати поруч.
+    <p class="hint">Разом не більше {{ max_body_mb }} МіБ за одне збереження. Файли тестів — <code>test_*.py</code> або <code>*_test.py</code>; допоміжні файли (дані, модулі) можна додати поруч.
     {% if current_files %}Порожнє поле — залишити поточні файли; вибрані файли повністю замінюють набір.{% endif %}</p>
     <div class="field">
       <label for="tests_visible">Видимі тести (студент бачить кожен тест)</label>

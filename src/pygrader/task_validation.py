@@ -29,7 +29,7 @@ MAX_SUITE_FILES = 50
 
 _LIMIT_LABELS = {
     "timeout_s": "Час на запуск (с)",
-    "memory_mb": "Пам'ять (МБ)",
+    "memory_mb": "Пам’ять (МіБ)",
     "cpus": "Процесори",
     "pids_limit": "Кількість процесів",
 }

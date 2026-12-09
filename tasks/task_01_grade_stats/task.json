@@ -1,7 +1,7 @@
 {
   "id": "task_01_grade_stats",
   "title": "Аналіз оцінок групи",
-  "description": "Реалізуйте у файлі solution.py функцію summarize_grades(grades: list[int | float]) -> dict[str, float | int]. Функція повертає словник із ключами 'count' (кількість оцінок), 'average' (середнє арифметичне), 'min', 'max' та 'passed' (кількість оцінок >= 60). Якщо список порожній або містить значення поза діапазоном [0, 100], функція повинна збуджувати ValueError.",
+  "description": "Реалізуйте у файлі solution.py функцію summarize_grades(grades: list[int | float]) -> dict[str, float | int]. Функція повертає словник із ключами 'count' (кількість оцінок), 'average' (середнє арифметичне), 'min', 'max' і 'passed' (кількість оцінок >= 60). Якщо список порожній або містить значення поза діапазоном [0, 100], функція викидає виняток ValueError.",
   "profile": "cs1",
   "entry_file": "solution.py",
   "limits": {

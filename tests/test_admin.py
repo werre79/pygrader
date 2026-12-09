@@ -204,7 +204,7 @@ def test_new_task_form_explains_formats(admin: SimpleNamespace) -> None:
     assert "лише стандартну бібліотеку й pytest" in page
     assert "сума = 100" in page
     assert "Розширені налаштування Ruff" in page
-    assert "3 МБ" in page
+    assert "3 МіБ" in page
 
 
 def test_create_invalid_task_shows_errors_and_keeps_values(admin: SimpleNamespace) -> None:
