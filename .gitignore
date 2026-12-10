@@ -5,3 +5,7 @@ data/
 .ruff_cache/
 .superpowers/
 *.egg-info/
+
+# Thesis/materials PDFs must never reach the public repo (kept/versioned only in the local root repo)
+*.pdf
+*.PDF
