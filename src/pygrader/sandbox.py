@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+import secrets
 import stat
 import subprocess
 import tempfile
@@ -22,6 +23,7 @@ from pygrader.models import (
     TestCaseResult,
     VisibleSuiteResult,
 )
+from pygrader.report_channel import MAX_CHANNEL_BYTES, parse_report_channel
 from pygrader.suite_discovery import stage_tests_with_canary
 from pygrader.utils import cleanup_tree, pid_is_alive, start_stopwatch
 
@@ -191,6 +193,8 @@ def _build_docker_cmd(
     submission_dir: Path,
     staging_dir: Path,
     report_dir: Path,
+    channel_dir: Path,
+    channel_token: str,
 ) -> list[str]:
     return [
         docker_bin,
@@ -226,6 +230,8 @@ def _build_docker_cmd(
         "HOME=/tmp",
         "-e",
         "PYTHONPATH=/workspace/submission",
+        "-e",
+        f"PYGRADER_CHANNEL_TOKEN={channel_token}",
         "-w",
         "/workspace",
         "-v",
@@ -234,6 +240,8 @@ def _build_docker_cmd(
         f"{staging_dir}:/workspace/tests:ro",
         "-v",
         f"{report_dir}:/workspace/report:rw",
+        "-v",
+        f"{channel_dir}:/workspace/channel:rw",
         image,
         "pytest",
         "/workspace/tests",
@@ -241,6 +249,10 @@ def _build_docker_cmd(
         "--continue-on-collection-errors",
         "-p",
         "no:cacheprovider",
+        # Trusted result channel: the host scores the suite from this plugin's live stream,
+        # not from the student-writable junit.xml. The plugin is baked into the image.
+        "-p",
+        "pygrader_report_channel",
     ]
 
 
@@ -446,6 +458,34 @@ class _ContainerExecution:
     container_state: _ContainerState
     stdout_bytes: bytes
     stderr_bytes: bytes
+    channel_bytes: bytes = b""
+    channel_overflow: bool = False
+
+
+def _drain_channel_fd(fd: int, buf: bytearray, cap: int) -> bool:
+    """Non-blocking read of all currently buffered FIFO bytes. Returns True on overflow.
+
+    The host holds the read end open the whole run, so ``b""`` only means "nothing buffered
+    right now"; the loop and a final drain after container exit together capture every event.
+    Reading continues past ``cap`` (discarding) so a flooding writer cannot block on a full pipe.
+    """
+    if fd < 0:
+        return False
+    overflow = False
+    while True:
+        try:
+            chunk = os.read(fd, 65536)
+        except BlockingIOError:
+            break
+        except OSError:
+            break
+        if not chunk:
+            break
+        if len(buf) < cap:
+            buf.extend(chunk[: cap - len(buf)])
+        if len(buf) >= cap:
+            overflow = True
+    return overflow
 
 
 def _run_container_with_watchdog(
@@ -455,10 +495,13 @@ def _run_container_with_watchdog(
     container_name: str,
     report_dir: Path,
     timeout_s: int,
+    channel_read_fd: int = -1,
 ) -> _ContainerExecution | str:
     """Spawn Docker container, stream-drain outputs, and enforce wall/report-dir limits."""
     stdout_buf = bytearray()
     stderr_buf = bytearray()
+    channel_buf = bytearray()
+    channel_overflow = False
     timed_out = False
     watchdog_err: str | None = None
     container_state = _ContainerState()
@@ -487,6 +530,8 @@ def _run_container_with_watchdog(
         spawned = time.monotonic()
         deadline: float | None = None  # set once the container has actually started
         while proc.poll() is None:
+            if _drain_channel_fd(channel_read_fd, channel_buf, MAX_CHANNEL_BYTES):
+                channel_overflow = True
             watchdog_err = check_report_dir_limits(report_dir)
             if watchdog_err is not None:
                 _kill_container(docker_bin, container_name)
@@ -515,6 +560,9 @@ def _run_container_with_watchdog(
 
         t_out.join(timeout=2)
         t_err.join(timeout=2)
+        # Final drain after exit: all events the plugin wrote are now buffered in the FIFO.
+        if _drain_channel_fd(channel_read_fd, channel_buf, MAX_CHANNEL_BYTES):
+            channel_overflow = True
 
         if watchdog_err is None and not timed_out and start_err is None:
             # Inspect cgroup/runtime state before rm -f deletes container metadata (hence no --rm).
@@ -531,6 +579,8 @@ def _run_container_with_watchdog(
         container_state=container_state,
         stdout_bytes=bytes(stdout_buf),
         stderr_bytes=bytes(stderr_buf),
+        channel_bytes=bytes(channel_buf),
+        channel_overflow=channel_overflow,
     )
 
 
@@ -583,6 +633,7 @@ def run_sandboxed_pytest(
     elapsed_ms = start_stopwatch(clock=time.monotonic)
 
     tmp_path = Path(tempfile.mkdtemp(prefix=f"{RUN_DIR_PREFIX}{os.getpid()}_"))
+    channel_read_fd = -1
     try:
         staging_dir = tmp_path / "tests"
         report_dir = tmp_path / "report"
@@ -591,6 +642,20 @@ def run_sandboxed_pytest(
         # the container never traverses it, while other host users cannot read staged hidden
         # tests or plant a junit.xml. Only the mounted report_dir must be writable by SANDBOX_UID.
         os.chmod(report_dir, 0o777)
+
+        # Trusted result channel: a SEPARATE mount from the report dir, because
+        # check_report_dir_limits rejects a FIFO (a non-regular file) there. The host opens the
+        # read end before `docker run`, so the plugin's blocking open never waits and the fd
+        # predates the container; a later unlink/replace by the student cannot revoke events the
+        # host already consumed (fail-closed: too few events -> SANDBOX_ERROR).
+        channel_dir = tmp_path / "channel"
+        channel_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(channel_dir, 0o777)
+        channel_path = channel_dir / "events"
+        os.mkfifo(channel_path, 0o666)
+        os.chmod(channel_path, 0o666)  # defeat umask so SANDBOX_UID can open it for writing
+        channel_token = secrets.token_hex(16)
+        channel_read_fd = os.open(channel_path, os.O_RDONLY | os.O_NONBLOCK)
 
         try:
             expected_names, canary_name = stage_tests_with_canary(tests_dir, staging_dir)
@@ -613,6 +678,8 @@ def run_sandboxed_pytest(
             submission_dir.resolve(),
             staging_dir,
             report_dir,
+            channel_dir,
+            channel_token,
         )
 
         outcome = _run_container_with_watchdog(
@@ -621,6 +688,7 @@ def run_sandboxed_pytest(
             container_name=container_name,
             report_dir=report_dir,
             timeout_s=limits.timeout_s,
+            channel_read_fd=channel_read_fd,
         )
         if isinstance(outcome, str):
             return (
@@ -721,17 +789,51 @@ def run_sandboxed_pytest(
                 f"Execution aborted abnormally without JUnit report (exit {outcome.returncode})",
             )
 
-        verdict, passed, total, cases, reason = parse_and_verify_junit(
+        def _sandbox_error(reason: str) -> tuple[VisibleSuiteResult | HiddenSuiteResult, str]:
+            return (
+                _build_suite_result(
+                    "SANDBOX_ERROR", elapsed_ms(), 0, total_expected, [], include_cases=include_cases
+                ),
+                reason,
+            )
+
+        # The verdict is computed from the trusted live stream, never from the student-writable
+        # junit.xml. The file is still fully verified and must corroborate the stream's pass
+        # count, so an atexit/post-finalization rewrite of junit.xml now contradicts the stream.
+        if outcome.channel_overflow:
+            return _sandbox_error("Result channel exceeded size limit")
+        channel = parse_report_channel(
+            outcome.channel_bytes, expected_names, canary_name, channel_token
+        )
+        if not channel.ok:
+            return _sandbox_error(channel.error or "Result channel verification failed")
+
+        verdict, file_passed, total, cases, reason = parse_and_verify_junit(
             junit_path,
             expected_names,
             canary_name,
             include_cases=include_cases,
         )
+        if verdict != "OK":
+            return (
+                _build_suite_result(
+                    verdict, elapsed_ms(), 0, total, [], include_cases=include_cases
+                ),
+                reason,
+            )
+        if channel.passed != file_passed:
+            return _sandbox_error("Live result stream and JUnit report disagree")
+
         return (
             _build_suite_result(
-                verdict, elapsed_ms(), passed, total, cases, include_cases=include_cases
+                "OK", elapsed_ms(), channel.passed, total, cases, include_cases=include_cases
             ),
-            reason,
+            None,
         )
     finally:
+        if channel_read_fd >= 0:
+            try:
+                os.close(channel_read_fd)
+            except OSError:
+                pass
         _cleanup_temp_dir(tmp_path, docker_bin, image, owner=owner)

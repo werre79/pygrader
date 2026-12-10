@@ -21,7 +21,19 @@ _TRAVERSABLE_DIR_MODE = 0o755
 # with one of these names would replace interpreter startup hooks, the test runner, its
 # dependencies, or the standard library before any task test runs.
 _SANDBOX_RUNTIME_MODULES = frozenset(
-    {"sitecustomize", "usercustomize", "pytest", "_pytest", "pluggy", "iniconfig", "packaging", "pygments"}
+    {
+        "sitecustomize",
+        "usercustomize",
+        "pytest",
+        "_pytest",
+        "pluggy",
+        "iniconfig",
+        "packaging",
+        "pygments",
+        # The trusted result-channel plugin (``-p pygrader_report_channel``); a submission must
+        # not shadow it, or it could forge the live verdict stream the host trusts.
+        "pygrader_report_channel",
+    }
 )
 _SHADOW_FORBIDDEN_MODULES = _SANDBOX_RUNTIME_MODULES | frozenset(sys.stdlib_module_names)
 _IMPORTABLE_SUFFIXES = (".py", ".so", ".pyd")

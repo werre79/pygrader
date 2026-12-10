@@ -7,7 +7,15 @@ import sys
 from pathlib import Path
 
 import pytest
-from sandbox_fakes import TINI_EXEC_FAILED, FakeClock, FakeProc, RunCtx, write_junit
+from sandbox_fakes import (
+    TINI_EXEC_FAILED,
+    FakeClock,
+    FakeProc,
+    RunCtx,
+    write_channel,
+    write_junit,
+    write_report,
+)
 
 import pygrader.sandbox as sandbox_mod
 from pygrader.junit_report import (
@@ -189,7 +197,7 @@ def test_parse_and_verify_junit_integrity_and_security(tmp_path):
 
 
 def _ok_junit(ctx: RunCtx) -> FakeProc:
-    write_junit(ctx.report_dir, ctx.canary, [("test_vis", "test_ok")])
+    write_report(ctx, [("test_vis", "test_ok")])
     return FakeProc(0, stdout=b"pytest output\n")
 
 
@@ -229,6 +237,121 @@ def test_run_sandboxed_pytest_uses_hardened_docker_flags(staged_task, fake_docke
     # Inspect (exit state, OOM flag) must happen before rm -f deletes the metadata (hence no --rm).
     assert fake_docker.verbs()[-2:] == ["inspect", "rm"]
     assert fake_docker.run_cmds[-1][1:3] == ["rm", "-f"]
+
+
+def test_docker_cmd_wires_the_trusted_report_channel(staged_task, fake_docker):
+    sub_dir, tests_dir = staged_task
+    fake_docker.behavior = _ok_junit
+    res, err = run_sandboxed_pytest(
+        sub_dir, tests_dir, TaskLimits(), "pygrader-cs1:latest", include_cases=True
+    )
+    assert res.verdict == "OK" and err is None
+    cmd = fake_docker.popen_cmds[-1]
+    # The plugin is loaded and the channel is a separate mount from the report dir.
+    assert cmd[cmd.index("-p") + 1 : cmd.index("-p") + 2] or "pygrader_report_channel" in cmd
+    assert "pygrader_report_channel" in cmd
+    assert any(tok.endswith(":/workspace/channel:rw") for tok in cmd)
+    assert any(tok.startswith("PYGRADER_CHANNEL_TOKEN=") for tok in cmd)
+    # The channel must not live under the student-writable report dir.
+    channel_mount = next(tok for tok in cmd if tok.endswith(":/workspace/channel:rw"))
+    report_mount = next(tok for tok in cmd if tok.endswith(":/workspace/report:rw"))
+    assert channel_mount.split(":", 1)[0] != report_mount.split(":", 1)[0]
+
+
+def test_atexit_forged_junit_but_honest_channel_is_sandbox_error(staged_task, fake_docker):
+    # Reproduces the crash-test exploit at the sandbox seam: the student rewrites junit.xml to
+    # mark a failing test passed, but the trusted live stream already recorded the failure.
+    sub_dir, tests_dir = staged_task
+
+    def forge(ctx: RunCtx) -> FakeProc:
+        # junit.xml: both tests "passed" (forged); channel: test_two really failed.
+        write_report(ctx, [("test_vis", "test_ok")], failures=frozenset())
+        write_junit(ctx.report_dir, ctx.canary, [("test_vis", "test_ok"), ("test_vis", "test_two")])
+        write_channel(
+            ctx.channel_dir,
+            ctx.token,
+            [("test_vis", "test_ok", "passed"), ("test_vis", "test_two", "failed")],
+            ctx.canary,
+        )
+        return FakeProc(0)
+
+    fake_docker.behavior = forge
+    # The staged suite has one real test; align expectations by staging a second test file.
+    (tests_dir / "test_more.py").write_text("def test_two():\n    assert True\n", encoding="utf-8")
+    res, err = run_sandboxed_pytest(
+        sub_dir, tests_dir, TaskLimits(), "pygrader-cs1:latest", include_cases=True
+    )
+    assert res.verdict == "SANDBOX_ERROR"
+    assert err is not None
+
+
+def test_channel_duplicate_case_injection_is_sandbox_error(staged_task, fake_docker):
+    sub_dir, tests_dir = staged_task
+
+    def dup(ctx: RunCtx) -> FakeProc:
+        write_junit(ctx.report_dir, ctx.canary, [("test_vis", "test_ok")])
+        write_channel(
+            ctx.channel_dir,
+            ctx.token,
+            [("test_vis", "test_ok", "passed")],
+            ctx.canary,
+            extra_lines=(f"CASE|{ctx.token}|test_vis.py::test_ok|passed",),
+        )
+        return FakeProc(0)
+
+    fake_docker.behavior = dup
+    res, err = run_sandboxed_pytest(
+        sub_dir, tests_dir, TaskLimits(), "pygrader-cs1:latest", include_cases=True
+    )
+    assert res.verdict == "SANDBOX_ERROR"
+    assert err is not None
+
+
+def test_missing_channel_stream_is_sandbox_error(staged_task, fake_docker):
+    # An image without the plugin writes a valid junit.xml but never opens the channel.
+    sub_dir, tests_dir = staged_task
+
+    def no_channel(ctx: RunCtx) -> FakeProc:
+        write_junit(ctx.report_dir, ctx.canary, [("test_vis", "test_ok")])
+        return FakeProc(0)
+
+    fake_docker.behavior = no_channel
+    res, err = run_sandboxed_pytest(
+        sub_dir, tests_dir, TaskLimits(), "pygrader-cs1:latest", include_cases=True
+    )
+    assert res.verdict == "SANDBOX_ERROR"
+    assert err is not None
+
+
+def test_honest_failures_agree_between_channel_and_file(staged_task, fake_docker):
+    sub_dir, tests_dir = staged_task
+    (tests_dir / "test_more.py").write_text("def test_two():\n    assert True\n", encoding="utf-8")
+
+    def honest(ctx: RunCtx) -> FakeProc:
+        # Both channel and junit report test_two as failed: honest partial, no tamper verdict.
+        (ctx.report_dir / "junit.xml").write_text(
+            "<testsuite>"
+            '<testcase classname="test_vis" name="test_ok" time="0.002" />'
+            '<testcase classname="test_more" name="test_two" time="0.002">'
+            '<failure message="boom">boom</failure></testcase>'
+            f'<testcase classname="z" name="{ctx.canary}" time="0.001" />'
+            "</testsuite>",
+            encoding="utf-8",
+        )
+        write_channel(
+            ctx.channel_dir,
+            ctx.token,
+            [("test_vis", "test_ok", "passed"), ("test_more", "test_two", "failed")],
+            ctx.canary,
+        )
+        return FakeProc(0)
+
+    fake_docker.behavior = honest
+    res, err = run_sandboxed_pytest(
+        sub_dir, tests_dir, TaskLimits(), "pygrader-cs1:latest", include_cases=True
+    )
+    assert res.verdict == "OK" and err is None
+    assert (res.passed, res.total) == (1, 2)
 
 
 def test_run_sandboxed_pytest_sets_home_workdir_pythonpath_and_readonly_submission(
