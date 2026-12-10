@@ -18,9 +18,9 @@
   "ruff_rules": {
     "select": ["E", "F", "W", "B", "I", "C901", "TID251", "S102", "S307"],
     "max_complexity": 10,
-    "banned_apis": ["socket", "ctypes", "subprocess"],
+    "banned_apis": ["socket", "ctypes", "subprocess", "atexit", "signal", "_pytest", "pluggy", "importlib"],
     "penalty_per_issue": 2.0,
     "block_codes": ["TID251", "S102", "S307"],
-    "block_on_violation": false
+    "block_on_violation": true
   }
 }

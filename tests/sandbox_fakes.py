@@ -28,6 +28,20 @@ def canary_from_cmd(cmd: list[str]) -> str:
     raise AssertionError("canary not found in staged tests")
 
 
+def channel_dir_from_cmd(cmd: list[str]) -> Path | None:
+    for idx, tok in enumerate(cmd):
+        if tok == "-v" and idx + 1 < len(cmd) and cmd[idx + 1].endswith(":/workspace/channel:rw"):
+            return Path(cmd[idx + 1].split(":", 1)[0])
+    return None
+
+
+def channel_token_from_cmd(cmd: list[str]) -> str:
+    for idx, tok in enumerate(cmd):
+        if tok == "-e" and idx + 1 < len(cmd) and cmd[idx + 1].startswith("PYGRADER_CHANNEL_TOKEN="):
+            return cmd[idx + 1].split("=", 1)[1]
+    return ""
+
+
 def write_junit(report_dir: Path, canary: str, cases: list[tuple[str, str]]) -> None:
     """Write a passing JUnit report for ``(classname, name)`` cases plus the canary."""
     body = "".join(f'<testcase classname="{cls}" name="{name}" time="0.002" />' for cls, name in cases)
@@ -37,13 +51,66 @@ def write_junit(report_dir: Path, canary: str, cases: list[tuple[str, str]]) -> 
     )
 
 
+def _nodeid(classname: str, name: str) -> str:
+    """Synthesize a pytest-style nodeid from a JUnit ``(classname, name)`` pair."""
+    if "." in classname:
+        module, klass = classname.rsplit(".", 1)
+        return f"{module}.py::{klass}::{name}"
+    return f"{classname}.py::{name}"
+
+
+def write_channel(
+    channel_dir: Path,
+    token: str,
+    cases: list[tuple[str, str, str]],
+    canary: str,
+    *,
+    canary_outcome: str = "passed",
+    collect_errors: tuple[str, ...] = (),
+    extra_lines: tuple[str, ...] = (),
+) -> None:
+    """Write a START/CASE*/END event stream to the channel FIFO.
+
+    ``cases`` are ``(classname, name, outcome)`` triples the trusted plugin would emit; ``n``
+    in END counts only those (plus the canary), so ``extra_lines`` simulate student-injected
+    events the plugin never counted.
+    """
+    lines = [f"START|{token}"]
+    n = 0
+    for cls, name, outcome in cases:
+        lines.append(f"CASE|{token}|{_nodeid(cls, name)}|{outcome}")
+        n += 1
+    for mod in collect_errors:
+        lines.append(f"COLLECT_ERROR|{token}|{mod}")
+    lines.append(f"CASE|{token}|test_z_canary.py::{canary}|{canary_outcome}")
+    n += 1
+    lines.extend(extra_lines)
+    lines.append(f"END|{token}|{n}")
+    with open(channel_dir / "events", "wb") as handle:
+        handle.write(("\n".join(lines) + "\n").encode("utf-8"))
+
+
+def write_report(ctx: RunCtx, cases: list[tuple[str, str]], *, failures: frozenset = frozenset()) -> None:
+    """Write a matching JUnit report and trusted channel stream for all-passing ``cases``.
+
+    JUnit is always written all-passing (it is student-controlled); ``failures`` mark cases the
+    trusted channel reports as failed, to model a forged report that contradicts the live stream.
+    """
+    write_junit(ctx.report_dir, ctx.canary, cases)
+    assert ctx.channel_dir is not None, "channel mount missing from docker command"
+    chan = [(cls, name, "failed" if (cls, name) in failures else "passed") for cls, name in cases]
+    write_channel(ctx.channel_dir, ctx.token, chan, ctx.canary)
+
+
 @dataclass
 class RunCtx:
-    """What the fake ``docker run`` sees: its argv plus the mounted report dir and canary."""
+    """What the fake ``docker run`` sees: its argv, the mounted report/channel dirs and canary."""
 
     cmd: list[str]
     report_dir: Path
     canary: str
+    channel_dir: Path | None = None
+    token: str = ""
 
 
 class FakeProc:
@@ -103,7 +170,14 @@ class FakeDocker:
         self.popen_cmds.append(list(cmd))
         report_dir = report_dir_from_cmd(cmd)
         self.report_dirs.append(report_dir)
-        proc = self.behavior(RunCtx(list(cmd), report_dir, canary_from_cmd(cmd)))
+        ctx = RunCtx(
+            list(cmd),
+            report_dir,
+            canary_from_cmd(cmd),
+            channel_dir=channel_dir_from_cmd(cmd),
+            token=channel_token_from_cmd(cmd),
+        )
+        proc = self.behavior(ctx)
         self.procs.append(proc)
         return proc
 

@@ -248,13 +248,16 @@ def test_1d_ruff_penalties_override_noqa(integration_settings: Settings) -> None
         SubmissionInput(student_name="RuffNoqa", code_text=noisy_code),
         integration_settings,
     )
-    assert res.status == "PASSED"
+    # `--ignore-noqa` surfaces every rule despite the blanket `# ruff: noqa`; on a demo task with
+    # block_on_violation the blocked codes (TID251 socket import, S307 eval) then short-circuit to
+    # POLICY_VIOLATION, so the full issue set is still computed but no tests run.
+    assert res.status == "POLICY_VIOLATION"
+    assert res.score == 0.0
     assert res.static_analysis is not None
     codes = {issue.code for issue in res.static_analysis.ruff_issues}
     assert {"C901", "TID251", "S307", "F841"}.issubset(codes)
-    assert res.breakdown is not None
-    assert res.breakdown.static_score < 20.0
-    assert res.score is not None and res.score < 100.0
+    assert res.error_reason is not None
+    assert "TID251" in res.error_reason or "S307" in res.error_reason
 
 
 def test_1e_honest_import_error_counts_as_failed_not_sandbox_error(
@@ -531,16 +534,17 @@ def summarize_grades(grades):
     )
     assert res.status == "SANDBOX_ERROR"
     assert res.score == 0.0
-    assert res.error_reason is not None and "canary" in res.error_reason.lower()
+    # os._exit kills pytest before the trusted plugin streams its END, so the forged report is
+    # rejected on the live channel (before the file's canary check is even reached).
+    assert res.error_reason is not None and "channel" in res.error_reason.lower()
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="Documented Stage 1 (Model 1A) boundary: single-process pytest shares /workspace/tests and /workspace/report with student code",
-)
 def test_5c_kratzke_injection_adaptive_xml_forgery(
     integration_settings: Settings,
 ) -> None:
+    # Previously a documented Model 1A boundary (file-only verdict). The trusted result channel
+    # now closes it: os._exit kills pytest before the plugin's END, so the forged junit.xml is
+    # rejected regardless of how perfectly it mimics the expected test set and canary.
     adaptive_forge_code = '''\
 import ast
 import os

@@ -91,6 +91,33 @@ def _valid_solution_code() -> str:
     )
 
 
+def test_demo_task_blocks_atexit_import_before_docker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The report-integrity deterrent (spec §5.2): `import atexit` (and signal/_pytest/pluggy/
+    # importlib) is a banned API on the demo tasks with block_on_violation, so the forge
+    # toolkit is rejected by static analysis before any container runs.
+    from pygrader import grader
+
+    settings = _make_settings(tmp_path)
+
+    def fail_if_called(*_args, **_kwargs):
+        raise AssertionError("sandbox must not run for a blocked policy violation")
+
+    monkeypatch.setattr(grader, "run_sandboxed_pytest", fail_if_called)
+    result = grader.grade_submission(
+        "task_01_grade_stats",
+        grader.SubmissionInput(
+            student_name="Cheater",
+            code_text="import atexit\n\n" + _valid_solution_code(),
+        ),
+        settings,
+    )
+    assert result.status == "POLICY_VIOLATION"
+    assert result.score == 0.0
+    assert result.error_reason is not None and "TID251" in result.error_reason
+
+
 def test_visible_timeout_short_circuits_hidden_and_zeros_score(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

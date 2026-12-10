@@ -239,6 +239,7 @@ def test_ingest_zip_rejects_archive_without_entry_file(tmp_path):
         "pytest.py",
         "_pytest/__init__.py",
         "pluggy.py",
+        "pygrader_report_channel.py",
         "json.py",
         "unittest/__init__.py",
         "proj/sitecustomize.py",
