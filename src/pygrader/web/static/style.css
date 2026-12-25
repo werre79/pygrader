@@ -118,6 +118,7 @@ p { margin: 0 0 1rem; }
 
 .rules { margin: 1.25rem 0 0; }
 .rules summary, .tech summary { cursor: pointer; color: var(--accent); font-weight: 600; }
+.rules + .field { margin-top: 1.25rem; }
 .rules-table { border-collapse: collapse; margin-top: 0.75rem; font-size: 0.95rem; }
 .rules-table th { text-align: left; font-weight: 600; padding: 0.35rem 1.5rem 0.35rem 0; vertical-align: top; white-space: nowrap; }
 .rules-table td { padding: 0.35rem 0; color: var(--muted); }

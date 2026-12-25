@@ -72,6 +72,13 @@
     <legend>Файли</legend>
     <p class="hint">Разом не більше {{ max_body_mb }} МіБ за одне збереження. Файли тестів — <code>test_*.py</code> або <code>*_test.py</code>; допоміжні файли (дані, модулі) можна додати поруч.
     {% if current_files %}Порожнє поле — залишити поточні файли; вибрані файли повністю замінюють набір.{% endif %}</p>
+    <details class="rules">
+      <summary>Що можуть робити тести</summary>
+      <p class="hint">Тести і програма студента працюють в окремих контейнерах. Звичайні тести pytest пишуться як завжди: <code>from solution import f</code>, <code>pytest.raises</code>, <code>parametrize</code>, <code>capsys</code>, <code>tmp_path</code>, <code>monkeypatch</code> для <code>input</code>, <code>print</code>, <code>random</code>, <code>time</code> і <code>sys.argv</code>. Щоб перевірити програму з <code>input()</code> і <code>print()</code>, викличте <code>runpy.run_module("solution", run_name="__main__")</code>.</p>
+      <p class="hint">Не працюють: успадкування від класу студента, зміна <code>os.environ</code>, <code>caplog</code>, <code>inspect</code> і читання файлу розв'язку. Заборонені <code>eval</code>, <code>exec</code>, <code>compile</code>, <code>pickle</code>, <code>marshal</code> і <code>shelve</code>: вони виконали б те, що повернула програма студента. Якщо тест чогось не вміє, пробний запуск це покаже.</p>
+      <p class="hint">Об'єкт студента перевіряйте за полями або текстом: <code>assert point.x == 3</code>, <code>assert str(point) == "(3, 4)"</code>. Два об'єкти студента порівнює його ж код, тому <code>assert a + b == Vector(4, 6)</code> пройде й тоді, коли його <code>__eq__</code> завжди повертає <code>True</code>.</p>
+      <p class="hint">Якщо там, де еталонний розв'язок повертає звичайні дані, програма студента поверне об'єкт, тест зможе лише прочитати його поля чи вміст. Рахувати з ним або викликати методи на зразок <code>startswith</code> не можна: такий об'єкт погодився б із будь-якою перевіркою.</p>
+    </details>
     <div class="field">
       <label for="tests_visible">Видимі тести (студент бачить кожен тест)</label>
       <input id="tests_visible" name="tests_visible" type="file" multiple>
