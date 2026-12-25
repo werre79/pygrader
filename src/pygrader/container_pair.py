@@ -1,0 +1,287 @@
+"""Runs the task's tests and the submission in two hardened containers.
+
+The judge container has the tests and writes the report. The student container has the submission.
+They share nothing but a small in-memory volume, which holds the socket they talk over and the
+files a test exchanges with the submission.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import threading
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import IO, Any
+
+from pygrader.models import TaskLimits
+from pygrader.sandbox import RUN_DIR_PREFIX, SANDBOX_UID, SANDBOX_USER, run_docker
+from pygrader.sandbox_runtime import RUNTIME_DIR, RUNTIME_FILES
+from pygrader.utils import cleanup_tree
+
+MAX_STREAM_BYTES = 64 * 1024
+MAX_REPORT_BYTES = 16 * 1024 * 1024
+CONTAINER_START_GRACE_S = 30.0  # for Docker to start both containers (infrastructure)
+# The task's time limit counts only while the tests wait for the submission, and the judge
+# enforces it. This is the host's limit for everything else: pytest and the tests' own work.
+JUDGE_OVERHEAD_S = 30.0
+JUDGE_MEMORY_MB = 512
+SHARED_VOLUME_MB = 32
+
+_SHARED_DIR = "/workspace/files"
+_SOCKET = f"{_SHARED_DIR}/.judge"
+
+
+@dataclass(frozen=True, slots=True)
+class ContainerState:
+    """What Docker says about a container after the run; all defaults when it says nothing."""
+
+    status: str = ""
+    oom_killed: bool = False
+
+
+def _inspect(docker_bin: str, container: str) -> ContainerState:
+    found = run_docker(
+        docker_bin, "inspect", "-f", "{{.State.Status}}|{{.State.OOMKilled}}", container, timeout_s=5
+    )
+    if found is None or found.returncode != 0:
+        return ContainerState()
+    status, _, oom_killed = found.stdout.strip().partition("|")
+    return ContainerState(status=status, oom_killed=oom_killed == "true")
+
+
+@dataclass(frozen=True, slots=True)
+class PairResult:
+    """What the two containers left behind."""
+
+    report: dict[str, Any] | None = None  # None: the judge did not write a (complete) report
+    error: str | None = None  # Docker could not run the pair
+    timed_out: bool = False  # the host stopped the pair, the judge did not finish in time
+    judge: ContainerState = field(default_factory=ContainerState)
+    student: ContainerState = field(default_factory=ContainerState)
+    output: str = ""  # beginning of what the judge printed, for diagnostics
+
+
+def _container_flags(
+    name: str, owner: str, volume: str, runtime_dir: Path, *, memory_mb: int, cpus: float, pids_limit: int
+) -> list[str]:
+    """Hardening shared by both containers."""
+    return [
+        "--name",
+        name,
+        "--label",
+        "pygrader.managed=1",
+        "--label",
+        f"pygrader.owner={owner}",
+        "--init",
+        "--pull=never",
+        "--log-driver=none",
+        "--network=none",
+        "--read-only",
+        "--tmpfs",
+        "/tmp:rw,noexec,nosuid,nodev,size=64m",
+        "--cap-drop=ALL",
+        "--security-opt=no-new-privileges:true",
+        "--user",
+        SANDBOX_USER,
+        f"--memory={memory_mb}m",
+        f"--memory-swap={memory_mb}m",
+        f"--cpus={cpus}",
+        f"--pids-limit={pids_limit}",
+        "--ulimit",
+        "fsize=10485760",
+        "--ulimit",
+        "nofile=256:256",
+        "-e",
+        "PYTHONDONTWRITEBYTECODE=1",
+        "-e",
+        "PYTHONHASHSEED=0",  # sets keep their order from run to run, and hash("a") is one on both sides
+        "-e",
+        "HOME=/tmp",
+        "-w",
+        _SHARED_DIR,
+        # Without nocopy Docker copies the mount point's owner from the image into the volume,
+        # and with two containers starting at once that sometimes overrides uid= below.
+        "-v",
+        f"{volume}:{_SHARED_DIR}:rw,nocopy",
+        "-v",
+        f"{runtime_dir}:/opt/pygrader:ro",
+    ]
+
+
+def _create_volume(docker_bin: str, name: str, owner: str) -> str | None:
+    """Create the shared in-memory volume; return an error message on failure."""
+    options = (
+        f"size={SHARED_VOLUME_MB}m,uid={SANDBOX_UID},gid={SANDBOX_UID},mode=0700,nosuid,nodev,noexec"
+    )
+    made = run_docker(
+        docker_bin,
+        "volume",
+        "create",
+        "--label",
+        "pygrader.managed=1",
+        "--label",
+        f"pygrader.owner={owner}",
+        "--opt",
+        "type=tmpfs",
+        "--opt",
+        "device=tmpfs",
+        "--opt",
+        f"o={options}",
+        name,
+        timeout_s=CONTAINER_START_GRACE_S,
+    )
+    if made is None:
+        return "Docker did not create the shared volume"
+    return None if made.returncode == 0 else f"Docker volume error: {made.stderr.strip()[:400]}"
+
+
+def _stage_runtime(target: Path) -> None:
+    """Copy the runtime with fixed modes: the checkout's own may keep the sandbox UID out."""
+    target.mkdir()
+    for name in RUNTIME_FILES:
+        shutil.copyfile(RUNTIME_DIR / name, target / name)
+        os.chmod(target / name, 0o644)
+    os.chmod(target, 0o755)
+
+
+def _feed(stream: IO[bytes] | None, data: bytes) -> None:
+    if stream is None:
+        return
+    try:
+        with stream:
+            stream.write(data)
+    except OSError:
+        pass  # the container is already gone; its state tells why
+
+
+def _drain_bounded(stream: IO[bytes] | None, out: bytearray) -> None:
+    """Read a pipe to its end, keeping only the beginning."""
+    if stream is None:
+        return
+    with stream:
+        while chunk := stream.read(8192):
+            out += chunk[: MAX_STREAM_BYTES - len(out)]
+
+
+def _read_report(path: Path) -> dict[str, Any] | None:
+    try:
+        if path.stat().st_size > MAX_REPORT_BYTES:
+            return None
+        report = json.loads(path.read_bytes())
+    except (OSError, ValueError):
+        return None  # missing, or cut short because the judge was killed while writing it
+    return report if isinstance(report, dict) else None
+
+
+def run_pair(
+    submission_dir: Path,
+    judge_config: dict[str, Any],
+    limits: TaskLimits,
+    image: str,
+    *,
+    owner: str,
+    docker_bin: str,
+) -> PairResult:
+    """Start both containers, wait for the judge's report, and remove everything they used.
+
+    ``judge_config`` goes to the judge's standard input, so the tests never lie on a disk or in a
+    mount that the student's container could reach.
+    """
+    tag = uuid.uuid4().hex
+    judge, student, volume = (f"pygrader_{part}_{tag}" for part in ("judge", "student", "files"))
+    # mkdtemp leaves run_dir at 0o700: Docker mounts its subdirectories directly, so other host
+    # users can neither read the runtime of a run nor plant a report.
+    run_dir = Path(tempfile.mkdtemp(prefix=f"{RUN_DIR_PREFIX}{os.getpid()}_"))
+    process: subprocess.Popen[bytes] | None = None
+    try:
+        runtime_dir, report_dir = run_dir / "runtime", run_dir / "report"
+        _stage_runtime(runtime_dir)
+        report_dir.mkdir()
+        os.chmod(report_dir, 0o777)  # the judge runs as SANDBOX_UID
+        error = _create_volume(docker_bin, volume, owner)
+        if error is not None:
+            return PairResult(error=error)
+        judge_flags = _container_flags(
+            judge, owner, volume, runtime_dir, memory_mb=JUDGE_MEMORY_MB, cpus=1.0, pids_limit=64
+        )
+        student_flags = _container_flags(
+            student,
+            owner,
+            volume,
+            runtime_dir,
+            memory_mb=limits.memory_mb,
+            cpus=limits.cpus,
+            pids_limit=limits.pids_limit,
+        )
+        config = {
+            **judge_config,
+            "budget_s": limits.timeout_s,
+            "socket": _SOCKET,
+            "files": _SHARED_DIR,
+            "report": "/workspace/report/report.json",
+        }
+        output = bytearray()
+        try:
+            process = subprocess.Popen(
+                [docker_bin, "run", "-i", *judge_flags, "-v", f"{report_dir}:/workspace/report:rw"]
+                + [image, "python", "/opt/pygrader/pygrader_judge.py"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+            )
+        except OSError as exc:
+            return PairResult(error=f"Failed to invoke Docker: {exc}")
+        for target, args in (
+            (_feed, (process.stdin, json.dumps(config).encode())),
+            (_drain_bounded, (process.stdout, output)),
+        ):
+            threading.Thread(target=target, args=args, daemon=True).start()
+        started = run_docker(
+            docker_bin,
+            "run",
+            "-d",
+            *student_flags,
+            "-e",
+            f"TMPDIR={_SHARED_DIR}",
+            "-v",
+            f"{submission_dir.resolve()}:/workspace/submission:ro",
+            image,
+            "python",
+            "/opt/pygrader/pygrader_student.py",
+            _SOCKET,
+            "/workspace/submission",
+            timeout_s=CONTAINER_START_GRACE_S,
+        )
+        if started is None or started.returncode != 0:
+            detail = "no answer" if started is None else started.stderr.strip()[:400]
+            return PairResult(error=f"Docker did not start the submission's container: {detail}")
+        timed_out = False
+        try:
+            process.wait(timeout=CONTAINER_START_GRACE_S + limits.timeout_s + JUDGE_OVERHEAD_S)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+        report = None if timed_out else _read_report(report_dir / "report.json")
+        if report is not None and report.get("state") == "lost":
+            # Its process is gone, so the container is stopping; only then is OOMKilled final.
+            run_docker(docker_bin, "wait", student, timeout_s=5)
+        return PairResult(
+            report=report,
+            timed_out=timed_out,
+            judge=_inspect(docker_bin, judge),
+            student=_inspect(docker_bin, student),
+            output=bytes(output).decode("utf-8", "replace"),
+        )
+    finally:
+        run_docker(docker_bin, "rm", "-f", judge, student, timeout_s=20)
+        run_docker(docker_bin, "volume", "rm", "-f", volume, timeout_s=20)
+        if process is not None:
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+        cleanup_tree(run_dir)

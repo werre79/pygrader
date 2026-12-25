@@ -106,6 +106,16 @@ def check_docker_health(docker_bin: str, image: str) -> DockerHealth:
     )
 
 
+def run_docker(docker_bin: str, *args: str, timeout_s: float) -> subprocess.CompletedProcess[str] | None:
+    """Run a short Docker command; ``None`` when Docker is missing or does not answer."""
+    try:
+        return subprocess.run(
+            [docker_bin, *args], capture_output=True, text=True, timeout=timeout_s, check=False
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
 def cleanup_orphan_containers(docker_bin: str = "docker", owner: str = "web") -> int:
     """Force-remove leftover pygrader-managed containers for a given owner label."""
     try:
