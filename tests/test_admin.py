@@ -209,7 +209,7 @@ def test_new_task_form_explains_formats(admin: SimpleNamespace) -> None:
 
 def test_create_invalid_task_shows_errors_and_keeps_values(admin: SimpleNamespace) -> None:
     token = login(admin.client)
-    bad_test = b"import pytest\n\n@pytest.mark.parametrize('a', [1])\ndef test_a(a):\n    assert a\n"
+    bad_test = b"from solution import f\n\ndef test_a():\n    assert eval(f()) == 1\n"
     resp = admin.client.post(
         "/admin/tasks/new",
         data=task_form(token, weight_visible="50", title="Моя задача"),
@@ -217,7 +217,7 @@ def test_create_invalid_task_shows_errors_and_keeps_values(admin: SimpleNamespac
     )
     assert resp.status_code == 422
     assert "100" in resp.text
-    assert "parametrize" in resp.text
+    assert "eval()" in resp.text
     assert 'value="Моя задача"' in resp.text
     assert not (admin.settings.web_tasks_root / "demo_sum").exists()
 

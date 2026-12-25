@@ -116,10 +116,10 @@ def test_parse_csv_list() -> None:
         ({"test_x.py": b"def test_a(:\n    pass\n"}, "test_x.py"),
         (
             {
-                "test_x.py": b"import pytest\n\n@pytest.mark.parametrize('a', [1, 2])\n"
-                b"def test_a(a):\n    assert a\n"
+                "test_x.py": b"import pickle\nfrom solution import save\n\n"
+                b"def test_a(tmp_path):\n    assert pickle.loads(save(tmp_path)) == 1\n"
             },
-            "parametrize",
+            "pickle",
         ),
         ({"../evil.py": OK_TEST, "test_a.py": OK_TEST}, "evil"),
         ({"test_x.py": b"def helper():\n    return 1\n"}, "жодного тесту"),
@@ -160,3 +160,11 @@ def test_reference_valid_single_file_and_zip_pass() -> None:
     assert validate_reference("solution.py", b"def f():\n    return 1\n", "solution.py") == []
     good_zip = _zip({"calc/__init__.py": b"", "calc/core.py": b"x = 1\n"})
     assert validate_reference("calc.zip", good_zip, "calc/core.py") == []
+
+
+def test_validate_suite_accepts_parametrized_tests() -> None:
+    code = (
+        b"import pytest\n\n@pytest.mark.parametrize('a', [1, 2])\n"
+        b"def test_a(a):\n    assert a\n"
+    )
+    assert validate_suite({"test_a.py": code}, "Видимі тести") == []

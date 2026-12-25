@@ -41,7 +41,7 @@ def verify_no_container_leaks() -> Iterator[None]:
 
 
 @pytest.fixture
-def settings(tmp_path: Path) -> Settings:
+def settings(tmp_path: Path, shared_contracts_dir: Path) -> Settings:
     data_dir = tmp_path / "data"
     return Settings(
         base_dir=PYGRADER_ROOT,
@@ -49,6 +49,7 @@ def settings(tmp_path: Path) -> Settings:
         data_dir=data_dir,
         db_path=data_dir / "pygrader.db",
         runs_dir=data_dir / "runs",
+        contracts_dir=shared_contracts_dir,
         ruff_bin=resolve_ruff_bin(),
     )
 

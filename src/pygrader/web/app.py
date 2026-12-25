@@ -213,6 +213,7 @@ def _enqueue_grading(
     on_done: Callable[[], None] = lambda: None,
     *,
     tests_root: Path,
+    trial: bool = False,
 ) -> GradingResult | None:
     """Queue grading; on dispatch failure mark the persisted row ``INFRA_ERROR`` and return it."""
     try:
@@ -225,6 +226,7 @@ def _enqueue_grading(
             storage,
             owner="web",
             tests_root=tests_root,
+            trial=trial,
         )
     except Exception as exc:  # noqa: BLE001 — guarantee failed queue dispatch leaves no orphan PENDING row
         on_done()
@@ -257,8 +259,8 @@ def create_app(
         trial_storage.init_db()
         trial_storage.recover_interrupted_runs(runs_dir=active_settings.runs_dir)
         cleanup_orphan_containers(active_settings.docker_bin, owner="web")
-        # Temp run dirs (staged hidden tests + report) of processes killed mid-run.
-        cleanup_orphan_run_dirs(active_settings.docker_bin, active_settings.cs1_image, owner="web")
+        # Temp run dirs of processes killed mid-run.
+        cleanup_orphan_run_dirs()
 
         owns_executor = executor is None
         active_executor = (
@@ -422,6 +424,7 @@ def create_app(
             storage_,
             on_done=grading_slots.release,
             tests_root=resolved.root,
+            trial=target_storage is not None,
         )
         return failed or staged
 

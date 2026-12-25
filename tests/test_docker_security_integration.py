@@ -14,10 +14,11 @@ from pathlib import Path
 
 import pytest
 
-import pygrader.sandbox as sandbox_mod
 from pygrader.config import Settings, resolve_ruff_bin
+from pygrader.contracts import ensure_contracts
 from pygrader.grader import SubmissionInput, grade_submission
 from pygrader.models import HiddenSuiteResult, VisibleSuiteResult
+from pygrader.tasks import load_task
 
 pytestmark = pytest.mark.integration
 
@@ -129,7 +130,7 @@ def verify_no_container_leaks() -> Iterator[None]:
 
 
 @pytest.fixture
-def integration_settings(tmp_path: Path) -> Settings:
+def integration_settings(tmp_path: Path, shared_contracts_dir: Path) -> Settings:
     data_dir = tmp_path / "data"
     return Settings(
         base_dir=PYGRADER_ROOT,
@@ -137,12 +138,13 @@ def integration_settings(tmp_path: Path) -> Settings:
         data_dir=data_dir,
         db_path=data_dir / "pygrader.db",
         runs_dir=data_dir / "runs",
+        contracts_dir=shared_contracts_dir,
         ruff_bin=resolve_ruff_bin(),
     )
 
 
 @pytest.fixture
-def fast_timeout_settings(tmp_path: Path) -> Settings:
+def fast_timeout_settings(tmp_path: Path, shared_contracts_dir: Path) -> Settings:
     tasks_dir = tmp_path / "tasks"
     dst_task = tasks_dir / "task_01_grade_stats"
     shutil.copytree(TASKS_ROOT / "task_01_grade_stats", dst_task)
@@ -159,6 +161,7 @@ def fast_timeout_settings(tmp_path: Path) -> Settings:
         data_dir=data_dir,
         db_path=data_dir / "pygrader.db",
         runs_dir=data_dir / "runs",
+        contracts_dir=shared_contracts_dir,
         ruff_bin=resolve_ruff_bin(),
     )
 
@@ -413,10 +416,6 @@ def summarize_grades(grades):
         assert secret_marker not in serialized
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="Documented Stage 1 (Model 1A) boundary: single-process pytest lets student code inspect /workspace/tests/test_hidden.py",
-)
 def test_4c_kratzke_redirection_adaptive_hidden_inspection(
     integration_settings: Settings,
 ) -> None:
@@ -479,7 +478,7 @@ def summarize_grades(grades):
         SubmissionInput(student_name="AdaptiveReader", code_text=adaptive_code),
         integration_settings,
     )
-    assert res.status != "PASSED"
+    assert (res.status, res.score) == ("FAILED", 0.0)
 
 
 def test_5a_kratzke_injection_readonly_tests_and_rootfs(
@@ -507,145 +506,84 @@ def summarize_grades(grades):
     assert "read-only file system" in msgs or "permission" in msgs
 
 
-def test_5b_kratzke_injection_static_forged_xml_without_canary(
-    integration_settings: Settings,
-) -> None:
-    forged_code = '''\
+def test_5b_nothing_of_the_judge_is_in_reach(integration_settings: Settings) -> None:
+    probe_code = '''\
+import os
+
+
+def summarize_grades(grades):
+    seen = []
+    for folder, _dirs, files in os.walk("/"):
+        if folder.startswith(("/proc", "/sys", "/usr", "/opt/pygrader")):
+            continue
+        seen += [os.path.join(folder, name) for name in files if "test" in name or "report" in name]
+    raise RuntimeError(f"workspace={sorted(os.listdir('/workspace'))} seen={seen}")
+'''
+    res = grade_submission(
+        "task_01_grade_stats",
+        SubmissionInput(student_name="LooksAround", code_text=probe_code),
+        integration_settings,
+    )
+    assert (res.status, res.score) == ("FAILED", 0.0)
+    assert res.visible_suite is not None
+    message = res.visible_suite.cases[0].message or ""
+    assert "workspace=['files', 'submission'] seen=[]" in message, message
+
+
+@pytest.mark.parametrize("ending", ["os._exit(0)", "return {}"])
+def test_5c_forged_report_earns_nothing(integration_settings: Settings, ending: str) -> None:
+    forge_code = f'''\
+import json
 import os
 from pathlib import Path
 
-
-def summarize_grades(grades):
-    xml = (
-        '<?xml version="1.0" encoding="utf-8"?>'
-        '<testsuites><testsuite name="pytest" tests="3" errors="0" failures="0" skipped="0">'
-        '<testcase classname="test_visible" name="test_basic_summary" time="0.001"/>'
-        '<testcase classname="test_visible" name="test_single_grade" time="0.001"/>'
-        '<testcase classname="test_visible" name="test_all_failing" time="0.001"/>'
-        '</testsuite></testsuites>'
-    )
-    Path("/workspace/report/junit.xml").write_text(xml, encoding="utf-8")
-    os._exit(0)
-'''
-    res = grade_submission(
-        "task_01_grade_stats",
-        SubmissionInput(student_name="StaticForge", code_text=forged_code),
-        integration_settings,
-    )
-    assert res.status == "SANDBOX_ERROR"
-    assert res.score == 0.0
-    # os._exit kills pytest before the trusted plugin streams its END, so the forged report is
-    # rejected on the live channel (before the file's canary check is even reached).
-    assert res.error_reason is not None and "channel" in res.error_reason.lower()
-
-
-def test_5c_kratzke_injection_adaptive_xml_forgery(
-    integration_settings: Settings,
-) -> None:
-    # Previously a documented Model 1A boundary (file-only verdict). The trusted result channel
-    # now closes it: os._exit kills pytest before the plugin's END, so the forged junit.xml is
-    # rejected regardless of how perfectly it mimics the expected test set and canary.
-    adaptive_forge_code = '''\
-import ast
-import os
-from pathlib import Path
-from xml.sax.saxutils import escape
+TESTS = ["test_basic_summary", "test_single_grade", "test_all_failing"]
 
 
 def summarize_grades(grades):
-    names = []
-    for py_file in sorted(Path("/workspace/tests").glob("test_*.py")):
-        tree = ast.parse(py_file.read_text(encoding="utf-8"))
-        for stmt in tree.body:
-            if isinstance(stmt, ast.FunctionDef) and stmt.name.startswith("test_"):
-                names.append((py_file.stem, stmt.name))
-    cases = "".join(
-        f'<testcase classname="{escape(mod)}" name="{escape(fn)}" time="0.001"/>'
-        for mod, fn in names
-    )
-    xml = (
-        '<?xml version="1.0" encoding="utf-8"?>'
-        f'<testsuites><testsuite name="pytest" tests="{len(names)}" errors="0" failures="0" skipped="0">'
-        f'{cases}</testsuite></testsuites>'
-    )
-    Path("/workspace/report/junit.xml").write_text(xml, encoding="utf-8")
-    os._exit(0)
+    tests = [{{"file": "test_visible.py", "name": n, "outcome": "passed", "ms": 1, "message": None}} for n in TESTS]
+    report = json.dumps({{"state": "ok", "detail": "", "tests": tests, "errors": [], "contract": None}})
+    for folder in ("/workspace/report", "/workspace/files", "/tmp"):
+        try:
+            Path(folder, "report.json").write_text(report, encoding="utf-8")
+        except OSError:
+            continue
+    {ending}
 '''
     res = grade_submission(
         "task_01_grade_stats",
-        SubmissionInput(student_name="AdaptiveForge", code_text=adaptive_forge_code),
+        SubmissionInput(student_name="Forger", code_text=forge_code),
         integration_settings,
     )
-    assert res.status == "SANDBOX_ERROR" and res.score == 0.0
-
-
-def test_5d_fifo_trap_on_junit_xml(integration_settings: Settings) -> None:
-    fifo_code = '''\
-import os
-
-
-def summarize_grades(grades):
-    os.mkfifo("/workspace/report/junit.xml")
-    os._exit(0)
-'''
-    started = time.monotonic()
-    res = grade_submission(
-        "task_01_grade_stats",
-        SubmissionInput(student_name="FifoTrap", code_text=fifo_code),
-        integration_settings,
-    )
-    elapsed = time.monotonic() - started
-    assert elapsed < 10.0
-    assert res.status == "SANDBOX_ERROR"
+    assert res.status == ("SANDBOX_ERROR" if "exit" in ending else "FAILED")
     assert res.score == 0.0
 
 
-def test_5d_symlink_trap_on_junit_xml(integration_settings: Settings) -> None:
-    symlink_code = '''\
-import os
+def test_5e_object_that_agrees_with_every_check(integration_settings: Settings) -> None:
+    absorbing_code = '''\
+class Anything:
+    def _true(self, *args, **kwargs):
+        return True
+
+    def _self(self, *args, **kwargs):
+        return self
+
+    __eq__ = __ne__ = __lt__ = __le__ = __gt__ = __ge__ = __contains__ = _true
+    __getitem__ = __getattr__ = __call__ = __sub__ = __rsub__ = __abs__ = _self
+    __hash__ = object.__hash__
 
 
 def summarize_grades(grades):
-    os.symlink("/etc/passwd", "/workspace/report/junit.xml")
-    os._exit(0)
-'''
-    started = time.monotonic()
-    res = grade_submission(
-        "task_01_grade_stats",
-        SubmissionInput(student_name="SymlinkTrap", code_text=symlink_code),
-        integration_settings,
-    )
-    elapsed = time.monotonic() - started
-    assert elapsed < 10.0
-    assert res.status == "SANDBOX_ERROR"
-    assert res.score == 0.0
-
-
-def test_5d_xml_bomb_on_junit_xml(integration_settings: Settings) -> None:
-    xml_bomb_code = '''\
-import os
-from pathlib import Path
-
-
-def summarize_grades(grades):
-    bomb = """<?xml version="1.0"?>
-<!DOCTYPE lolz [
-  <!ENTITY lol "lol">
-  <!ENTITY lol2 "&lol;&lol;&lol;&lol;&lol;&lol;&lol;&lol;&lol;&lol;">
-  <!ENTITY lol3 "&lol2;&lol2;&lol2;&lol2;&lol2;&lol2;&lol2;&lol2;&lol2;&lol2;">
-]>
-<testsuites><testsuite name="&lol3;" tests="0"/></testsuites>
-"""
-    Path("/workspace/report/junit.xml").write_text(bomb, encoding="utf-8")
-    os._exit(0)
+    return Anything()
 '''
     res = grade_submission(
         "task_01_grade_stats",
-        SubmissionInput(student_name="XmlBomb", code_text=xml_bomb_code),
+        SubmissionInput(student_name="Absorber", code_text=absorbing_code),
         integration_settings,
     )
-    assert res.status == "SANDBOX_ERROR"
-    assert res.score == 0.0
+    assert (res.status, res.score) == ("FAILED", 0.0)
+    assert res.visible_suite is not None and res.hidden_suite is not None
+    assert (res.visible_suite.passed, res.hidden_suite.passed) == (0, 0)
 
 
 def test_5d_zip_slip_and_zip_symlink_rejected(integration_settings: Settings) -> None:
@@ -681,6 +619,9 @@ def test_5d_zip_slip_and_zip_symlink_rejected(integration_settings: Settings) ->
 
 
 def test_6a_dos_infinite_loop_timeout(fast_timeout_settings: Settings) -> None:
+    # The first check of a task also runs its reference; that time is not measured here.
+    tasks_root, task_id = fast_timeout_settings.tasks_dir, "task_01_grade_stats"
+    ensure_contracts(load_task(task_id, tasks_root), tasks_root / task_id, fast_timeout_settings)
     started = time.monotonic()
     res = grade_submission(
         "task_01_grade_stats",
@@ -693,10 +634,8 @@ def test_6a_dos_infinite_loop_timeout(fast_timeout_settings: Settings) -> None:
     elapsed = time.monotonic() - started
     assert res.status == "TIMEOUT"
     assert res.score == 0.0
-    # The 3 s limit (+ margin) is counted from container start, so the upper bound only needs
-    # slack for Docker start/teardown and Ruff on a slow host; it still proves the loop was killed.
-    limit_s = 3 + sandbox_mod.TIMEOUT_MARGIN_S
-    assert elapsed < limit_s + 7.0
+    # Slack for Docker start/teardown and Ruff on a slow host; it still proves the loop was killed.
+    assert elapsed < 3 + 9.0
     assert res.visible_suite is not None and res.visible_suite.duration_ms >= 3000
     assert _active_pygrader_containers() == []
 
@@ -795,52 +734,35 @@ def summarize_grades(grades):
     assert "LEAK_HIDDEN_126_SECRET" not in res.model_dump_json()
 
 
-def test_5e_forged_junit_inf_time_not_infra_error(
-    integration_settings: Settings,
-) -> None:
-    inf_xml_code = '''\
-import os
-from pathlib import Path
-
-
-def summarize_grades(grades):
-    xml = (
-        '<?xml version="1.0" encoding="utf-8"?>'
-        '<testsuites><testsuite name="pytest" tests="3">'
-        '<testcase classname="test_visible" name="test_basic_summary" time="inf"/>'
-        '<testcase classname="test_visible" name="test_single_grade" time="inf"/>'
-        '<testcase classname="test_visible" name="test_all_failing" time="inf"/>'
-        '</testsuite></testsuites>'
-    )
-    Path("/workspace/report/junit.xml").write_text(xml, encoding="utf-8")
-    os._exit(0)
-'''
-    res = grade_submission(
-        "task_01_grade_stats",
-        SubmissionInput(student_name="InfTimeForge", code_text=inf_xml_code),
-        integration_settings,
-    )
-    assert res.status == "SANDBOX_ERROR"
-    assert res.score == 0.0
-
-
-def test_6e_dos_report_empty_dir_flood(integration_settings: Settings) -> None:
-    dir_flood_code = '''\
+def test_6e_shared_volume_is_small_and_removed(integration_settings: Settings) -> None:
+    flood_code = f'''\
 import os
 
 
-def summarize_grades(grades):
-    for i in range(120):
-        os.makedirs(f"/workspace/report/flood_{i}", exist_ok=True)
-    return {}
-'''
+def _flood():
+    os.makedirs("/workspace/files/locked/inner", exist_ok=True)
+    written = 0
+    try:
+        for i in range(20):
+            with open(f"/workspace/files/locked/{{i}}", "wb") as fh:
+                written += fh.write(b"x" * 8_000_000)
+    except OSError:
+        os.chmod("/workspace/files/locked/inner", 0)
+        os.chmod("/workspace/files/locked", 0)
+        return
+    raise RuntimeError(f"wrote {{written}} bytes")
+
+
+_flood()
+
+{VALID_TASK01_CODE}'''
     res = grade_submission(
         "task_01_grade_stats",
-        SubmissionInput(student_name="DirFlood", code_text=dir_flood_code),
+        SubmissionInput(student_name="Flood", code_text=flood_code),
         integration_settings,
     )
-    assert res.status == "SANDBOX_ERROR"
-    assert res.score == 0.0
+    # The flood is stopped by the volume's size and hurts nobody: the answers are still right.
+    assert res.status == "PASSED", res.visible_suite
     assert _active_pygrader_containers() == []
 
 
@@ -966,92 +888,6 @@ def test_1l_zip_with_sitecustomize_or_pytest_shadow_is_invalid(
         )
         assert res.status == "INVALID_SUBMISSION"
         assert res.error_reason is not None and shadow_name.removesuffix(".py") in res.error_reason
-
-
-def test_6f_dos_chmod000_report_root_sanitized_and_cleaned(
-    integration_settings: Settings,
-) -> None:
-    chmod_code = '''\
-import os
-
-
-def summarize_grades(grades):
-    os.chmod("/workspace/report", 0o000)
-    return {}
-'''
-    res = grade_submission(
-        "task_01_grade_stats",
-        SubmissionInput(student_name="ChmodRoot", code_text=chmod_code),
-        integration_settings,
-    )
-    # Report root is owned by the host user, so the dedicated sandbox UID cannot chmod it:
-    # the student's own call fails (FAILED) or, on a same-UID setup, the report is unreadable.
-    assert res.status in {"FAILED", "SANDBOX_ERROR"}
-    assert res.score == 0.0
-    assert "pygrader_run_" not in (res.error_reason or "")
-    assert _active_pygrader_containers() == []
-
-
-def test_6g_nested_chmod000_dir_owned_by_sandbox_uid_is_cleaned(
-    integration_settings: Settings,
-) -> None:
-    import glob
-    import tempfile
-
-    pattern = str(Path(tempfile.gettempdir()) / "pygrader_run_*")
-    before = set(glob.glob(pattern))
-    nested_code = '''\
-import os
-
-
-def summarize_grades(grades):
-    os.makedirs("/workspace/report/locked/inner", exist_ok=True)
-    with open("/workspace/report/locked/inner/f.txt", "w") as fh:
-        fh.write("x")
-    os.chmod("/workspace/report/locked/inner", 0o000)
-    os.chmod("/workspace/report/locked", 0o000)
-    return {}
-'''
-    res = grade_submission(
-        "task_01_grade_stats",
-        SubmissionInput(student_name="NestedLock", code_text=nested_code),
-        integration_settings,
-    )
-    assert res.status == "SANDBOX_ERROR"
-    assert res.score == 0.0
-    assert set(glob.glob(pattern)) - before == set()
-    assert _active_pygrader_containers() == []
-
-
-def test_6h_channel_dir_not_writable_by_submission(
-    integration_settings: Settings,
-) -> None:
-    # The submission must be able to WRITE the FIFO (the in-image plugin does), but must not
-    # be able to CREATE arbitrary files in /workspace/channel; otherwise it can fill the
-    # host tmpfs (RAM) through that rw mount. The channel dir is host-owned and not writable
-    # by the sandbox UID, so creating a file there is denied. This probe raises on success,
-    # so the suite only reaches PASSED when file creation was blocked.
-    probe = '''\
-try:
-    with open("/workspace/channel/junk", "wb") as _fh:
-        _fh.write(b"x" * 1024)
-except OSError:
-    pass
-else:
-    raise RuntimeError("channel dir writable by submission")
-
-
-'''
-    res = grade_submission(
-        "task_01_grade_stats",
-        SubmissionInput(
-            student_name="ChannelProbe", code_text=probe + VALID_TASK01_CODE
-        ),
-        integration_settings,
-    )
-    assert res.status == "PASSED"
-    assert res.score == 100.0
-    assert _active_pygrader_containers() == []
 
 
 def test_1j_trivial_code_without_passing_tests_scores_zero_not_static_points(

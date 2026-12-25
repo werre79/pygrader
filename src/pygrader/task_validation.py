@@ -16,7 +16,7 @@ from pydantic import ValidationError
 
 from pygrader.ingest import InvalidSubmissionError, ingest_submission
 from pygrader.models import RuffRulesConfig, TaskLimits, TaskSpec, TaskWeights
-from pygrader.suite_discovery import discover_expected_test_names
+from pygrader.suite_discovery import discover_tests
 from pygrader.utils import SAFE_TASK_ID_RE
 
 FORM_BOUNDS: dict[str, tuple[float, float]] = {
@@ -185,7 +185,7 @@ def validate_suite(files: Mapping[str, bytes], label: str) -> list[str]:
         for name, data in files.items():
             (suite_dir / name).write_bytes(data)
         try:
-            discover_expected_test_names(suite_dir)
+            discover_tests(suite_dir)
         except ValueError as exc:
             if str(exc).startswith("No static tests found"):
                 errors.append(f"{label}: не знайдено жодного тесту (функції test_… у файлах test_*.py)")

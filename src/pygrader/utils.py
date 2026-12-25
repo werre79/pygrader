@@ -21,7 +21,6 @@ RESERVED_MODULES = frozenset(sys.stdlib_module_names) | {
     "iniconfig",
     "packaging",
     "pygments",
-    "pygrader_report_channel",
 }
 
 SAFE_TASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")

@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
+import threading
+import uuid
 from pathlib import Path
 
 import pytest
@@ -10,6 +12,7 @@ import pytest
 from pygrader import tasks as tasks_mod
 from pygrader.config import Settings, resolve_ruff_bin
 from pygrader.models import (
+    GradingResult,
     HiddenSuiteResult,
     ScoreBreakdown,
     TaskSpec,
@@ -118,7 +121,7 @@ def test_demo_task_blocks_atexit_import_before_docker(
     assert result.error_reason is not None and "TID251" in result.error_reason
 
 
-def test_visible_timeout_short_circuits_hidden_and_zeros_score(
+def test_visible_timeout_zeros_score_and_hides_hidden_result(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from pygrader import grader
@@ -140,7 +143,7 @@ def test_visible_timeout_short_circuits_hidden_and_zeros_score(
         settings,
     )
 
-    assert calls == [True]
+    assert sorted(calls) == [False, True]
     assert result.status == "TIMEOUT"
     assert result.score == 0.0
     assert result.breakdown is None
@@ -200,32 +203,86 @@ def test_visible_zero_passed_ok_still_runs_hidden_and_scores_zero(
     assert result.breakdown == ScoreBreakdown(visible_score=0.0, hidden_score=0.0, static_score=0.0)
 
 
-def test_zero_total_with_ok_verdict_forces_sandbox_error(
+def test_visible_and_hidden_suites_run_at_the_same_time(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from pygrader import grader
 
-    settings = _make_settings(tmp_path)
-    calls: list[bool] = []
+    both_running = threading.Barrier(2, timeout=10)
 
     def fake_sandbox(*args, include_cases: bool, **kwargs):
-        calls.append(include_cases)
-        return (
-            VisibleSuiteResult(verdict="OK", duration_ms=10, passed=0, total=0, cases=[]),
-            None,
-        )
+        both_running.wait()
+        return _ok_visible(3, 3) if include_cases else _ok_hidden(3, 3)
 
     monkeypatch.setattr(grader, "run_sandboxed_pytest", fake_sandbox)
     result = grader.grade_submission(
         "task_01_grade_stats",
         grader.SubmissionInput(student_name="Student", code_text=_valid_solution_code()),
-        settings,
+        _make_settings(tmp_path),
+    )
+    assert (result.status, result.score) == ("PASSED", 100.0)
+
+
+@pytest.mark.parametrize("trial", [True, False])
+def test_reference_that_fails_its_own_tests(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, trial: bool
+) -> None:
+    """The teacher's trial names the failing tests; a student is not graded and sees no names."""
+    from pygrader import grader
+    from pygrader.tasks import load_task
+
+    settings = _make_settings(tmp_path)
+    visible = VisibleSuiteResult(
+        verdict="OK",
+        duration_ms=5,
+        passed=0,
+        total=1,
+        cases=[CaseResult(name="test_x", status="failed", duration_ms=1, message="assert 1 == 2")],
+    )
+    hidden = visible.model_copy(update={"passed": 1, "cases": []})
+
+    def failing_reference(*_args, **_kwargs):
+        raise grader.ReferenceFailsError({"tests_visible": (visible, None), "tests_hidden": (hidden, None)})
+
+    monkeypatch.setattr(grader, "ensure_contracts", failing_reference)
+    monkeypatch.setattr(grader, "run_sandboxed_pytest", lambda *_a, **_kw: pytest.fail("must not run"))
+    staged = tmp_path / "staged"
+    staged.mkdir()
+    (staged / "solution.py").write_text(_valid_solution_code(), encoding="utf-8")
+    storage = SubmissionStorage(settings.db_path)
+    storage.init_db()
+    task = load_task("task_01_grade_stats", settings.tasks_dir)
+    submission_id = str(uuid.uuid4())
+    storage.save_result(
+        GradingResult(
+            submission_id=submission_id,
+            task_id=task.id,
+            student_name="Trial",
+            filename="solution.py",
+            created_at="2026-12-25T12:00:00+02:00",
+            duration_ms=0,
+            status="PENDING",
+            max_score=100.0,
+        )
     )
 
-    assert calls == [True]
-    assert result.status == "SANDBOX_ERROR"
-    assert result.score == 0.0
-    assert result.breakdown is None
+    result = grader.execute_grading(
+        submission_id,
+        task,
+        staged,
+        settings,
+        storage,
+        tests_root=settings.tasks_dir / task.id,
+        trial=trial,
+    )
+
+    if trial:
+        assert result.status == "PARTIAL" and result.visible_suite == visible
+        assert result.hidden_suite is not None and (result.hidden_suite.passed, result.hidden_suite.total) == (1, 1)
+        assert result.error_reason == "tests_visible: test_x: assert 1 == 2"
+    else:
+        assert (result.status, result.score, result.visible_suite) == ("INFRA_ERROR", None, None)
+        assert result.error_reason == "The reference solution does not pass the tests of this task"
 
 
 def test_passed_with_two_ruff_issues_scores_96(

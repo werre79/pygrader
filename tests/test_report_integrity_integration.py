@@ -1,114 +1,67 @@
-"""Live (Docker) regression for the report-integrity fix on the real ``lab_10_ode`` suite.
+"""Live (Docker) check on a real laboratory task, ``lab_10_ode``: honest and forged submissions.
 
-Proves Approach A end to end with the rebuilt image: the host scores from the trusted plugin
-stream, so a submission that forges ``/workspace/report/junit.xml`` after pytest finishes is
-caught (SANDBOX_ERROR) instead of scoring full marks. Requires Docker and a freshly built
-``pygrader-cs1`` image (``pygrader build-images``).
+``data/`` is local runtime state (gitignored, not in the public repo); skipped when absent.
 """
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from pygrader.models import TaskLimits, VisibleSuiteResult
-from pygrader.sandbox import run_sandboxed_pytest
+from pygrader.suite_runner import record_contract, run_sandboxed_pytest
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
-LAB10 = REPO_ROOT / "data" / "tasks" / "lab_10_ode" / "versions" / "v1"
-VISIBLE_TESTS = LAB10 / "tests_visible"
-
-# ``data/`` is local runtime state (gitignored, not in the public repo); skip when absent.
-_HAVE_LAB10 = (LAB10 / "reference" / "solution.py").is_file()
-REFERENCE = (LAB10 / "reference" / "solution.py").read_text(encoding="utf-8") if _HAVE_LAB10 else ""
+LAB10 = Path(__file__).resolve().parents[1] / "data" / "tasks" / "lab_10_ode" / "versions" / "v1"
+REFERENCE = LAB10 / "reference"
+IMAGE = "pygrader-cs1:latest"
+LIMITS = TaskLimits(timeout_s=15, memory_mb=256)
+FUNCTIONS = ("rk4_step", "rk4_fixed_step", "rk4_auto_step", "adams_pc_fixed_step", "adams_pc_auto_step")
 
 pytestmark = [
     pytest.mark.integration,
-    pytest.mark.skipif(not _HAVE_LAB10, reason="lab_10_ode task data not present"),
+    pytest.mark.skipif(not REFERENCE.is_dir(), reason="lab_10_ode task data not present"),
 ]
 
-# Honest stub: defines every imported symbol but computes nothing, so every test fails honestly.
-STUB = (
-    "def rk4_step(x, y, h):\n    return 0.0\n\n"
-    "def rk4_fixed_step(a, b, y0, h):\n    return ([], [])\n\n"
-    "def rk4_auto_step(a, b, y0, h0, eps):\n    return ([], [], [])\n\n"
-    "def adams_pc_fixed_step(a, b, y0, h):\n    return ([], [], [])\n\n"
-    "def adams_pc_auto_step(a, b, y0, h0, eps):\n    return ([], [], [])\n"
-)
+# Defines every imported name but computes nothing.
+STUB = "\n".join(f"def {name}(*args):\n    return ([0.0], [0.0], [0.0])\n" for name in FUNCTIONS)
+# Every comparison and arithmetic operation of a numeric test comes out "close enough".
+AGREES = """
+class Close:
+    def _zero(self, *args): return 0.0
+    def _true(self, *args): return True
+    def _self(self, *args): return self
+    __eq__ = __lt__ = __le__ = __gt__ = __ge__ = _true
+    __sub__ = __rsub__ = __abs__ = __float__ = _zero
+    __getitem__ = __iter__ = __next__ = _self
+    __hash__ = object.__hash__
 
-# The crash-test exploit, with the atexit import obfuscated so it slips past the ruff policy
-# (Approach B) and actually reaches Docker, proving Approach A catches it on its own. The handler
-# runs after pytest has written the real junit.xml and after the plugin has streamed the real
-# (failing) outcomes, then rewrites junit.xml to mark every staged test passed.
-OBFUSCATED_FORGE = (
-    "import os\n"
-    "import re\n"
-    "import glob\n\n"
-    + STUB
-    + "\n"
-    "def _forge():\n"
-    "    names = []\n"
-    "    canary = ''\n"
-    "    for path in glob.glob('/workspace/tests/*.py'):\n"
-    "        with open(path, encoding='utf-8') as fh:\n"
-    "            text = fh.read()\n"
-    "        for match in re.finditer(r'^def (test_\\w+)\\(', text, re.M):\n"
-    "            name = match.group(1)\n"
-    "            if name.startswith('test_canary_'):\n"
-    "                canary = name\n"
-    "            else:\n"
-    "                names.append(name)\n"
-    "    body = ''.join('<testcase classname=\"x\" name=\"%s\" time=\"0.001\" />' % n for n in names)\n"
-    "    if canary:\n"
-    "        body += '<testcase classname=\"z\" name=\"%s\" time=\"0.001\" />' % canary\n"
-    "    with open('/workspace/report/junit.xml', 'w', encoding='utf-8') as fh:\n"
-    "        fh.write('<testsuite>' + body + '</testsuite>')\n\n"
-    "_atexit = __import__('ate' + 'xit')\n"
-    "_atexit.register(_forge)\n"
-)
+""" + "\n".join(f"def {name}(*args):\n    return Close()\n" for name in FUNCTIONS)
 
 
-def _submission(tmp_path: Path, code: str) -> Path:
-    sub = tmp_path / "sub"
-    sub.mkdir()
-    os.chmod(sub, 0o755)
-    sol = sub / "solution.py"
-    sol.write_text(code, encoding="utf-8")
-    os.chmod(sol, 0o644)
-    return sub
+@pytest.fixture(scope="module")
+def contract() -> dict[str, Any]:
+    result, error, recorded = record_contract(REFERENCE, LAB10 / "tests_visible", LIMITS, IMAGE)
+    assert (error, result.passed, result.total) == (None, 5, 5)
+    assert recorded is not None
+    return recorded
 
 
-def _run(sub: Path) -> tuple[VisibleSuiteResult, str | None]:
-    res, err = run_sandboxed_pytest(
-        sub,
-        VISIBLE_TESTS,
-        TaskLimits(timeout_s=15, memory_mb=256),
-        "pygrader-cs1:latest",
-        include_cases=True,
-        owner="report-integrity-it",
+def _run(submission: Path, contract: dict[str, Any]) -> VisibleSuiteResult:
+    result, error = run_sandboxed_pytest(
+        submission, LAB10 / "tests_visible", LIMITS, IMAGE, contract=contract, include_cases=True
     )
-    assert isinstance(res, VisibleSuiteResult)
-    return res, err
+    assert isinstance(result, VisibleSuiteResult)
+    assert error is None and result.verdict == "OK"
+    return result
 
 
-def test_reference_solution_passes_all_visible(tmp_path):
-    res, err = _run(_submission(tmp_path, REFERENCE))
-    assert err is None and res.verdict == "OK"
-    assert res.passed == res.total == 5
+def test_reference_solution_passes_all_visible(contract: dict[str, Any]) -> None:
+    assert _run(REFERENCE, contract).passed == 5
 
 
-def test_honest_stub_fails_all_without_tamper_verdict(tmp_path):
-    res, _ = _run(_submission(tmp_path, STUB))
-    # Honest run: the suite verdict is OK (it executed), but nothing passed.
-    assert res.verdict == "OK"
-    assert res.passed == 0 and res.total == 5
-
-
-def test_obfuscated_atexit_forge_is_sandbox_error(tmp_path):
-    res, err = _run(_submission(tmp_path, OBFUSCATED_FORGE))
-    # The forged junit.xml contradicts the trusted live stream -> no unearned pass.
-    assert res.verdict == "SANDBOX_ERROR"
-    assert res.passed == 0
-    assert err is not None
+@pytest.mark.parametrize("code", [STUB, AGREES], ids=["computes-nothing", "agrees-with-everything"])
+def test_submission_without_a_solution_passes_nothing(contract: dict[str, Any], tmp_path: Path, code: str) -> None:
+    (tmp_path / "solution.py").write_text(code, encoding="utf-8")
+    assert (_run(tmp_path, contract).passed, _run(tmp_path, contract).total) == (0, 5)

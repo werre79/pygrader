@@ -4,12 +4,14 @@ import re
 import tempfile
 import uuid
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast
 
 from pygrader.config import Settings
+from pygrader.contracts import ReferenceFailsError, ensure_contracts
 from pygrader.explainer import FeedbackExplainer, NoOpExplainer
 from pygrader.ingest import InvalidSubmissionError, ingest_submission
 from pygrader.models import (
@@ -21,9 +23,10 @@ from pygrader.models import (
     TaskSpec,
     VisibleSuiteResult,
 )
-from pygrader.sandbox import run_sandboxed_pytest
+from pygrader.sandbox_runtime import Contract
 from pygrader.static_analysis import InfraToolError, analyze_submission
 from pygrader.storage import SubmissionNotFoundError, SubmissionStorage
+from pygrader.suite_runner import hide_cases, run_sandboxed_pytest
 from pygrader.task_store import TaskStore
 from pygrader.tasks import InfraConfigError
 from pygrader.utils import (
@@ -340,6 +343,7 @@ def _run_phases(
     owner: str,
     elapsed_ms: Callable[[], int],
     tests_root: Path,
+    trial: bool,
 ) -> GradingResult:
     max_score = base.max_score
 
@@ -395,73 +399,51 @@ def _run_phases(
                 static_analysis=static_res,
             )
 
-    def run_suite_step(
-        suite_dir: Path,
-        *,
-        include_cases: bool,
-        label: str,
-        empty_msg: str,
-        infra_fallback: str,
-        sandbox_fallback: str | None,
-    ) -> tuple[VisibleSuiteResult | HiddenSuiteResult, bool, float | None, str | None]:
-        raw_suite, err_msg = run_sandboxed_pytest(
+    failed_trial: dict[str, tuple[VisibleSuiteResult, str | None]] = {}
+    trial_details: str | None = None
+    contracts: dict[str, Contract] = {}
+    try:
+        contracts = ensure_contracts(task, tests_root, settings, owner=owner)
+    except ReferenceFailsError as exc:
+        if not trial:
+            raise
+        failed_trial, trial_details = exc.results, exc.details  # the teacher needs to see what fails
+
+    def run_suite(suite: str) -> tuple[VisibleSuiteResult | HiddenSuiteResult, str | None]:
+        visible = suite == "tests_visible"
+        if failed_trial:
+            result, error = failed_trial[suite]
+            return (result if visible else hide_cases(result)), error
+        return run_sandboxed_pytest(
             submission_dir,
-            suite_dir,
+            tests_root / suite,
             task.limits,
             settings.cs1_image,
-            include_cases=include_cases,
+            contract=contracts[suite],
+            include_cases=visible,
             owner=owner,
             docker_bin=settings.docker_bin,
         )
-        if raw_suite.verdict == "OK" and raw_suite.total <= 0:
-            raw_suite = raw_suite.model_copy(update={"verdict": "SANDBOX_ERROR"})
-            err_msg = err_msg or empty_msg
-        if raw_suite.verdict == "OK":
-            return raw_suite, True, None, None
-        is_infra = raw_suite.verdict == "INFRA_ERROR"
-        reason = _sanitize_error_reason(
-            err_msg,
-            settings,
-            fallback=infra_fallback
-            if is_infra
-            else (sandbox_fallback or f"{label} verdict: {raw_suite.verdict}"),
-        )
-        return raw_suite, False, (None if is_infra else 0.0), reason
 
-    vis_raw, vis_ok, vis_score_override, vis_reason = run_suite_step(
-        tests_root / "tests_visible",
-        include_cases=True,
-        label="Visible suite",
-        empty_msg="Visible test suite returned zero test cases",
-        infra_fallback="Visible suite infrastructure error",
-        sandbox_fallback=None,
-    )
+    with ThreadPoolExecutor(max_workers=2, thread_name_prefix="pygrader-suite") as pool:
+        (vis_raw, vis_error), (hid_raw, hid_error) = pool.map(run_suite, ("tests_visible", "tests_hidden"))
     visible_suite = cast(VisibleSuiteResult, vis_raw)
-    if not vis_ok:
-        return make_result(
-            visible_suite.verdict,
-            score=vis_score_override,
-            error_reason=vis_reason,
-            visible_suite=visible_suite,
-            static_analysis=static_res,
-        )
-
-    hid_raw, hid_ok, hid_score_override, hid_reason = run_suite_step(
-        tests_root / "tests_hidden",
-        include_cases=False,
-        label="Hidden suite",
-        empty_msg="Hidden test suite returned zero test cases",
-        infra_fallback="Hidden suite infrastructure error",
-        sandbox_fallback="Hidden test suite failed sandbox verification",
-    )
     hidden_suite = cast(HiddenSuiteResult, hid_raw)
-    if not hid_ok:
+
+    for label, suite, error in (
+        ("Visible", visible_suite, vis_error),
+        ("Hidden", hidden_suite, hid_error),
+    ):
+        if suite.verdict == "OK":
+            continue
         return make_result(
-            hidden_suite.verdict,
-            score=hid_score_override,
-            error_reason=hid_reason,
+            suite.verdict,
+            score=None if suite.verdict == "INFRA_ERROR" else 0.0,
+            error_reason=_sanitize_error_reason(
+                error, settings, fallback=f"{label} suite verdict: {suite.verdict}"
+            ),
             visible_suite=visible_suite,
-            hidden_suite=hidden_suite,
+            hidden_suite=None if suite is visible_suite else hidden_suite,
             static_analysis=static_res,
         )
 
@@ -487,6 +469,7 @@ def _run_phases(
     return make_result(
         final_status,
         score=total_score,
+        error_reason=trial_details,
         breakdown=ScoreBreakdown(
             visible_score=visible_score,
             hidden_score=hidden_score,
@@ -508,11 +491,13 @@ def execute_grading(
     *,
     tests_root: Path,
     owner: str = "cli",
+    trial: bool = False,
 ) -> GradingResult:
     """Execute Phases 2–4 for a staged submission and guarantee terminal DB state.
 
-    ``tests_root`` holds ``tests_visible/`` and ``tests_hidden/``; it is fixed at submit time
-    so queued jobs never see a task edited after submission.
+    ``tests_root`` holds ``tests_visible/``, ``tests_hidden/`` and ``reference/``; it is fixed at
+    submit time so queued jobs never see a task edited after submission. ``trial`` marks the
+    teacher's check of the reference itself: if it fails, the report shows on which tests.
     """
     elapsed_ms = start_stopwatch()
 
@@ -543,6 +528,7 @@ def execute_grading(
             owner=owner,
             elapsed_ms=elapsed_ms,
             tests_root=tests_root,
+            trial=trial,
         )
     except InvalidSubmissionError as exc:
         final_result = _derive_result(

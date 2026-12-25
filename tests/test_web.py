@@ -155,7 +155,7 @@ def test_lifespan_cleans_orphan_run_dirs(
     with TestClient(app) as client:
         assert client.get("/api/v1/health").status_code == 200
 
-    assert calls == [((settings.docker_bin, settings.cs1_image), {"owner": "web"})]
+    assert calls == [((), {})]
 
 
 @pytest.fixture
@@ -185,7 +185,7 @@ def _fake_sandbox_all_pass(
     include_cases: bool = True,
     owner: str = "web",
     docker_bin: str = "docker",
-    expected_tests: list[str] | None = None,
+    contract: dict[str, Any] | None = None,
 ) -> tuple[VisibleSuiteResult | HiddenSuiteResult, str | None]:
     if include_cases:
         return (
@@ -485,7 +485,7 @@ def test_default_executor_runs_web_owner_and_oversized_upload_rejected(
         include_cases: bool = True,
         owner: str = "web",
         docker_bin: str = "docker",
-        expected_tests: list[str] | None = None,
+        contract: dict[str, Any] | None = None,
     ) -> tuple[VisibleSuiteResult | HiddenSuiteResult, str | None]:
         observed_owners.append(owner)
         if include_cases:
