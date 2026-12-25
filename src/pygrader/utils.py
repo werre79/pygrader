@@ -5,9 +5,24 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import sys
 import time
 from collections.abc import Callable
 from pathlib import Path, PurePosixPath
+
+# Import names of Python itself, of pytest and of what pytest needs. A module of a submission must
+# not have such a name: an ``import`` would find the wrong one of the two.
+RESERVED_MODULES = frozenset(sys.stdlib_module_names) | {
+    "sitecustomize",
+    "usercustomize",
+    "pytest",
+    "_pytest",
+    "pluggy",
+    "iniconfig",
+    "packaging",
+    "pygments",
+    "pygrader_report_channel",
+}
 
 SAFE_TASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
 

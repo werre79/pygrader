@@ -79,6 +79,8 @@ def test_build_spec_reads_advanced_ruff_fields() -> None:
     [
         ({"weight_visible": "50"}, "100"),
         ({"entry_file": "solution.txt"}, ".py"),
+        ({"entry_file": "bisect.py"}, "like a module of Python"),
+        ({"entry_file": "string/core.py"}, "like a module of Python"),
         ({"timeout_s": "0"}, "60"),
         ({"timeout_s": "61"}, "60"),
         ({"memory_mb": "2048"}, "1024"),

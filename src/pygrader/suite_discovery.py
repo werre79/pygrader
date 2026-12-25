@@ -6,8 +6,16 @@ import ast
 import os
 import secrets
 import shutil
+from collections import Counter
 from pathlib import Path
 from typing import TypeGuard
+
+# A test function: its file relative to the suite, and ``name`` or ``Class.name``.
+TestId = tuple[str, str]
+
+# These would run whatever the submission returned or wrote, inside the judge.
+_FORBIDDEN_CALLS = frozenset({"eval", "exec", "compile"})
+_FORBIDDEN_MODULES = frozenset({"pickle", "marshal", "shelve"})
 
 
 def _has_forbidden_dynamic_tests(tree: ast.AST) -> str | None:
@@ -53,6 +61,22 @@ def _is_fixture_call(dec: ast.expr) -> bool:
     return (isinstance(func, ast.Attribute) and func.attr == "fixture") or (
         isinstance(func, ast.Name) and func.id == "fixture"
     )
+
+
+def _unsafe_construct(tree: ast.AST) -> str | None:
+    """What in a test file would execute data that came from the submission."""
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in _FORBIDDEN_CALLS:
+            return f"{node.func.id}() in tests would run what the submission returns"
+        modules: list[str] = []
+        if isinstance(node, ast.Import):
+            modules = [alias.name for alias in node.names]
+        elif isinstance(node, ast.ImportFrom):
+            modules = [node.module or ""]
+        for module in modules:
+            if module.partition(".")[0] in _FORBIDDEN_MODULES:
+                return f"{module} in tests would run what the submission writes"
+    return None
 
 
 # pytest defaults (python_functions = "test", python_classes = "Test"; unittest's
@@ -198,3 +222,36 @@ def stage_tests_with_canary(tests_dir: Path, staging_dir: Path) -> tuple[list[st
     canary_file.write_text(f"def {canary_name}():\n    assert True\n", encoding="utf-8")
     os.chmod(canary_file, 0o644)
     return expected, canary_name
+
+
+def discover_tests(tests_dir: Path) -> list[TestId]:
+    """List the test functions of a suite via host AST, without running anything.
+
+    A parametrized test is one entry: it passes only when all its cases do. Tests that are not
+    visible as plain ``def test_*`` in a module or a ``Test*`` class body (inherited or nested
+    test classes) are rejected as a task configuration error, and so is code that would execute
+    data coming from the submission.
+    """
+    if not tests_dir.is_dir():
+        raise ValueError(f"Tests directory not found: {tests_dir}")
+
+    discovered: list[TestId] = []
+    for py_file in sorted(tests_dir.rglob("*.py")):
+        if "__pycache__" in py_file.parts or not py_file.is_file():
+            continue
+        tree = ast.parse(py_file.read_text(encoding="utf-8-sig"), filename=py_file.name)
+        try:
+            unsafe = _unsafe_construct(tree)
+            if unsafe is not None:
+                raise ValueError(unsafe)
+            names = _module_test_names(tree) if _is_test_module(py_file) else []
+            repeated = [name for name, count in Counter(names).items() if count > 1]
+            if repeated:
+                raise ValueError(f"Two tests are called {repeated[0]}, pytest runs only the last one")
+        except ValueError as exc:
+            raise ValueError(f"{exc} in {py_file.name}") from exc
+        discovered += [(py_file.relative_to(tests_dir).as_posix(), name) for name in names]
+
+    if not discovered:
+        raise ValueError(f"No static tests found in {tests_dir}")
+    return discovered

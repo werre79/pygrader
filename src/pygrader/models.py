@@ -7,7 +7,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-from pygrader.utils import SAFE_TASK_ID_RE, validate_rel_posix_path
+from pygrader.utils import RESERVED_MODULES, SAFE_TASK_ID_RE, validate_rel_posix_path
 
 SubmissionStatus = Literal[
     "PENDING",
@@ -100,6 +100,9 @@ class TaskSpec(BaseModel):
         rel = validate_rel_posix_path(value)
         if rel.suffix.lower() != ".py":
             raise ValueError(f"Task entry_file must be a .py file: {value!r}")
+        if rel.parts[0].removesuffix(rel.suffix) in RESERVED_MODULES:
+            # ``from bisect import bisect_left`` in a test would check Python, not the student.
+            raise ValueError(f"Task entry_file must not be named like a module of Python or pytest: {value!r}")
         return rel.as_posix()
 
 

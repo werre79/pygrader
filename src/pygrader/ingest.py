@@ -5,37 +5,21 @@ from __future__ import annotations
 import io
 import os
 import stat
-import sys
 import zipfile
 import zlib
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
-from pygrader.utils import sanitize_display_filename, validate_rel_posix_path
+from pygrader.utils import (
+    RESERVED_MODULES,
+    sanitize_display_filename,
+    validate_rel_posix_path,
+)
 
 _CHUNK_SIZE = 64 * 1024
 _READABLE_FILE_MODE = 0o644
 _TRAVERSABLE_DIR_MODE = 0o755
 
-# The submission directory is first on PYTHONPATH inside the sandbox, so a top-level module
-# with one of these names would replace interpreter startup hooks, the test runner, its
-# dependencies, or the standard library before any task test runs.
-_SANDBOX_RUNTIME_MODULES = frozenset(
-    {
-        "sitecustomize",
-        "usercustomize",
-        "pytest",
-        "_pytest",
-        "pluggy",
-        "iniconfig",
-        "packaging",
-        "pygments",
-        # The trusted result-channel plugin (``-p pygrader_report_channel``); a submission must
-        # not shadow it, or it could forge the live verdict stream the host trusts.
-        "pygrader_report_channel",
-    }
-)
-_SHADOW_FORBIDDEN_MODULES = _SANDBOX_RUNTIME_MODULES | frozenset(sys.stdlib_module_names)
 _IMPORTABLE_SUFFIXES = (".py", ".so", ".pyd")
 
 
@@ -148,7 +132,7 @@ def _reject_shadowing_modules(
     task_owned = _top_level_module_name(entry_rel)
     for rel, _ in entries:
         name = _top_level_module_name(rel)
-        if name is not None and name != task_owned and name in _SHADOW_FORBIDDEN_MODULES:
+        if name is not None and name != task_owned and name in RESERVED_MODULES:
             raise InvalidSubmissionError(
                 f"Archive entry {rel.as_posix()} shadows the module {name!r} "
                 "used by the Python runtime or test runner; rename it"

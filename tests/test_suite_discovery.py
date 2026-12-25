@@ -1,0 +1,136 @@
+"""Static discovery: it must list exactly what pytest will run, and refuse unsafe tests."""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from pygrader.suite_discovery import discover_tests
+
+
+def _suite(tests_dir: Path, **files: str) -> Path:
+    tests_dir.mkdir(parents=True, exist_ok=True)
+    for stem, code in files.items():
+        (tests_dir / f"{stem}.py").write_text(code, encoding="utf-8")
+    return tests_dir
+
+
+def test_lists_functions_and_methods_with_their_files(tmp_path: Path) -> None:
+    suite = _suite(
+        tmp_path,
+        helpers="def test_not_collected():\n    pass\n",
+        test_b="def helper():\n    return 1\n\ndef test_alpha():\n    assert helper()\n",
+        test_a="class TestGroup:\n    def test_beta(self):\n        assert True\n",
+    )
+    assert discover_tests(suite) == [("test_a.py", "TestGroup.test_beta"), ("test_b.py", "test_alpha")]
+
+
+def test_same_name_in_two_files_is_two_tests(tmp_path: Path) -> None:
+    code = "def test_same():\n    pass\n"
+    assert len(discover_tests(_suite(tmp_path, test_a=code, test_b=code))) == 2
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "@pytest.mark.parametrize('x', [1, 2])\ndef test_p(x):\n    assert x\n",
+        "@pytest.fixture(params=[1, 2])\ndef x(request):\n    return request.param\n\ndef test_p(x):\n    assert x\n",
+        "def pytest_generate_tests(metafunc):\n    metafunc.parametrize('x', [1])\n\ndef test_p(x):\n    assert x\n",
+        "def test_p(subtests):\n    with subtests.test():\n        assert True\n",
+    ],
+    ids=["parametrize", "fixture-params", "generate-tests", "subtests"],
+)
+def test_a_test_with_many_cases_is_one_entry(tmp_path: Path, code: str) -> None:
+    assert discover_tests(_suite(tmp_path, test_p="import pytest\n\n" + code)) == [("test_p.py", "test_p")]
+
+
+@pytest.mark.parametrize(
+    ("code", "reason"),
+    [
+        ("def not_a_test():\n    pass\n", "No static tests found"),
+        ("def test_a():\n    pass\n\ndef test_a():\n    pass\n", "Two tests are called test_a"),
+        (
+            (
+                "class TestBase:\n    def test_a(self):\n        pass\n\n"
+                "class TestChild(TestBase):\n    def test_b(self):\n        pass\n"
+            ),
+            "inherit",
+        ),
+        ("from helpers import Mixin\n\nclass TestX(Mixin):\n    def test_b(self):\n        pass\n", "inherit"),
+        (
+            (
+                "import unittest\n\nclass Base(unittest.TestCase):\n    def test_a(self):\n        pass\n\n"
+                "class CalcTests(Base):\n    def test_b(self):\n        pass\n"
+            ),
+            "inherit",
+        ),
+        ("class TestOuter:\n    class TestInner:\n        def test_a(self):\n            pass\n", "Nested"),
+    ],
+    ids=["no-tests", "same-name", "inherited-class", "mixin-base", "inherited-testcase", "nested-class"],
+)
+def test_rejects_what_it_cannot_list(tmp_path: Path, code: str, reason: str) -> None:
+    with pytest.raises(ValueError, match=reason):
+        discover_tests(_suite(tmp_path, test_x=code))
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "eval(text())",
+        "exec(text())",
+        "compile(text(), 'x', 'exec')",
+        "__import__('os') and eval('1')",
+    ],
+)
+def test_rejects_calls_that_run_what_the_submission_returned(tmp_path: Path, line: str) -> None:
+    code = f"from solution import text\n\ndef test_a():\n    assert {line}\n"
+    with pytest.raises(ValueError, match="would run what the submission returns in test_x.py"):
+        discover_tests(_suite(tmp_path, test_x=code))
+
+
+@pytest.mark.parametrize("line", ["import pickle", "from pickle import loads", "import marshal as m", "import shelve"])
+def test_rejects_modules_that_run_what_the_submission_wrote(tmp_path: Path, line: str) -> None:
+    suite = _suite(tmp_path, test_x="def test_a():\n    pass\n", helpers=line + "\n")
+    with pytest.raises(ValueError, match="would run what the submission writes in helpers.py"):
+        discover_tests(suite)
+
+
+def _collected_by_pytest(tests_dir: Path) -> list[tuple[str, str]]:
+    listing = subprocess.run(
+        [sys.executable, "-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider", "."],
+        cwd=tests_dir,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    node_ids = [line.split("::") for line in listing.stdout.splitlines() if "::" in line]
+    return [(file, ".".join(names)) for file, *names in node_ids]
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "def testcamel():\n    assert True\n",
+        "import unittest\n\nclass CalcTests(unittest.TestCase):\n    def test_m(self):\n        pass\n",
+        "import unittest\n\nclass TestUnit(unittest.TestCase):\n    def testCamel(self):\n        pass\n",
+        "class TestWithInit:\n    def __init__(self):\n        pass\n\n    def test_x(self):\n        pass\n",
+        "class TestMethods(object):\n    def testcamel(self):\n        pass\n\n    def helper(self):\n        pass\n",
+        "class NotATest:\n    def test_x(self):\n        pass\n",
+        "class TestBare:\n    class Helper:\n        pass\n\n    def test_c(self):\n        pass\n",
+    ],
+    ids=[
+        "camelcase-function",
+        "testcase-without-test-prefix",
+        "testcase-camelcase-method",
+        "class-with-init",
+        "camelcase-method",
+        "plain-class-without-test-prefix",
+        "helper-class-inside",
+    ],
+)
+def test_matches_what_pytest_collects(tmp_path: Path, code: str) -> None:
+    suite = _suite(tmp_path, test_plain="def test_ok():\n    assert True\n", test_case=code)
+    assert sorted(discover_tests(suite)) == sorted(_collected_by_pytest(suite))
