@@ -9,6 +9,9 @@ from sandbox_fakes import FakeClock, FakeDocker
 
 import pygrader.sandbox as sandbox_mod
 
+# Programs and tests that ``test_sandbox_runtime`` runs inside the judge, not tests of this project.
+collect_ignore = ["sandbox_patterns"]
+
 
 @pytest.fixture(autouse=True)
 def _no_real_run_dir_cleanup(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
