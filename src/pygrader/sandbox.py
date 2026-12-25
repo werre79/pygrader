@@ -650,7 +650,10 @@ def run_sandboxed_pytest(
         # host already consumed (fail-closed: too few events -> SANDBOX_ERROR).
         channel_dir = tmp_path / "channel"
         channel_dir.mkdir(parents=True, exist_ok=True)
-        os.chmod(channel_dir, 0o777)
+        # 0o755, NOT world-writable: the FIFO below is 0o666 so SANDBOX_UID can open it for
+        # writing (a file permission), but the dir stays host-owned and non-writable, so the
+        # submission cannot create its own files here and exhaust the host tmpfs backing it.
+        os.chmod(channel_dir, 0o755)
         channel_path = channel_dir / "events"
         os.mkfifo(channel_path, 0o666)
         os.chmod(channel_path, 0o666)  # defeat umask so SANDBOX_UID can open it for writing

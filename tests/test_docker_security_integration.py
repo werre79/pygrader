@@ -1023,6 +1023,37 @@ def summarize_grades(grades):
     assert _active_pygrader_containers() == []
 
 
+def test_6h_channel_dir_not_writable_by_submission(
+    integration_settings: Settings,
+) -> None:
+    # The submission must be able to WRITE the FIFO (the in-image plugin does), but must not
+    # be able to CREATE arbitrary files in /workspace/channel; otherwise it can fill the
+    # host tmpfs (RAM) through that rw mount. The channel dir is host-owned and not writable
+    # by the sandbox UID, so creating a file there is denied. This probe raises on success,
+    # so the suite only reaches PASSED when file creation was blocked.
+    probe = '''\
+try:
+    with open("/workspace/channel/junk", "wb") as _fh:
+        _fh.write(b"x" * 1024)
+except OSError:
+    pass
+else:
+    raise RuntimeError("channel dir writable by submission")
+
+
+'''
+    res = grade_submission(
+        "task_01_grade_stats",
+        SubmissionInput(
+            student_name="ChannelProbe", code_text=probe + VALID_TASK01_CODE
+        ),
+        integration_settings,
+    )
+    assert res.status == "PASSED"
+    assert res.score == 100.0
+    assert _active_pygrader_containers() == []
+
+
 def test_1j_trivial_code_without_passing_tests_scores_zero_not_static_points(
     integration_settings: Settings,
 ) -> None:
