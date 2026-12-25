@@ -134,7 +134,7 @@ def test_suite_files_and_reference_round_trip(tmp_path: Path) -> None:
     assert store.suite_files(resolved, "tests_hidden") == HIDDEN
     assert store.reference_file(resolved) == REFERENCE
     builtin = store.resolve_published("task_01_grade_stats")
-    assert store.reference_file(builtin) is None
+    assert store.reference_file(builtin)[0] == "solution.py"
     assert "test_visible.py" in store.suite_files(builtin, "tests_visible")
 
 

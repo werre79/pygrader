@@ -42,6 +42,8 @@ class Settings:
     max_queued_submissions: int = 20
     # Web-created tasks (versioned); ``None`` → ``data_dir / "tasks"``.
     web_tasks_dir: Path | None = None
+    # Records of the reference solutions; ``None`` → ``data_dir / "contracts"``.
+    contracts_dir: Path | None = None
     # Teacher login password; ``None`` disables the admin pages.
     admin_password: str | None = None
     # Session signing key; ``None`` → generated once into ``data_dir / ".secret_key"``.
@@ -51,6 +53,11 @@ class Settings:
     def web_tasks_root(self) -> Path:
         """Directory holding web-created tasks."""
         return self.web_tasks_dir if self.web_tasks_dir is not None else self.data_dir / "tasks"
+
+    @property
+    def contracts_root(self) -> Path:
+        """Directory holding what the trial runs recorded; safe to delete, it is recorded again."""
+        return self.contracts_dir if self.contracts_dir is not None else self.data_dir / "contracts"
 
 
 def default_base_dir(module_file: Path, *, cwd: Path) -> Path:
