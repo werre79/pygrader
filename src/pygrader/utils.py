@@ -10,9 +10,11 @@ import time
 from collections.abc import Callable
 from pathlib import Path, PurePosixPath
 
-# Import names of Python itself, of pytest and of what pytest needs. A module of a submission must
-# not have such a name: an ``import`` would find the wrong one of the two.
-RESERVED_MODULES = frozenset(sys.stdlib_module_names) | {
+from pygrader.libraries import MODULES
+
+# Import names of Python itself, of pytest, of what pytest needs and of the libraries. A module of a
+# submission must not have such a name: an ``import`` would find the wrong one of the two.
+RESERVED_MODULES = frozenset(sys.stdlib_module_names).union(*MODULES.values()) | {
     "sitecustomize",
     "usercustomize",
     "pytest",

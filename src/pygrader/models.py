@@ -7,6 +7,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+from pygrader.libraries import complete
 from pygrader.utils import RESERVED_MODULES, SAFE_TASK_ID_RE, validate_rel_posix_path
 
 SubmissionStatus = Literal[
@@ -25,6 +26,10 @@ SubmissionStatus = Literal[
 ]
 
 SuiteVerdict = Literal["OK", "TIMEOUT", "OOM_KILLED", "SANDBOX_ERROR", "INFRA_ERROR"]
+
+# With less the libraries do not even load: the containers end before the first test.
+MIN_LIBRARY_MEMORY_MB = 128
+MIN_LIBRARY_CPUS = 0.25
 
 
 class TaskLimits(BaseModel):
@@ -79,7 +84,7 @@ class TaskSpec(BaseModel):
     id: str
     title: str
     description: str
-    profile: Literal["cs1", "ds"] = "cs1"
+    libraries: tuple[str, ...] = ()  # what programs and tests may import besides the standard library
     entry_file: str
     limits: TaskLimits = Field(default_factory=TaskLimits)
     weights: TaskWeights = Field(default_factory=TaskWeights)
@@ -102,8 +107,25 @@ class TaskSpec(BaseModel):
             raise ValueError(f"Task entry_file must be a .py file: {value!r}")
         if rel.parts[0].removesuffix(rel.suffix) in RESERVED_MODULES:
             # ``from bisect import bisect_left`` in a test would check Python, not the student.
-            raise ValueError(f"Task entry_file must not be named like a module of Python or pytest: {value!r}")
+            raise ValueError(
+                f"Task entry_file must not be named like a module of Python, pytest or a library: {value!r}"
+            )
         return rel.as_posix()
+
+    @field_validator("libraries")
+    @classmethod
+    def _complete_libraries(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        return complete(value)
+
+    @model_validator(mode="after")
+    def _libraries_must_load(self) -> TaskSpec:
+        limits = self.limits
+        if self.libraries and (limits.memory_mb < MIN_LIBRARY_MEMORY_MB or limits.cpus < MIN_LIBRARY_CPUS):
+            raise ValueError(
+                f"A task with libraries needs at least {MIN_LIBRARY_MEMORY_MB} MB of memory "
+                f"and {MIN_LIBRARY_CPUS:g} of a CPU"
+            )
+        return self
 
 
 class RuffIssue(BaseModel):

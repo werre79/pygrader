@@ -242,6 +242,13 @@ def test_ingest_zip_rejects_archive_without_entry_file(tmp_path):
         "json.py",
         "unittest/__init__.py",
         "proj/sitecustomize.py",
+        "numpy.py",
+        "pandas/__init__.py",
+        "scipy.py",
+        "matplotlib/pyplot.py",
+        "mpl_toolkits/mplot3d.py",
+        "pylab.py",
+        "PIL/Image.py",
     ],
 )
 def test_ingest_zip_rejects_top_level_modules_shadowing_pytest_or_stdlib(tmp_path, shadow_entry):

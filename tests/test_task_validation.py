@@ -47,7 +47,7 @@ def test_build_spec_accepts_defaults() -> None:
     assert errors == []
     assert spec is not None
     assert spec.id == "demo_sum"
-    assert spec.profile == "cs1"
+    assert spec.libraries == ()
     assert spec.ruff_rules == RuffRulesConfig()
     assert spec.description == "Рядок 1\nРядок 2"
 

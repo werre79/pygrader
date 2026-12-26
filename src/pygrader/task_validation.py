@@ -140,7 +140,6 @@ def build_spec(form: Mapping[str, str], task_id: str) -> tuple[TaskSpec | None, 
             id=task_id,
             title=title,
             description=description,
-            profile="cs1",
             entry_file=entry_file,
             limits=TaskLimits(**limits_data),  # type: ignore[arg-type]
             weights=weights,

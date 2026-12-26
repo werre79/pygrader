@@ -267,7 +267,7 @@ def _cmd_list_tasks(settings: Settings) -> int:
         return 0
 
     for spec in specs:
-        print(f"{spec.id}\t[{spec.profile}]\t{spec.entry_file}\t{spec.title}")
+        print(f"{spec.id}\t[{', '.join(spec.libraries) or '-'}]\t{spec.entry_file}\t{spec.title}")
     return 0
 
 

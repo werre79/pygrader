@@ -38,11 +38,44 @@ def test_grading_result_nullable_fields_for_infra_and_pending():
 
 def test_task_spec_defaults_for_cs1():
     spec = TaskSpec(id="t1", title="T1", description="D", entry_file="solution.py")
-    assert spec.profile == "cs1" and spec.limits.memory_mb == 256 and spec.limits.pids_limit == 64
+    assert spec.libraries == () and spec.limits.memory_mb == 256 and spec.limits.pids_limit == 64
     assert spec.weights.total == 100.0
     assert get_settings().cs1_image == "pygrader-cs1:latest"
     with pytest.raises(ValidationError):
         TaskWeights(visible_tests=50.0, hidden_tests=40.0, static_analysis=20.0)
+
+
+def _spec(**fields):
+    return TaskSpec(**{"id": "t1", "title": "T1", "description": "D", "entry_file": "solution.py"} | fields)
+
+
+def test_libraries_are_sorted_without_repeats_and_with_numpy():
+    assert _spec(libraries=["matplotlib", "numpy", "numpy"]).libraries == ("numpy", "matplotlib")
+    assert _spec(libraries=["pandas"]).libraries == ("numpy", "pandas")
+    saved = _spec(libraries=["scipy"]).model_dump_json()
+    assert TaskSpec.model_validate_json(saved).libraries == ("numpy", "scipy")
+    with pytest.raises(ValidationError, match="torch"):
+        _spec(libraries=["torch"])
+
+
+@pytest.mark.parametrize("limits", [{"memory_mb": 127}, {"cpus": 0.2}])
+def test_libraries_need_memory_and_a_cpu(limits):
+    with pytest.raises(ValidationError, match=r"128 MB.*0\.25"):
+        _spec(libraries=["numpy"], limits=limits)
+    assert _spec(limits=limits).libraries == ()  # without libraries any limits are possible, as before
+    assert _spec(libraries=["numpy"], limits={"memory_mb": 128, "cpus": 0.25}).libraries == ("numpy",)
+
+
+def test_old_file_with_a_profile_is_read():
+    old = '{"id": "t1", "title": "T1", "description": "D", "profile": "cs1", "entry_file": "solution.py"}'
+    assert "profile" not in TaskSpec.model_validate_json(old).model_dump()
+
+
+@pytest.mark.parametrize("name", ["numpy", "pandas", "scipy", "matplotlib", "mpl_toolkits", "pylab", "PIL"])
+def test_entry_file_must_not_be_named_like_a_library(name):
+    for entry_file in (f"{name}.py", f"{name}/core.py"):
+        with pytest.raises(ValidationError, match="named like a module"):
+            _spec(entry_file=entry_file)
 
 
 def test_resolve_ruff_bin_falls_back_to_python_sibling(monkeypatch):

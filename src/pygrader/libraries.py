@@ -14,14 +14,19 @@ from pathlib import Path
 LIBRARIES = ("numpy", "pandas", "scipy", "matplotlib")
 LOCK_LABEL = "pygrader.lock"  # on the image: the fingerprint of the list it was built from
 
-# What each library puts into ``site-packages``, with the packages that only it needs.
-_PARTS = {
-    "numpy": ("numpy", "numpy.libs"),
-    "pandas": ("pandas", "dateutil"),
-    "scipy": ("scipy", "scipy.libs"),
+# The modules of each library that programs import, and then the rest of what it needs in ``site-packages``.
+MODULES = {
+    "numpy": ("numpy",),
+    "pandas": ("pandas",),
+    "scipy": ("scipy",),
+    "matplotlib": ("matplotlib", "mpl_toolkits", "pylab", "PIL"),
+}
+_NEEDS = {
+    "numpy": ("numpy.libs",),
+    "pandas": ("dateutil",),
+    "scipy": ("scipy.libs",),
     "matplotlib": (
-        "matplotlib", "mpl_toolkits", "pylab", "PIL", "pillow.libs",
-        "contourpy", "cycler", "dateutil", "fontTools", "kiwisolver", "pyparsing",
+        "pillow.libs", "contourpy", "cycler", "dateutil", "fontTools", "kiwisolver", "pyparsing"
     ),
 }  # fmt: skip
 _PINNED = re.compile(r"^([a-z0-9-]+)==([\w.]+)", re.MULTILINE)
@@ -36,8 +41,9 @@ def complete(names: Iterable[str]) -> tuple[str, ...]:
 
 
 def _hidden(libraries: Sequence[str]) -> list[str]:
-    visible = {part for name in libraries for part in _PARTS[name]}
-    return list(dict.fromkeys(part for parts in _PARTS.values() for part in parts if part not in visible))
+    visible = {part for name in libraries for part in (*MODULES[name], *_NEEDS[name])}
+    every = (part for name in LIBRARIES for part in (*MODULES[name], *_NEEDS[name]))
+    return [part for part in dict.fromkeys(every) if part not in visible]
 
 
 def hidden_modules(libraries: Sequence[str]) -> tuple[str, ...]:

@@ -369,14 +369,6 @@ def _run_phases(
             static_analysis=static_analysis,
         )
 
-    # Stage 1 provisions only the cs1 image; ds tasks fail fast without invoking Docker.
-    if task.profile != "cs1":
-        return make_result(
-            "INFRA_ERROR",
-            score=None,
-            error_reason=f"Unsupported task profile for Stage 1 runtime: {task.profile!r}",
-        )
-
     static_res = analyze_submission(submission_dir, task.ruff_rules, ruff_bin=settings.ruff_bin)
     if not static_res.syntax_valid:
         return make_result(

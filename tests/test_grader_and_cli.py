@@ -444,41 +444,6 @@ def test_infra_error_from_sandbox_and_ruff(
     assert "ruff binary missing" in (res2.error_reason or "")
 
 
-def test_ds_profile_rejected_as_infra_error_without_docker(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from pygrader import grader
-
-    settings = _make_settings(tmp_path)
-    ds_dir = settings.tasks_dir / "task_ds_demo"
-    ds_dir.mkdir(parents=True)
-    ds_spec = TaskSpec(
-        id="task_ds_demo",
-        title="DS demo",
-        description="Stage 2 profile",
-        profile="ds",
-        entry_file="solution.py",
-    )
-    (ds_dir / "task.json").write_text(ds_spec.model_dump_json(), encoding="utf-8")
-
-    docker_called = False
-
-    def fail_if_called(*args, **kwargs):
-        nonlocal docker_called
-        docker_called = True
-        return _ok_visible(1, 1)
-
-    monkeypatch.setattr(grader, "run_sandboxed_pytest", fail_if_called)
-    res = grader.grade_submission(
-        "task_ds_demo",
-        grader.SubmissionInput(student_name="S1", code_text=_valid_solution_code()),
-        settings,
-    )
-    assert res.status == "INFRA_ERROR"
-    assert res.score is None
-    assert not docker_called
-
-
 def test_execute_grading_recovers_unexpected_exception_to_infra_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1001,7 +966,9 @@ def test_cli_list_tasks_includes_published_web_task(
     store = TaskStore.from_settings(settings)
     store.create_version(
         "demo_sum",
-        TaskSpec(id="demo_sum", title="Сума", description="d", entry_file="solution.py"),
+        TaskSpec(
+            id="demo_sum", title="Сума", description="d", entry_file="solution.py", libraries=["matplotlib"]
+        ),
         visible={"test_v.py": b"def test_a():\n    assert True\n"},
         hidden={"test_h.py": b"def test_b():\n    assert True\n"},
         reference=("solution.py", b"x = 1\n"),
@@ -1012,4 +979,5 @@ def test_cli_list_tasks_includes_published_web_task(
 
     assert cli.main(["list-tasks"]) == 0
     out = capsys.readouterr().out
-    assert "demo_sum" in out and "task_01_grade_stats" in out
+    assert "demo_sum\t[numpy, matplotlib]\tsolution.py" in out
+    assert "task_01_grade_stats\t[-]\tsolution.py" in out
