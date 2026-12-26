@@ -331,10 +331,10 @@ class StudentSide(wire.Codec):
             return delattr(target, name)
         if query == "base":
             try:
-                return (wire.base_value(target),)
+                return wire.base_value(target)
             except wire.NotPlainError:
                 kinds = ((collections.abc.Mapping, dict), (collections.abc.Set, set))
-                return next(((convert(target),) for kind, convert in kinds if isinstance(target, kind)), None)
+                return next((convert(target) for kind, convert in kinds if isinstance(target, kind)), None)
         if query == "import":
             if name in self._imported:
                 sys.modules.pop(name, None)  # the test asked again, so it wants a fresh run

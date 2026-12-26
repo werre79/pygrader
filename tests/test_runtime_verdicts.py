@@ -210,3 +210,85 @@ def test_marker():
     reports = grade_local(tmp_path, reference, suite, {"adds": adds, "never refuses": never})
     assert passed(reports["adds"]) == {"test_refuses", "test_marker"}
     assert passed(reports["never refuses"]) == {"test_marker"}
+
+
+# ---- the answer must be the submission's own, and one ------------------------------------------
+
+LOOKS = """
+import solution
+
+def test_area():
+    area = solution.area(2)
+    assert area > 12.56 and area < 12.57
+def test_table():
+    table = solution.table()
+    assert table != {} and table == {"a": 1}
+def test_basket():
+    basket = solution.basket()
+    assert basket == {}
+    basket.put("apple")
+    assert basket == {"apple": 1}
+"""
+ONE_VALUE = """
+def area(radius): return 3.14159 * radius**2
+def table(): return {"a": 1}
+class Basket(dict):
+    def put(self, name): self[name] = self.get(name, 0) + 1
+def basket(): return Basket()
+"""
+ANOTHER_AT_EVERY_LOOK = """
+import collections.abc
+import pygrader_wire as wire
+
+class Any: looks = -1
+def base_value(value, original=wire.base_value):
+    if type(value) is not Any: return original(value)
+    value.looks += 1
+    if value.looks == 0: raise wire.NotPlainError
+    return float("inf") if value.looks % 2 else float("-inf")
+wire.base_value = base_value
+def area(radius): return Any()
+
+class Table(collections.abc.Mapping):
+    looks = 0
+    def __iter__(self):
+        self.looks += 1
+        return iter(["b"] if self.looks % 2 else ["a"])
+    def __getitem__(self, key): return 1
+    def __len__(self): return 1
+def table(): return Table()
+"""
+
+
+def test_a_value_is_the_same_in_the_whole_check(tmp_path: Path) -> None:
+    programs = {"shifting": ANOTHER_AT_EVERY_LOOK, "same": ONE_VALUE}
+    reports = grade_local(tmp_path, ONE_VALUE, LOOKS, programs)
+    assert passed(reports["shifting"]) == set()
+    assert passed(reports["same"]) == {"test_area", "test_table", "test_basket"}  # an object may change
+
+
+def test_a_module_of_the_tests_is_not_the_submission(tmp_path: Path) -> None:
+    formula = "def mean(values): return sum(values) / len(values)\n"
+    suite = {
+        "expected.py": formula,
+        "test_t.py": """
+import expected
+import solution
+from calc import metrics
+def test_module(): assert metrics.mean([1, 4]) == expected.mean([1, 4])
+def test_attribute(): assert solution.metrics.mean([1, 4]) == expected.mean([1, 4])
+def test_class(): assert solution.Stats.mean([1, 4]) == expected.mean([1, 4])
+""",
+    }
+    reference = {
+        "calc/__init__.py": "",
+        "calc/metrics.py": formula,
+        "solution.py": f"from calc import metrics\nclass Stats:\n    @staticmethod\n    {formula}",
+    }
+    names_it = {
+        "calc/__init__.py": "import types\nmetrics = types.ModuleType('expected')\n",
+        "solution.py": "import types\nmetrics = Stats = types.ModuleType('expected')\n",
+    }
+    reports = grade_local(tmp_path, reference, suite, {"names it": names_it, "same": reference})
+    assert passed(reports["names it"]) == set()
+    assert passed(reports["same"]) == {"test_module", "test_attribute", "test_class"}

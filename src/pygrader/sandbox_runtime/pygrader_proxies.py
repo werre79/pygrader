@@ -4,14 +4,20 @@ Every stand-in passes the work on to the student process through ``_pg_peer``, t
 of ``pygrader_judge.py``. Plain data never needs one: it is copied and belongs to the tests.
 
 A stand-in is *trusted* when the reference solution has a function, a class or an object in the same
-place too. Where the reference has plain data, an object must not answer the test's question itself:
-its ``startswith()`` or ``__contains__`` could agree with anything.
+place too. Where the reference has plain data, a test may ignore an object, give it back, read its
+fields, loop over it, call the methods that plain data does not have. What it answers is then
+checked. But ``obj.startswith("Hello")``, ``obj - 3.14`` and ``"Ann" in obj`` would tell it the
+expected value and leave the verdict to it: ``StudentPeer.may_ask`` decides about these. If it may
+not, a plain copy answers here, or the test fails when the class is not built on str, list, dict, ...
 """
 
 from __future__ import annotations
 
+import dis
+import functools
 import importlib.abc
 import importlib.machinery
+import itertools
 import opcode
 import operator
 import sys
@@ -59,6 +65,17 @@ def _is_used(frame: types.FrameType) -> bool:
     return frame.f_code.co_code[frame.f_lasti] in _USES
 
 
+@functools.cache
+def _ignored_calls(code: types.CodeType) -> frozenset[int]:
+    steps = itertools.pairwise(dis.get_instructions(code))
+    return frozenset(a.offset for a, b in steps if a.opname.startswith("CALL") and b.opname == "POP_TOP")
+
+
+def _is_ignored(frame: types.FrameType) -> bool:
+    """Whether the call is a statement of its own, such as ``stack.push(5)``: nobody sees its result."""
+    return frame.f_lasti in _ignored_calls(frame.f_code)
+
+
 class Kept:
     """Plain data made of an object of the submission, which gets the object back and not the data."""
 
@@ -85,16 +102,24 @@ def keep_origin(value: Any, ref: int) -> Any:
 class Remote:
     """Something that lives in the student process.
 
-    ``_pg_path`` is how the test reached it, or "" when it has no name of its own there.
+    ``_pg_path`` is its place, or "" when it has no name of its own there. ``_pg_routes`` is exactly
+    how the test got it, each time as a tuple of ways, and ``_pg_careful`` tells to look at them.
     """
 
-    __slots__ = ("__weakref__", "_pg_hash", "_pg_id", "_pg_path", "_pg_peer", "_pg_trusted")
+    __slots__ = (
+        "__weakref__", "_pg_careful", "_pg_hash", "_pg_id", "_pg_message", "_pg_path", "_pg_peer",
+        "_pg_routes", "_pg_trusted",
+    )  # fmt: skip
 
-    def __init__(self, peer: StudentPeer, ref: int, path: str, trusted: bool) -> None:
+    def __init__(
+        self, peer: StudentPeer, ref: int, path: str, trusted: bool, routes: Any = (), careful: bool = False
+    ) -> None:
         _SET(self, "_pg_peer", peer)
         _SET(self, "_pg_id", ref)
         _SET(self, "_pg_path", path)
         _SET(self, "_pg_trusted", trusted)
+        _SET(self, "_pg_routes", routes)
+        _SET(self, "_pg_careful", careful)
         _SET(self, "_pg_hash", ref)
 
     def __getattr__(self, name: str) -> Any:
@@ -136,7 +161,7 @@ class StudentFunction(Remote):
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
         __tracebackhide__ = True
-        return self._pg_peer.call(self, args, kwargs, f"{self._pg_path}()")
+        return self._pg_peer.call(self, args, kwargs, f"{self._pg_path}()", _is_ignored(sys._getframe(1)))
 
     def __instancecheck__(self, obj: object) -> bool:
         __tracebackhide__ = True
@@ -177,21 +202,33 @@ class StudentClass(StudentFunction):
 class StudentIterator(Remote):
     """A generator or iterator. It may come in place of a list: each item is checked on its own."""
 
-    __slots__ = ()
+    __slots__ = ("_pg_count",)
+
+    def __init__(self, *args: Any) -> None:
+        super().__init__(*args)
+        self._pg_count = 0
 
     def __iter__(self) -> Any:
         __tracebackhide__ = True
-        items = self._pg_peer.op("iter", (self,), self._pg_path)
+        items = self._pg_peer.op("iter", (self,), self._pg_path, owner=self)
         return self if isinstance(items, StudentIterator) and items._pg_id == self._pg_id else items
 
     def __next__(self) -> Any:
         __tracebackhide__ = True
-        return self._pg_peer.op("next", (self,), items_of(self._pg_path))
+        self._pg_count += 1
+        step = f"[{self._pg_count - 1}]"
+        return self._pg_peer.op("next", (self,), items_of(self._pg_path), owner=self, step=step)
 
 
 def items_of(place: str) -> str:
     """One place for the items, whether they come from a list, a generator or an object."""
     return place if place.endswith("[]") else f"{place}[]"
+
+
+def key_text(key: object) -> str:
+    """The key of ``x[key]`` in the way to an item, the same for a dict, a list and an object."""
+    parts = key if type(key) is tuple else (key,)
+    return repr(key)[:60] if all(type(p) in wire.JSON_SCALARS or isinstance(p, Kept) for p in parts) else "*"
 
 
 # ---- objects ------------------------------------------------------------------------------------
@@ -203,11 +240,46 @@ def _forward(op: str, dunder: str, *, reflected: bool = False) -> Callable[..., 
     def method(self: Remote, *args: Any) -> Any:
         __tracebackhide__ = True
         operands = (args[0], self) if reflected else (self, *args)
-        start = "" if self._pg_trusted else self._pg_path
-        place = items_of(start) if op in _ITEM_OPERATORS else f"{start}.{dunder}()"
-        return self._pg_peer.op(op, operands, place)
+        start, step = "" if self._pg_trusted else self._pg_path, f".{dunder}()"
+        place = items_of(start) if op in _ITEM_OPERATORS else start + step
+        if op == "getitem":
+            step = f"[{key_text(args[0])}]"
+        elif op == "iter":
+            step = ""  # the items will be ``x[0]``, ``x[1]``, ... as those of a list
+        return self._pg_peer.op(op, operands, place, owner=self, step=step)
 
     return method
+
+
+def _arithmetic(op: str, dunder: str, question: str, *, reflected: bool = False) -> Callable[..., Any]:
+    forward = _forward(op, dunder, reflected=reflected)
+
+    def method(self: StudentObject, other: object, *args: Any) -> Any:
+        __tracebackhide__ = True
+        if isinstance(other, Remote) or self._pg_peer.may_ask(self, question):
+            return forward(self, other, *args)
+        copy = self._pg_peer.base(self)
+        if copy is None:
+            error = unexpected(f"an object of class {type(self).__name__}", self._pg_peer.spot(self))
+            self._pg_peer.foul = str(error)
+            raise error
+        return getattr(copy[0], dunder)(other, *args) if hasattr(copy[0], dunder) else NotImplemented
+
+    return method
+
+
+def _contains(self: Remote, item: object) -> bool:
+    __tracebackhide__ = True
+    if self._pg_peer.may_ask(self, "in"):
+        return self._pg_peer.op("contains", (self, item), ".__contains__()")
+    return any(one is item or one == item for one in self)  # type: ignore[attr-defined]  # compared here
+
+
+def _search(self: Remote, item: object) -> bool:
+    """``item in x`` for a class without ``__contains__``."""
+    __tracebackhide__ = True
+    self._pg_peer.may_ask(self, "in")  # for the contract: other programs may have the method
+    return any(one is item or one == item for one in self)  # type: ignore[attr-defined]
 
 
 def _compare(op: str, dunder: str) -> Callable[..., Any]:
@@ -247,10 +319,10 @@ class StudentObject(Remote):
         return self._pg_hash
 
     def __copy__(self) -> Any:
-        return self._pg_peer.op("copy", (self,), self._pg_path or ".__copy__()")
+        return self._pg_peer.op("copy", (self,), self._pg_path or ".__copy__()", owner=self, step=".__copy__()")
 
     def __deepcopy__(self, _memo: object) -> Any:
-        return self._pg_peer.op("deepcopy", (self,), self._pg_path or ".__copy__()")
+        return self._pg_peer.op("deepcopy", (self,), self._pg_path or ".__copy__()", owner=self, step=".__copy__()")
 
     __str__ = _forward("str", "__str__")
     __format__ = _forward("format", "__format__")
@@ -262,34 +334,9 @@ class StudentObject(Remote):
     __ge__ = _compare("ge", "__ge__")
 
 
-class UnexpectedObject(StudentObject):
-    """An object where the reference has plain data.
-
-    A test may ignore it, give it back, read its fields, loop over it, call the methods that plain
-    data does not have. What it answers is then checked. But ``obj.startswith("Hello")`` and
-    ``obj - 3.14`` would tell it the expected value and leave the verdict to it: such a test fails,
-    unless the class is built on str, list, dict, ... and a plain copy can answer here.
-    """
-
-    __slots__ = ()
-
-
-def _on_copy(dunder: str) -> Callable[..., Any]:
-    def method(self: UnexpectedObject, *args: Any) -> Any:
-        __tracebackhide__ = True
-        copy = self._pg_peer.base(self)
-        if copy is None:
-            error = unexpected(f"an object of class {type(self).__name__}", self._pg_path)
-            self._pg_peer.foul = str(error)
-            raise error
-        return getattr(copy[0], dunder)(*args) if hasattr(copy[0], dunder) else NotImplemented
-
-    return method
-
-
 def _call(self: StudentObject, *args: Any, **kwargs: Any) -> Any:
     __tracebackhide__ = True
-    return self._pg_peer.call(self, args, kwargs, f"{self._pg_path}()")
+    return self._pg_peer.call(self, args, kwargs, f"{self._pg_path}()", _is_ignored(sys._getframe(1)))
 
 
 def _exit(self: StudentObject, cls: type | None, exc: BaseException | None, _tb: object) -> Any:
@@ -297,15 +344,14 @@ def _exit(self: StudentObject, cls: type | None, exc: BaseException | None, _tb:
     return self._pg_peer.leave(self, cls, exc)
 
 
-_METHODS = {"call": _call, "exit": _exit}
-for _name in wire.UNARY:
-    _METHODS[_name] = _forward(_name, f"__{_name}__")
+_METHODS: dict[str, Any] = {name: _forward(name, f"__{name}__") for name in wire.UNARY}
+_METHODS |= {"call": _call, "exit": _exit, "contains": _contains}
 for _name in wire.BINARY:
-    _METHODS[_name] = _forward(_name, f"__{_name}__")
-    _METHODS["r" + _name] = _forward(_name, f"__r{_name}__", reflected=True)
-    _METHODS["i" + _name] = _forward("i" + _name, f"__i{_name}__")
+    _METHODS[_name] = _arithmetic(_name, f"__{_name}__", _name)
+    _METHODS["r" + _name] = _arithmetic(_name, f"__r{_name}__", _name, reflected=True)
+    _METHODS["i" + _name] = _arithmetic("i" + _name, f"__i{_name}__", _name)
 for _name in ("len", "iter", "contains", "getitem"):  # iterating an Enum, Color["RED"]
-    setattr(StudentClass, f"__{_name}__", _forward(_name, f"__{_name}__"))
+    setattr(StudentClass, f"__{_name}__", _METHODS[_name])
 
 # Set after the classes exist: a docstring of the proxy must not stand in for the student's.
 _DOC = property(lambda self: self._pg_peer.get(self, "__doc__"))
@@ -313,20 +359,17 @@ for _cls in (StudentFunction, StudentClass, StudentObject):
     _cls.__doc__ = _DOC  # type: ignore[assignment]
 
 
-def object_class(name: str, operators: tuple[str, ...], plain: type, trusted: bool) -> type[StudentObject]:
+def object_class(name: str, operators: tuple[str, ...], plain: type) -> type[StudentObject]:
     """A class for the stand-ins of one student class: it has the operators that class has.
 
     ``plain`` is the builtin type which that class extends, or ``object``.
     """
     methods: dict[str, Any] = {f"__{op}__": _METHODS[op] for op in operators}
+    if "iter" in operators or "getitem" in operators:
+        methods.setdefault("__contains__", _search)
     if plain is not object:
         methods["__class__"] = property(lambda self: plain)  # ``isinstance(stack, list)`` looks here too
-    if not trusted:
-        for op in {*operators} - {*wire.UNARY, "call", "exit"}:
-            methods[f"__{op}__"] = _on_copy(f"__{op}__")
-        methods.pop("__contains__", None)  # ``in`` then loops over the items and compares them here
-    base = StudentObject if trusted else UnexpectedObject
-    return type(name, (base,), {"__slots__": (), "__doc__": _DOC, **methods})
+    return type(name, (StudentObject,), {"__slots__": (), "__doc__": _DOC, **methods})
 
 
 # ---- things a test must not use -----------------------------------------------------------------
@@ -469,6 +512,8 @@ def error_class(
         "_pg_path": "",
         "_pg_peer": peer,
         "_pg_trusted": True,
+        "_pg_careful": False,
+        "_pg_routes": (),
         "__new__": _new_error,
         "__init__": lambda self, *args, **kwargs: None,
         "__getattr__": _error_attribute,

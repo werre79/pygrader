@@ -320,7 +320,7 @@ class Codec:
 
     def _dec(self, data: Any, depth: int) -> Any:
         kind = type(data)
-        if kind in _JSON_SCALARS:
+        if kind in JSON_SCALARS:
             return data
         if depth > 2 * MAX_DEPTH:
             raise ProtocolError("value is nested too deeply")
@@ -343,7 +343,7 @@ class Codec:
     def dec_all(self, data: Any, depth: int) -> list[Any]:
         if type(data) is not list:
             raise ProtocolError("expected a list")
-        if _JSON_SCALARS.issuperset(map(type, data)):
+        if JSON_SCALARS.issuperset(map(type, data)):
             return data
         return [self._dec(item, depth) for item in data]
 
@@ -371,7 +371,7 @@ class Codec:
             kind.extend(part, self.dec_all(data, depth))
 
 
-_JSON_SCALARS = frozenset({type(None), bool, int, float, str})
+JSON_SCALARS = frozenset({type(None), bool, int, float, str})
 _DICTS = frozenset({dict, collections.OrderedDict, collections.Counter, collections.defaultdict})
 _MUTABLE = _DICTS | {list, set, bytearray, collections.deque}
 

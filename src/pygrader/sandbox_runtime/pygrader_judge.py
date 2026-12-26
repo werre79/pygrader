@@ -16,9 +16,11 @@ import errno
 import functools
 import importlib
 import io
+import itertools
 import json
 import os
 import random
+import re
 import shutil
 import socket
 import sys
@@ -49,12 +51,18 @@ from pygrader_proxies import (
     error_class,
     items_of,
     keep_origin,
+    key_text,
     object_class,
 )
 
 CONNECT_TIMEOUT_S = 30.0
 MAX_MESSAGE_CHARS = 2000
 TRANSPORT_S = 0.0002  # one question and its answer, when the submission has nothing to compute
+MAX_ROUTES = 8  # ways to one object: ``best()[0]`` and ``best().student`` of a namedtuple, ...
+MAX_ROUTE_CHARS = 200
+MAX_RECORDED_ROUTES = 20_000
+
+_NOT_DATA = frozenset({"ref", "mod", "own", "type", "exc", "err", "ntclass"})  # tags of ``decode_other``
 
 _watched_originals: dict[tuple[str, str], object] = {}
 
@@ -118,8 +126,10 @@ def _check_opened_files(tests_dir: Path, files: str) -> None:
 class StudentPeer(wire.Codec):
     """Talks to the student process. Whatever arrives from it is data to check, never to trust.
 
-    ``contract`` is what the trial run of the reference recorded: the modules the tests import and
-    every place where it hands over a function, class or object. Without it the run is a trial.
+    ``contract`` is what the trial run of the reference recorded. Without it the run is a trial.
+    ``modules`` are those the tests import, ``places`` is where it hands over a function, a class or
+    an object. ``mixed`` are the places where it hands over plain data as well, and ``asked`` tells
+    then by which way each object came to the test and what it was asked there: see ``may_ask``.
     """
 
     def __init__(
@@ -139,10 +149,16 @@ class StudentPeer(wire.Codec):
         self._lock = threading.RLock()  # tests may call the submission from several threads
         self._left_s = self._budget_s = budget_s
         self._record = contract is None
-        self._contract = frozenset() if contract is None else frozenset(contract["places"])
-        self.modules = modules if contract is None else contract["modules"]
+        if contract is None:
+            contract = {"modules": modules, "places": ()}
+        self.modules = contract["modules"]
+        self._contract = frozenset(contract["places"])
+        self._mixed = frozenset(contract.get("mixed", ()))
+        self._asked: dict[str, Any] = contract.get("asked") or {}
         self.imported = imported_names(tests_dir)
         self.recorded: dict[str, Any] = {"modules": {}, "places": set()}
+        self._plain_places: set[str] = set()
+        self._plain_routes: set[str] = set()
         # ``reason`` is for whoever repairs the judge: never shown, it may quote a hidden test.
         self.state, self.detail, self.reason = "ok", "", ""
         self.collecting = True
@@ -154,12 +170,22 @@ class StudentPeer(wire.Codec):
         self._exception_classes: dict[int, type[BaseException]] = {}
         self._object_classes: dict[tuple[Any, ...], type[StudentObject]] = {}
         self._objects: weakref.WeakValueDictionary[tuple[int, str], StudentObject] = weakref.WeakValueDictionary()
-        # Where the value being read comes from, see ``_read_value``. A list that is shared keeps
-        # its place: an object that the submission adds to it later is an item of the same list.
+        # Where the value being read comes from. ``places`` in general, so that other programs have the
+        # same ones: ``solution.best()[]`` for the items of a result, ``.next`` for an attribute of any
+        # object. The first is the value's own. ``way`` exactly, step by step: ``solution.best()``, then
+        # ``[0]``. The field of a namedtuple has two names for one step, ``[0]`` and ``.student``.
         self._places: tuple[str, ...] = ()
-        self._top, self._attribute = None, ""
-        self._origins: dict[int, tuple[str, ...]] = {}
+        self._way: tuple[Any, tuple[str, ...]] = (None, ("",))
+        self._careful = False
+        # A list that is shared keeps its place: an object that the submission adds to it later is an
+        # item of the same list.
+        self._origins: dict[int, tuple[Any, ...]] = {}
+        self._attribute, self._ignored = "", False
+        self._messages = 0
         self.decoding = False
+        # Plain copies of objects, see ``base``: those that can change, until the submission runs again.
+        self._copies: dict[int, Any] = {}
+        self._constants: dict[int, Any] = {}
         # Why the running test cannot pass, even if it catches every exception: see JudgePlugin.
         self.foul: str | None = None
         # The submission's process gets the same folder and arguments when a test changes them.
@@ -171,11 +197,11 @@ class StudentPeer(wire.Codec):
 
     # -- values --
 
-    def message(self, value: object = None, **header: Any) -> bytes:
+    def message(self, value: object = None, *, route: str = "callback", **header: Any) -> bytes:
         self._dropped += self.collect()
         if self._dropped:
             header["d"] = self._dropped
-        self._places = ("argument",)
+        self._places, self._way, self._careful = ("argument",), (None, (f"{route} argument",)), False
         try:
             raw = super().message(value, **header)
         except wire.NotPlainError as exc:
@@ -190,46 +216,107 @@ class StudentPeer(wire.Codec):
         super().release(numbers)
 
     def _share(self, part: Any) -> None:
-        self._origins[self._next] = self._places
+        self._origins[self._next] = (self._places, self._way, self._careful)
         super()._share(part)
 
     def _refill(self, number: int, part: Any, data: Any) -> None:
-        places, self._places = self._places, self._origins[number]
+        here = self._places, self._way, self._careful, self._ignored
+        (self._places, self._way, self._careful), self._ignored = self._origins[number], False
         super()._refill(number, part, data)
-        self._places = places
+        self._places, self._way, self._careful, self._ignored = here
 
-    def _where(self, data: Any) -> tuple[str, ...]:
-        """The places of a value: the first is its own, by the others other programs have it too."""
-        if data is self._top:
-            return self._places
-        items = tuple(map(items_of, self._places))
+    def _places_inside(self) -> tuple[str, ...]:
+        items = tuple(map(items_of, self._places[:4]))
         # A list or dict where the reference has an object: its items are the items of that object.
         return items if self._record or self._contract.isdisjoint(self._places) else (*items, "[]")
 
-    def dec_fields(self, data: dict[str, Any], depth: int) -> list[Any]:
-        """A test reaches a field by its position or by its name, as it does an object's attribute."""
-        places, top = self._places, self._top
-        own, *others = self._where(data)
-        items = (items_of(own), *map(items_of, others[:1]))
-        self._attribute, values = "", []
-        for name, item in zip(data["f"], data["v"], strict=True):
-            self._places, self._top = (f"{own}.{name}", f".{name}", *items), item
-            values.append(self._dec(item, depth))
-        self._places, self._top = places, top
+    def _read_item(self, data: Any, depth: int, *names: str) -> Any:
+        way, self._way = self._way, (self._way, names)
+        value = self._dec(data, depth)
+        self._saw((data,))
+        self._way = way
+        return value
+
+    def _saw(self, items: Iterable[Any]) -> None:
+        """Remember where the reference has plain data, also as the items of a generator."""
+        if self._record and not self._ignored and not all(
+            item is None or (type(item) is dict and item.get("t") in _NOT_DATA and item.get("k") != "iter")
+            for item in items
+        ):
+            self._plain_places.update(self._places)
+            self._plain_routes.update(map(_any_item, self._routes()))
+
+    def dec_all(self, data: Any, depth: int) -> list[Any]:
+        plain = type(data) is not list or wire.JSON_SCALARS.issuperset(map(type, data))
+        if plain and not self._record:
+            return super().dec_all(data, depth)  # only an object needs to know where it is
+        places, self._places = self._places, self._places_inside()
+        if plain:
+            values = super().dec_all(data, depth)
+            way, self._way = self._way, (self._way, ("[*]",))
+            self._saw(values)
+            self._way = way
+        else:
+            values = [self._read_item(item, depth, f"[{index}]") for index, item in enumerate(data)]
+        self._places = places
         return values
 
-    def _read_value(self, message: dict[str, Any], place: str, attribute: str = "") -> Any:
+    def dec_pairs(self, data: Any, depth: int) -> list[tuple[Any, Any]]:
+        if type(data) is not list:
+            raise wire.ProtocolError("expected a list of pairs")
+        places, self._places, pairs = self._places, self._places_inside(), []
+        for raw_key, raw_value in data:
+            key = self._read_item(raw_key, depth, "[key]")
+            name = "" if type(raw_value) in wire.JSON_SCALARS else f"[{key_text(key)}]"
+            pairs.append((key, self._read_item(raw_value, depth, name)))
+        self._places = places
+        return pairs
+
+    def dec_fields(self, data: dict[str, Any], depth: int) -> list[Any]:
+        """A test reaches a field by its position or by its name, as it does an object's attribute."""
+        places, inside, values = self._places, self._places_inside(), []
+        for index, (name, item) in enumerate(zip(data["f"], data["v"], strict=True)):
+            self._places = (f"{places[0]}.{name}", f".{name}", *inside)
+            values.append(self._read_item(item, depth, f"[{index}]", f".{name}"))
+        self._places = places
+        return values
+
+    def _routes(self) -> tuple[str, ...]:
+        """The names of the way to the value being read: ``solution.best()[0]``."""
+        way, steps = self._way, []
+        while way is not None:
+            way, names = way
+            steps.append(names)
+        routes = ("",)
+        for names in reversed(steps):
+            routes = tuple(route + name for route in routes for name in names)[:MAX_ROUTES]
+        return tuple(map(_short, routes))
+
+    def _read_value(
+        self,
+        message: dict[str, Any],
+        place: str,
+        routes: tuple[str, ...],
+        careful: bool = False,
+        attribute: str = "",
+        ignored: bool = False,
+    ) -> Any:
         """The value of a message and, before it, the changes in what was shared earlier.
 
         ``attribute`` tells about a value that a test asked for by name: "any" when it may be a
-        function in any case, "data" when that depends on the reference.
+        function in any case, "data" when that depends on the reference. A value that the test
+        ``ignored`` tells nothing about the objects in it: ``stack.push(5)`` may return the stack.
         """
-        self._places, self._top, self._attribute = (place,), message.get("v"), attribute
+        self._places, self._way, self._careful = (place,), (None, routes), careful
+        self._attribute, self._ignored = attribute, ignored
+        self._messages += 1
         self.decoding = True
         try:
-            return self.unpack(message)
+            value = self.unpack(message)
         finally:
             self.decoding = False
+        self._saw((message["v"],))
+        return value
 
     def encode_other(self, value: Any, depth: int) -> Any:
         if isinstance(value, Remote | Kept):
@@ -287,6 +374,44 @@ class StudentPeer(wire.Codec):
             self.recorded["places"].update(places)
         return self._record or not self._contract.isdisjoint(places)
 
+    def _provenance(self) -> tuple[bool, bool, tuple[str, ...]]:
+        """About something that is not plain data: is it trusted, what ``may_ask`` needs to know."""
+        routes = self._routes()
+        if self._record and self._ignored:
+            return True, False, routes
+        if self._record and len(self._asked) < MAX_RECORDED_ROUTES:
+            for route in routes:
+                self._asked.setdefault(route, set())
+        trusted = self._reference_has(*self._places)
+        return trusted, self._careful or self._contract.intersection(self._places) <= self._mixed, routes
+
+    def may_ask(self, owner: Any, question: str) -> bool:
+        """Whether ``owner`` itself may answer ``x.startswith("A")``, ``x - 5`` or ``5 in x``.
+
+        It hears the expected value and could agree to anything, so only where the reference has an
+        object too. A place may be mixed: ``student, average = best()``. There the reference's object
+        must have come to the test by the same way and must have been asked the same. Any index will
+        do when no item is plain data: tests like ``board[random.randrange(8)]``.
+        """
+        if self._record:
+            for route in itertools.chain.from_iterable(owner._pg_routes):
+                self._asked.setdefault(route, set()).add(question)
+            return True
+        if not (owner._pg_trusted and owner._pg_careful):
+            return owner._pg_trusted
+        asked = [
+            [self._asked.get(route, self._asked.get(_any_item(route))) for route in routes]
+            for routes in owner._pg_routes
+        ]
+        # The submission may put one object in several places of a list: all of them must be right.
+        return all(any(one is not None for one in ways) for ways in asked) and any(
+            question in (one or ()) for ways in asked for one in ways
+        )
+
+    def spot(self, owner: Any) -> str:
+        """Where the test got an object that must not answer for plain data."""
+        return owner._pg_routes[-1][0] if owner._pg_trusted else owner._pg_path
+
     def lacks(self, what: str, error: BaseException) -> None:
         """The submission has no ``what``: a test that uses it cannot pass, whatever error it expects.
 
@@ -303,14 +428,16 @@ class StudentPeer(wire.Codec):
 
     def decode_other(self, tag: str, data: dict[str, Any]) -> Any:
         """Something that is not plain data: it is trusted only where the reference has one too."""
-        places = self._where(data)
-        attribute = self._attribute if data is self._top else ""  # it is not for what is inside a list
+        attribute = self._attribute if self._way[0] is None else ""  # it is not for what is inside a list
         if tag == "ref":
-            return self._stand_in(data, places, attribute)
-        known = attribute == "any"
+            return self._stand_in(data, attribute)
+        trusted, careful, routes = self._provenance()
+        place, known = self._places[0], attribute == "any"
         if tag == "mod":
             value, what = ModuleName(data["n"]), "a module"
-            known = self._reference_has(f"{places[0]} is module {data['n']}")
+            # Only a module of the submission: ``helpers`` may be the tests' own.
+            trusted = trusted and value in self.modules
+            known = self._reference_has(f"{place} is module {value}")
         elif tag == "own":
             value, what = self._exports[data["id"]], "an object of the tests"
             known = False
@@ -325,43 +452,75 @@ class StudentPeer(wire.Codec):
             value, what = wire.namedtuple_class(data["n"], tuple(data["f"]), defaults), "a class"
         else:
             return super().decode_other(tag, data)
-        return value if self._reference_has(*places) or known else Unexpected(self, what, places[0], value)
+        if tag == "err" and trusted:
+            vars(value).update(_pg_routes=(routes,), _pg_careful=careful)
+        return value if trusted or known else Unexpected(self, what, place, value)
 
-    def _stand_in(self, data: dict[str, Any], places: tuple[str, ...], attribute: str) -> Any:
-        ref, kind, place = data["id"], data["k"], places[0]
+    def _stand_in(self, data: dict[str, Any], attribute: str) -> Any:
+        ref, kind, place = data["id"], data["k"], self._places[0]
         if type(ref) is not int or kind not in ("call", "class", "obj", "iter"):
             raise wire.ProtocolError("malformed object")
         if kind == "iter":
-            return StudentIterator(self, ref, place, False)
+            return StudentIterator(self, ref, place, False, (self._routes(),), self._careful)
         base = self._dec(data["b"], 0) if "b" in data else None  # always: its lists and dicts have numbers
-        trusted = self._reference_has(*places)
+        trusted, careful, routes = self._provenance()
         # A decorator may give a function or an object that can be called: the test sees no difference.
         name = place if attribute and "call" in data.get("s", ("call",)) else ""
-        if kind == "obj" and trusted:
-            return self._object(ref, data, name, True)
+        # Where the reference has plain data next to objects, an object built on data comes as data.
+        plain = "b" in data and careful and not any(
+            route in self._asked or _any_item(route) in self._asked for route in routes
+        )
+        if kind == "obj" and trusted and not plain:
+            return self._object(ref, data, name, True, careful, routes)
         if kind == "class" and trusted:
             self._reference_has(f"{name}()")  # an abstract class of the reference gives no objects
-            return StudentClass(self, ref, name, True)
+            return StudentClass(self, ref, name, True, (routes,), careful)
         if name and (trusted or attribute == "any"):
-            return StudentFunction(self, ref, name, trusted)
+            return StudentFunction(self, ref, name, trusted, (routes,), careful)
         if kind == "obj":
-            return keep_origin(base, ref) if "b" in data else self._object(ref, data, place, False)
-        function = StudentFunction(self, ref, "", trusted)
+            return keep_origin(base, ref) if "b" in data else self._object(ref, data, place, False, careful, routes)
+        function = StudentFunction(self, ref, "", trusted, (routes,), careful)
         what = "a function" if kind == "call" else "a class"
         return function if trusted else Unexpected(self, what, place, function)
 
-    def _object(self, ref: int, data: dict[str, Any], path: str, trusted: bool) -> StudentObject:
+    def _object(
+        self, ref: int, data: dict[str, Any], path: str, trusted: bool, careful: bool, routes: tuple[str, ...]
+    ) -> StudentObject:
         """One stand-in for one object, so that ``is`` works; another one where it is not trusted."""
-        proxy = self._objects.get((ref, path))
+        proxy, earlier = self._objects.get((ref, path)), ()
         if proxy is None:
             plain = wire.BUILTIN_CLASSES[data["p"]]
-            key = (_safe_name(data["c"], "StudentObject"), tuple(data["s"]), plain, trusted)
+            key = (_safe_name(data["c"], "StudentObject"), tuple(data["s"]), plain)
             cls = self._object_classes.get(key)
             if cls is None:
                 cls = self._object_classes[key] = object_class(*key)
             proxy = self._objects[ref, path] = cls(self, ref, path, trusted)
-        object.__setattr__(proxy, "_pg_hash", data.get("h"))
+        elif self._ignored:
+            return proxy
+        elif self._record or proxy._pg_message == self._messages:
+            earlier, careful = proxy._pg_routes, careful or proxy._pg_careful
+        for slot, value in (
+            ("_pg_routes", (*(one for one in earlier if one != routes), routes)[-MAX_ROUTES:]),
+            ("_pg_careful", careful),
+            ("_pg_message", self._messages),
+            ("_pg_hash", data.get("h")),
+        ):
+            object.__setattr__(proxy, slot, value)
         return proxy
+
+    def new_contract(self) -> dict[str, Any]:
+        places = self.recorded["places"]
+        mixed = places & self._plain_places
+        asked: dict[str, set[str]] = {}
+        for route, questions in self._asked.items() if mixed else ():
+            anywhere = _any_item(route)
+            asked.setdefault(route if anywhere in self._plain_routes else anywhere, set()).update(questions)
+        return {
+            **self.recorded,
+            "places": sorted(places),
+            "mixed": sorted(mixed),
+            "asked": {route: sorted(questions) for route, questions in asked.items()},
+        }
 
     # -- exceptions --
 
@@ -421,29 +580,34 @@ class StudentPeer(wire.Codec):
     def get(self, owner: Any, name: str) -> Any:
         __tracebackhide__ = True
         module = isinstance(owner, StudentModule)
-        trusted = module or owner._pg_trusted
-        start = owner.__name__ if module else "" if trusted else owner._pg_path
+        start = owner.__name__ if module else "" if owner._pg_trusted else owner._pg_path
         kind = "any"
-        if not trusted and name in wire.PLAIN_NAMES:
-            kind = "data"  # but a test that asks for ``x.speak()`` expects an object
+        if not module and name in wire.PLAIN_NAMES and not self.may_ask(owner, name):
+            kind, start = "data", self.spot(owner)  # but a test that asks for ``x.speak()`` expects an object
             copy = self.base(owner) if isinstance(owner, StudentObject) else None
             if copy is not None and hasattr(copy[0], name):
                 return getattr(copy[0], name)
-        return self._request("get", f"{start}.{name}", attribute=kind, id=owner._pg_id, n=name)
+        return self._request(
+            "get", f"{start}.{name}", owner=owner, step=f".{name}", attribute=kind, id=owner._pg_id, n=name
+        )
 
     def set(self, owner: Any, name: str, value: object) -> None:
         __tracebackhide__ = True
-        self._request("set", "", value, id=owner._pg_id, n=name)
+        self._request("set", "", value, owner=owner, step=f".{name}", id=owner._pg_id, n=name)
 
     def delete(self, owner: Any, name: str) -> None:
         __tracebackhide__ = True
         self._request("del", "", id=owner._pg_id, n=name)
 
-    def call(self, target: Remote, args: tuple[Any, ...], kwargs: dict[str, Any], path: str) -> Any:
+    def call(
+        self, target: Remote, args: tuple[Any, ...], kwargs: dict[str, Any], path: str, ignored: bool = False
+    ) -> Any:
         __tracebackhide__ = True
         args = tuple(self._lend(arg) for arg in args)
         named = tuple((name, self._lend(arg)) for name, arg in kwargs.items())
-        return self._request("call", path, (args, named), id=target._pg_id)
+        return self._request(
+            "call", path, (args, named), owner=target, step="()", ignored=ignored, id=target._pg_id
+        )
 
     def _lend(self, value: Any) -> Any:
         """A path to a data file of the suite becomes a path to a copy the submission can open.
@@ -460,9 +624,9 @@ class StudentPeer(wire.Codec):
                 shutil.copyfile(file, target)
         return type(value)(copy)
 
-    def op(self, name: str, operands: tuple[Any, ...], path: str) -> Any:
+    def op(self, name: str, operands: tuple[Any, ...], path: str, *, owner: Any = None, step: str = "") -> Any:
         __tracebackhide__ = True
-        return self._request("op", path, (operands,), n=name)
+        return self._request("op", path, (operands,), owner=owner, step=step, n=name)
 
     def leave(self, target: StudentObject, cls: type | None, exc: BaseException | None) -> Any:
         """``__exit__()``: it hides an error of the ``with`` block only where the reference does so too.
@@ -480,9 +644,19 @@ class StudentPeer(wire.Codec):
         return False
 
     def base(self, target: StudentObject) -> tuple[Any] | None:
-        """A plain copy of an object whose class extends int, str, list, ... (else None)."""
+        """A plain copy of an object whose class extends int, str, list, ... (else None).
+
+        It is made once until the submission runs again: ``0 <= x <= 5`` must see one value.
+        """
         __tracebackhide__ = True
-        return self._request("base", "" if target._pg_trusted else target._pg_path, id=target._pg_id)
+        ref = target._pg_id
+        for known in (self._copies, self._constants):
+            if ref in known:
+                return known[ref]
+        copy = self._request("base", "" if target._pg_trusted else target._pg_path, owner=target, id=ref)
+        lasting = copy is None or type(copy).__hash__ is not None
+        result = (self._constants if lasting else self._copies)[ref] = None if copy is None else (copy,)
+        return result
 
     def tell(self, query: str, value: object, **header: Any) -> None:
         """Repeat in the student process what a test did to ``random``, ``time`` or ``print`` here."""
@@ -539,7 +713,7 @@ class StudentPeer(wire.Codec):
         """``from solution import *`` takes the names the reference has: never a new ``abs``."""
         prefix = f"{module.__name__}.* "
         error = module.__dict__.get("_pg_error")
-        names = [] if error is not None else self._request("names", "", id=module.__dict__["_pg_id"])
+        names = [] if error is not None else self._request("names", prefix, id=module.__dict__["_pg_id"])
         if self._record:
             self.recorded["places"].update(prefix + name for name in names)
         else:
@@ -551,9 +725,24 @@ class StudentPeer(wire.Codec):
     # -- the conversation --
 
     def _request(
-        self, query: str, place: str, value: object = None, *, attribute: str = "", **header: Any
+        self,
+        query: str,
+        place: str,
+        value: object = None,
+        *,
+        owner: Any = None,
+        step: str = "",
+        attribute: str = "",
+        ignored: bool = False,
+        **header: Any,
     ) -> Any:
+        """One question to the submission; the test gets the answer from ``owner`` by this ``step``."""
         __tracebackhide__ = True
+        routes, careful = (place,), False
+        if owner is not None and not isinstance(owner, StudentModule):
+            ways = itertools.chain.from_iterable(owner._pg_routes or (("error",),))
+            routes = tuple(_short(way + step) for way in ways)[-MAX_ROUTES:]
+            careful = owner._pg_careful
         with self._lock:
             if self.state != "ok":
                 raise StudentGoneError(self.detail)
@@ -565,10 +754,12 @@ class StudentPeer(wire.Codec):
             if sys.argv != self._argv:
                 self._argv = list(sys.argv)
                 header["a"] = [self._lend(str(arg)) for arg in sys.argv]
-            raw = self.message(value, q=query, **header)
+            if query != "base":
+                self._copies.clear()
+            raw = self.message(value, route=routes[-1], q=query, **header)
             try:
                 reply = self._talk(raw)
-                result, error = self._read(reply, place, attribute)
+                result, error = self._read(reply, place, routes, careful, attribute, ignored)
             except wire.DeadlineError:
                 self._lose("timeout", f"Execution timed out after {self._budget_s:g}s")
             except wire.PeerClosedError:
@@ -586,8 +777,8 @@ class StudentPeer(wire.Codec):
             raise error
         return result
 
-    def _read(self, reply: dict[str, Any], place: str, attribute: str) -> tuple[Any, BaseException | None]:
-        value = self._read_value(reply, place, attribute)
+    def _read(self, reply: dict[str, Any], *origin: Any) -> tuple[Any, BaseException | None]:
+        value = self._read_value(reply, *origin)
         if "stop" in reply:
             return None, StopIteration()
         if "x" not in reply:
@@ -618,12 +809,14 @@ class StudentPeer(wire.Codec):
             if "q" not in reply:
                 return reply
             raw = self._serve(reply)
+            self._copies.clear()
 
     def _serve(self, message: dict[str, Any]) -> bytes:
         """Answer a question the submission asks while it runs: a callback or ``input()``."""
         try:
-            args, kwargs = self._read_value(message, "callback argument")
             query, ref = message["q"], message["id"]
+            name = getattr(self._exports[ref], "__qualname__", query)
+            args, kwargs = self._read_value(message, "callback argument", (f"callback {name}",))
             if query == "input":
                 result = builtins.input(*args)
             elif query == "stream" and args[0] in ("read", "readline", "write"):
@@ -658,6 +851,15 @@ def _is_stdlib(module: object) -> bool:
 def _steers_the_run(module: str, name: str) -> bool:
     """Exceptions that tell unittest or pytest to skip a test, or to end it as if all were well."""
     return name.startswith("_") or module.partition(".")[0] in ("unittest", "doctest", "bdb")
+
+
+def _short(route: str) -> str:
+    return route if len(route) <= MAX_ROUTE_CHARS else "*" + route[-MAX_ROUTE_CHARS:]
+
+
+def _any_item(route: str) -> str:
+    """``f()[*].x`` of ``f()[3].x``."""
+    return re.sub(r"\[[^]]*]", "[*]", route)
 
 
 def _safe_name(name: object, default: str) -> str:
@@ -744,7 +946,7 @@ class JudgePlugin:
                 for nodeid, entry in self.tests.items()
             ],
             "errors": self.errors,
-            "contract": {**peer.recorded, "places": sorted(peer.recorded["places"])},
+            "contract": peer.new_contract(),
             "student_ms": peer.student_ms,
             "calls": peer.calls,
         }

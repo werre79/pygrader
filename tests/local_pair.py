@@ -72,7 +72,12 @@ def write_files(root: Path, files: dict[str, str] | str, name: str = "solution.p
     return root
 
 
-def grade_local(root: Path, reference: str, suite: str, programs: dict[str, str]) -> dict[str, dict[str, Any]]:
+def grade_local(
+    root: Path,
+    reference: dict[str, str] | str,
+    suite: dict[str, str] | str,
+    programs: dict[str, dict[str, str]] | dict[str, str],
+) -> dict[str, dict[str, Any]]:
     """Record the reference, which must pass, and return the judge's report for every program."""
     tests = write_files(root / "suite", suite, "test_t.py")
     trial = run_local(write_files(root / "reference", reference), tests)
