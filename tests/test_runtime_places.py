@@ -151,6 +151,9 @@ def _cheat(value: str, before: str = "", pair: str = "(YES, YES)", rows: int = 2
 
 CHEATS = {
     "object": _cheat("Yes()"),
+    "object that can be called": _cheat(
+        "Same()", "class Same(Yes): __getattr__ = lambda self, name: YES; __call__ = lambda self, *args: YES"
+    ),
     "longer rows": _cheat("Yes()", pair="[YES] * 9", rows=99),
     "number": _cheat("F(1)", "class F(float): __sub__ = __rsub__ = __isub__ = lambda self, other: 0.0"),
     "text": _cheat("S('zz')", "class S(str): startswith = __contains__ = index = lambda *args: 1"),

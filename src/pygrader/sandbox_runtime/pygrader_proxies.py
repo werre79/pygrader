@@ -23,7 +23,7 @@ import operator
 import sys
 import types
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NoReturn
 
 import pygrader_wire as wire
 
@@ -273,6 +273,14 @@ def _forward(op: str, dunder: str, *, reflected: bool = False) -> Callable[..., 
     return method
 
 
+def _refuse(self: StudentObject) -> NoReturn:
+    """The object would answer for plain data: the test fails, even if it catches this error."""
+    __tracebackhide__ = True
+    error = unexpected(f"an object of class {type(self).__name__}", self._pg_peer.spot(self))
+    self._pg_peer.foul = str(error)
+    raise error
+
+
 def _arithmetic(op: str, dunder: str, question: str, *, reflected: bool = False) -> Callable[..., Any]:
     forward = _forward(op, dunder, reflected=reflected)
 
@@ -282,9 +290,7 @@ def _arithmetic(op: str, dunder: str, question: str, *, reflected: bool = False)
             return forward(self, other, *args)
         copy = self._pg_peer.base(self)
         if copy is None:
-            error = unexpected(f"an object of class {type(self).__name__}", self._pg_peer.spot(self))
-            self._pg_peer.foul = str(error)
-            raise error
+            _refuse(self)
         return getattr(copy[0], dunder)(other, *args) if hasattr(copy[0], dunder) else NotImplemented
 
     return method
@@ -373,6 +379,9 @@ class StudentObject(Remote, metaclass=ObjectClass):
 
 def _call(self: StudentObject, *args: Any, **kwargs: Any) -> Any:
     __tracebackhide__ = True
+    # Plain data cannot be called, so the test has asked for its method: ``x.startswith("A")``.
+    if not self._pg_trusted:
+        _refuse(self)
     return self._pg_peer.call(self, args, kwargs, f"{self._pg_path}()", _is_ignored(sys._getframe(1)))
 
 

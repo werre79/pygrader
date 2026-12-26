@@ -137,6 +137,28 @@ def test_a_missing_method_is_not_a_refusal(tmp_path: Path) -> None:
     assert set(outcomes(report)) - passed(report) == {"test_method_refuses"}
 
 
+CHAINS = """
+import pytest
+import solution
+
+def test_method():
+    with pytest.raises(Exception): solution.check_age(-1).bit_length()
+def test_operator():
+    with pytest.raises(Exception): solution.check_age(-1) + 1
+"""
+
+
+def test_what_the_judge_stops_is_not_a_refusal(tmp_path: Path) -> None:
+    never = "class Yes: __getattr__ = __call__ = __add__ = lambda self, *args: self\ncheck_age = Yes()\n"
+    report = grade_local(tmp_path, REFERENCE, CHAINS, {"never refuses": never})["never refuses"]
+    assert outcomes(report) == {"test_method": "failed", "test_operator": "failed"}
+    gives = "gives an object of class Yes, but in the reference solution it gives plain data"
+    assert [test["message"] for test in report["tests"]] == [
+        f"solution.check_age().bit_length {gives}",
+        f"solution.check_age() {gives}",
+    ]
+
+
 QUESTIONS = """
 import pytest
 import solution

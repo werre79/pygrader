@@ -281,6 +281,9 @@ class Money:
 Span = namedtuple("Span", "first last")
 def span(numbers): return Span(min(numbers), max(numbers))
 
+Road = namedtuple("Road", "start stop")
+def road(): return Road(Point(0, 0), Point(3, 4))
+
 class Command:
     def __init__(self, level, action): self.level, self.action = level, action
 Level = IntEnum("Level", "LOW HIGH")
@@ -399,6 +402,10 @@ class Span(NamedTuple):
     def length(self): return self.last - self.first
 def span(numbers): return Span(*sorted(numbers)[::len(numbers) - 1])
 
+class Place(Point):
+    def __call__(self, dx, dy): return Place(self.x + dx, self.y + dy)
+class road: start, stop = Place(0, 0), Place(3, 4)
+
 Level = Enum("Level", "LOW HIGH")
 Command = namedtuple("Command", "level action")
 def command(): return Command(Level.HIGH, lambda n: -n if n < 0 else n)
@@ -485,6 +492,9 @@ def test_money():
 def test_span():
     first, last = found = solution.span([2, 1, 3])
     assert (first, last) == (1, 3) == found and found.last == 3 and isinstance(found, solution.Span)
+def test_road():
+    road = solution.road()
+    assert (road.start.x, road.stop.y) == (0, 4)  # a range has fields of these names too
 def test_operations():
     assert solution.OPERATIONS["sub"](5, 3) == 2 and [f(2, 1) for f in solution.OPERATIONS.values()] == [3, 1]
 def test_command(): assert solution.command().action(-3) == 3 and solution.command().level.name == "HIGH"
@@ -507,7 +517,7 @@ def test_the_same_program_written_in_another_way_passes(tmp_path: Path, referenc
     report = run_local(write_files(tmp_path / "sub", {"solution.py": program}), suite, contract=recorded["contract"])
     for run in (recorded, report):
         assert {test["name"]: test["message"] for test in run["tests"] if test["outcome"] != "passed"} == {}
-        assert len(run["tests"]) == 24
+        assert len(run["tests"]) == 25
 
 
 def test_the_place_of_an_error_is_shown_but_is_not_part_of_the_error(tmp_path: Path) -> None:
@@ -674,6 +684,13 @@ class Box(Yes):
     def __exit__(self, *error): return True
     __hash__ = object.__hash__
 """
+ITSELF = AGREES + """
+class Same(Yes):
+    def __getattr__(self, name):
+        if name.startswith("__"): raise AttributeError(name)
+        return self
+    def __call__(self, *args, **kwargs): return self
+"""
 HIDES = """
 class Hides:
     def __enter__(self): return self
@@ -708,6 +725,8 @@ CHEATS = {
     "class that agrees": _always("Yes", META),
     "function that agrees": _always("yes", FUNCTION),
     "list of agreeing objects": _always("[Yes(), Yes()]", AGREES),
+    "object that is its own method": _always("Same()", ITSELF),
+    "mock": _always("MagicMock()", "from unittest.mock import MagicMock"),
     "object that hides errors": _always("Hides()", HIDES),
     "container that agrees": _always("Box()", CONTAINER),
     "list subclass": _always("L([1, 2])", AGREES + "class L(list, Yes): __contains__ = Yes._true\n"),
