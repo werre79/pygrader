@@ -64,6 +64,16 @@ def passed(report: dict[str, Any]) -> set[str]:
     return {test["name"] for test in report["tests"] if test["outcome"] == "passed"}
 
 
+def failures(reports: dict[str, dict[str, Any]]) -> dict[str, dict[str, str]]:
+    """What went wrong with each program; empty when all of them passed every test."""
+    wrong = {
+        name: {test["name"]: test["message"] for test in report["tests"] if test["outcome"] != "passed"}
+        | ({} if report["state"] == "ok" else {"state": report["detail"]})
+        for name, report in reports.items()
+    }
+    return {name: found for name, found in wrong.items() if found}
+
+
 def write_files(root: Path, files: dict[str, str] | str, name: str = "solution.py") -> Path:
     """A folder with these files; one text alone becomes the file ``name``."""
     for file, text in (files if isinstance(files, dict) else {name: files}).items():
@@ -82,7 +92,7 @@ def grade_local(
     tests = write_files(root / "suite", suite, "test_t.py")
     trial = run_local(write_files(root / "reference", reference), tests)
     failed = {test["name"]: test["message"] for test in trial["tests"] if test["outcome"] != "passed"}
-    assert trial["tests"] and (failed, trial["errors"], trial["state"]) == ({}, [], "ok")
+    assert trial["tests"] and not failed and not trial["errors"] and trial["state"] == "ok", (failed, trial)
     return {
         name: run_local(write_files(root / f"program{number}", program), tests, contract=trial["contract"])
         for number, (name, program) in enumerate(programs.items())

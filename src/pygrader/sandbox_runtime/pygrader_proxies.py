@@ -124,7 +124,7 @@ class Remote:
 
     def __getattr__(self, name: str) -> Any:
         __tracebackhide__ = True
-        if _is_dunder(name) and name not in _FORWARDED_DUNDERS:
+        if (_is_dunder(name) and name not in _FORWARDED_DUNDERS) or self._pg_peer.is_busy():
             raise AttributeError(name)
         try:
             return self._pg_peer.get(self, name)
@@ -163,6 +163,14 @@ class StudentFunction(Remote):
         __tracebackhide__ = True
         return self._pg_peer.call(self, args, kwargs, f"{self._pg_path}()", _is_ignored(sys._getframe(1)))
 
+    def __setattr__(self, name: str, value: object) -> None:
+        __tracebackhide__ = True
+        self._pg_peer.set(self, name, value)
+
+    def __delattr__(self, name: str) -> None:
+        __tracebackhide__ = True
+        self._pg_peer.delete(self, name)
+
     def __instancecheck__(self, obj: object) -> bool:
         __tracebackhide__ = True
         # A namedtuple may have come as plain data. Other plain data is never of a student class.
@@ -189,14 +197,6 @@ class StudentClass(StudentFunction):
     def __mro_entries__(self, _bases: tuple[Any, ...]) -> tuple[type, ...]:
         __tracebackhide__ = True
         self._pg_peer.refuse("a test cannot define a subclass of the student's class")
-
-    def __setattr__(self, name: str, value: object) -> None:
-        __tracebackhide__ = True
-        self._pg_peer.set(self, name, value)
-
-    def __delattr__(self, name: str) -> None:
-        __tracebackhide__ = True
-        self._pg_peer.delete(self, name)
 
 
 class StudentIterator(Remote):
@@ -286,8 +286,8 @@ def _compare(op: str, dunder: str) -> Callable[..., Any]:
     def method(self: StudentObject, other: object) -> Any:
         __tracebackhide__ = True
         if isinstance(other, Remote):
-            if self._pg_peer.decoding:
-                return NotImplemented  # two items of a set that has just arrived are not equal
+            if self._pg_peer.is_busy():
+                return NotImplemented  # two items of a set that is just arriving are not equal
             return self._pg_peer.op(op, (self, other), f".{dunder}()")
         # The expected value stays here: forwarding it would let the student's ``__eq__`` agree to
         # anything. A class built on list, int, ... still compares by the data it holds now.

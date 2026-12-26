@@ -7,6 +7,7 @@ the report never share a process, or even a container, with student code.
 
 from __future__ import annotations
 
+import annotationlib
 import ast
 import base64
 import builtins
@@ -15,6 +16,7 @@ import contextlib
 import errno
 import functools
 import importlib
+import inspect
 import io
 import itertools
 import json
@@ -29,7 +31,7 @@ import threading
 import time
 import types
 import weakref
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from pathlib import Path, PosixPath
 from typing import Any, NoReturn
 
@@ -57,12 +59,17 @@ from pygrader_proxies import (
 
 CONNECT_TIMEOUT_S = 30.0
 MAX_MESSAGE_CHARS = 2000
+MAX_OUTPUT_CHARS = 1024 * 1024  # of one test, in each of the two streams
 TRANSPORT_S = 0.0002  # one question and its answer, when the submission has nothing to compute
 MAX_ROUTES = 8  # ways to one object: ``best()[0]`` and ``best().student`` of a namedtuple, ...
 MAX_ROUTE_CHARS = 200
 MAX_RECORDED_ROUTES = 20_000
 
 _NOT_DATA = frozenset({"ref", "mod", "own", "type", "exc", "err", "ntclass"})  # tags of ``decode_other``
+
+_STREAM_METHODS = frozenset(
+    ("read", "readline", "write", "seek", "tell", "truncate", "flush", "close", "getvalue")
+)
 
 _watched_originals: dict[tuple[str, str], object] = {}
 
@@ -166,6 +173,7 @@ class StudentPeer(wire.Codec):
         self._dropped: list[int] = []
         self._exports: list[Any] = [None]  # number 0 is sys.stdin
         self._export_numbers: dict[Any, int] = {}
+        self._forms: dict[int, dict[str, Any]] = {}  # of exported functions
         self._errors: list[BaseException] = []
         self._exception_classes: dict[int, type[BaseException]] = {}
         self._object_classes: dict[tuple[Any, ...], type[StudentObject]] = {}
@@ -182,18 +190,30 @@ class StudentPeer(wire.Codec):
         self._origins: dict[int, tuple[Any, ...]] = {}
         self._attribute, self._ignored = "", False
         self._messages = 0
-        self.decoding = False
+        self._busy = 0  # the thread that is writing or reading a message
         # Plain copies of objects, see ``base``: those that can change, until the submission runs again.
         self._copies: dict[int, Any] = {}
         self._constants: dict[int, Any] = {}
         # Why the running test cannot pass, even if it catches every exception: see JudgePlugin.
         self.foul: str | None = None
+        self.unread: tuple[object, ...] = ()  # files of pytest: no test looks at what is printed there
+        self._printed: collections.Counter[str] = collections.Counter()
+        self._output_error: BaseException | None = None
+        self._new_test = False
         # The submission's process gets the same folder and arguments when a test changes them.
         self._cwd, self._argv = os.getcwd(), list(sys.argv)
 
     @property
     def student_ms(self) -> int:
         return round((self._budget_s - self._left_s) * 1000)
+
+    def is_busy(self) -> bool:
+        """This thread is in the middle of a message: there can be no question to the submission now."""
+        return self._busy == threading.get_ident()
+
+    def start_test(self) -> None:
+        self.foul, self._new_test = None, True
+        self._printed.clear()
 
     # -- values --
 
@@ -202,11 +222,14 @@ class StudentPeer(wire.Codec):
         if self._dropped:
             header["d"] = self._dropped
         self._places, self._way, self._careful = ("argument",), (None, (f"{route} argument",)), False
+        self._busy = threading.get_ident()
         try:
             raw = super().message(value, **header)
         except wire.NotPlainError as exc:
             self.foul = str(exc)  # ``pytest.raises(Exception)`` must not take it for a refusal
             raise
+        finally:
+            self._busy = 0
         self._dropped = []
         return raw
 
@@ -310,11 +333,11 @@ class StudentPeer(wire.Codec):
         self._places, self._way, self._careful = (place,), (None, routes), careful
         self._attribute, self._ignored = attribute, ignored
         self._messages += 1
-        self.decoding = True
+        self._busy = threading.get_ident()
         try:
             value = self.unpack(message)
         finally:
-            self.decoding = False
+            self._busy = 0
         self._saw((message["v"],))
         return value
 
@@ -352,8 +375,11 @@ class StudentPeer(wire.Codec):
         if isinstance(value, io.TextIOBase):
             return self._export("stream", value)
         if callable(value):
-            doc = value.__doc__ if isinstance(value, types.FunctionType) else None
-            return {**self._export("cb", value), "n": name if isinstance(name, str) else "function", "d": doc}
+            data = self._export("cb", value)
+            number = data["id"]
+            if number not in self._forms:
+                self._forms[number] = self._form(value, name if isinstance(name, str) else "function")
+            return data | self._forms[number]
         if hasattr(type(value), "__next__"):
             return self._export("gen", value)
         if type(value) is object:
@@ -368,6 +394,33 @@ class StudentPeer(wire.Codec):
         if number == len(self._exports):
             self._exports.append(value)
         return {"t": tag, "id": number}
+
+    def _form(self, value: Any, name: str) -> dict[str, Any]:
+        """How a function looks: decorators of the submission read its parameters and annotations."""
+        doc = value.__doc__ if isinstance(value, types.FunctionType | types.MethodType) else None
+        form = {"n": name, "d": doc, "p": self._parameters(value, follow_wrapped=False)}
+        if hasattr(value, "__wrapped__"):
+            form["w"] = self._parameters(value, follow_wrapped=True)
+        return form
+
+    def _parameters(self, value: Any, *, follow_wrapped: bool) -> tuple[list[Any], Any]:
+        look = functools.partial(inspect.signature, annotation_format=annotationlib.Format.FORWARDREF)
+        try:
+            signature = look(value, follow_wrapped=follow_wrapped)
+        except Exception:  # noqa: BLE001 - some built-in functions do not tell
+            signature = look(lambda *args, **kwargs: None)
+        return [
+            [p.name, p.kind.value, _boxed(p.default, _plain_form), _boxed(p.annotation, self._annotation)]
+            for p in signature.parameters.values()
+        ], _boxed(signature.return_annotation, self._annotation)
+
+    def _annotation(self, value: Any) -> Any:
+        if type(value) is str:
+            return value
+        own = isinstance(value, type) and "_pg_id" in vars(value)  # an exception of the submission
+        if own or isinstance(value, Remote) or (isinstance(value, type) and _is_stdlib(value.__module__)):
+            return self.encode_other(value, 0)
+        return {"t": "source", "v": repr(value)}  # ``list[int]``, ``int | None``
 
     def _reference_has(self, *places: str) -> bool:
         if self._record:
@@ -744,6 +797,8 @@ class StudentPeer(wire.Codec):
             routes = tuple(_short(way + step) for way in ways)[-MAX_ROUTES:]
             careful = owner._pg_careful
         with self._lock:
+            if self.is_busy():
+                raise RuntimeError("the submission cannot be asked in the middle of a message")
             if self.state != "ok":
                 raise StudentGoneError(self.detail)
             self.calls += 1
@@ -754,6 +809,8 @@ class StudentPeer(wire.Codec):
             if sys.argv != self._argv:
                 self._argv = list(sys.argv)
                 header["a"] = [self._lend(str(arg)) for arg in sys.argv]
+            if self._new_test:
+                self._new_test, header["t"] = False, 1
             if query != "base":
                 self._copies.clear()
             raw = self.message(value, route=routes[-1], q=query, **header)
@@ -773,6 +830,9 @@ class StudentPeer(wire.Codec):
                     # for the answer to the next question, so there can be no next question.
                     self.state, self.detail = "timeout", "a test stopped waiting for the submission"
                 raise
+            broken, self._output_error = self._output_error, None
+        if broken is not None:
+            raise broken
         if error is not None:
             raise error
         return result
@@ -803,13 +863,27 @@ class StudentPeer(wire.Codec):
             finally:
                 # Only waiting for the student counts, and not the way there and back.
                 self._left_s -= max(0.0, wire.monotonic() - started - TRANSPORT_S)
-            for key, stream in (("o", sys.stdout), ("e", sys.stderr)):
-                if type(reply.get(key)) is str:
-                    stream.write(reply[key])
+            for name in ("stdout", "stderr"):
+                if type(reply.get(name)) is str:
+                    self._show(name, reply[name])
             if "q" not in reply:
                 return reply
             raw = self._serve(reply)
             self._copies.clear()
+
+    def _show(self, name: str, text: str) -> None:
+        """Print for the submission. pytest keeps it in a file, and a container has a limit for files."""
+        stream = getattr(sys, name)
+        if stream is None or any(stream is file for file in self.unread):
+            return
+        text = text[: MAX_OUTPUT_CHARS - self._printed[name]]
+        self._printed[name] += len(text)
+        try:
+            stream.write(text)
+        except (OSError, ValueError):
+            pass  # the test has closed it
+        except BaseException as exc:  # noqa: BLE001 - a test that does not want any output
+            self._output_error = exc  # the submission is still talking, so later
 
     def _serve(self, message: dict[str, Any]) -> bytes:
         """Answer a question the submission asks while it runs: a callback or ``input()``."""
@@ -819,8 +893,8 @@ class StudentPeer(wire.Codec):
             args, kwargs = self._read_value(message, "callback argument", (f"callback {name}",))
             if query == "input":
                 result = builtins.input(*args)
-            elif query == "stream" and args[0] in ("read", "readline", "write"):
-                result = getattr(sys.stdin if ref == 0 else self._exports[ref], args[0])(args[1])
+            elif query == "stream" and args[0] in _STREAM_METHODS and (ref == 0 or _is_text(self._exports[ref])):
+                result = getattr(sys.stdin if ref == 0 else self._exports[ref], args[0])(*args[1:])
             elif query == "next":
                 result = next(self._exports[ref])
             elif query == "cb":
@@ -842,6 +916,24 @@ def _current_dir() -> str | None:
         return os.getcwd()
     except FileNotFoundError:
         return None  # the test has removed it
+
+
+def _is_text(value: object) -> bool:
+    return isinstance(value, io.TextIOBase)
+
+
+def _plain_form(value: Any) -> Any:
+    return wire.Codec()._enc(value, 0)
+
+
+def _boxed(value: Any, encode: Callable[[Any], Any]) -> list[Any] | None:
+    """``[value]`` of a parameter, None when it has none, ``[]`` when only the tests can have it."""
+    if value is inspect.Parameter.empty:
+        return None
+    try:
+        return [encode(value)]
+    except wire.NotPlainError:
+        return []
 
 
 def _is_stdlib(module: object) -> bool:
@@ -903,7 +995,10 @@ class JudgePlugin:
             self.errors.append({"where": report.nodeid, "message": str(report.longrepr)[-MAX_MESSAGE_CHARS:]})
 
     def pytest_runtest_logstart(self) -> None:
-        self.peer.foul = None
+        self.peer.start_test()
+
+    def pytest_runtest_setup(self) -> None:
+        self.peer.unread = (sys.stdout, sys.stderr)  # before any fixture, such as ``capsys``
 
     def pytest_runtest_makereport(self, call: Any) -> None:
         # Runs just before pytest writes the report. A test that reads the error must not see this.

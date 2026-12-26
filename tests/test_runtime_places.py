@@ -7,6 +7,7 @@ from typing import Any
 
 import pytest
 from local_pair import (
+    failures,
     grade_local,
     outcomes,
     passed,
@@ -285,5 +286,4 @@ class Board(list):
 def test_the_way_to_an_object_may_differ_a_little(tmp_path: Path, reference: str) -> None:
     """``put()`` that returns the bag, ``__iter__`` in place of ``__contains__``, random indices."""
     reports = grade_local(tmp_path, reference, GAMES, {"methods": WITH_METHODS, "builtins": ON_BUILTINS})
-    failed = {name: set(outcomes(report)) - passed(report) for name, report in reports.items()}
-    assert failed == {"methods": set(), "builtins": set()}
+    assert failures(reports) == {}

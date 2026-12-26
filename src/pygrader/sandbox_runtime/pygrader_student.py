@@ -12,6 +12,7 @@ import contextlib
 import copy
 import functools
 import importlib
+import inspect
 import io
 import operator
 import os
@@ -23,6 +24,8 @@ import threading
 import time
 import traceback
 import types
+import typing
+from collections.abc import Callable
 from typing import Any
 
 import pygrader_wire as wire
@@ -52,11 +55,15 @@ for _name in wire.BINARY[:-1]:
 class _Sink(io.RawIOBase):
     """Collects printed bytes up to a limit; the rest is dropped."""
 
-    def __init__(self) -> None:
+    def __init__(self, number: int) -> None:
         self.data = bytearray()
+        self._number = number
 
     def writable(self) -> bool:
         return True
+
+    def fileno(self) -> int:
+        return self._number
 
     def write(self, chunk: Any) -> int:
         room = MAX_OUTPUT_BYTES - len(self.data)
@@ -70,20 +77,11 @@ class _Sink(io.RawIOBase):
         return text
 
 
-class JudgeFunction:
-    """A function defined in the tests and passed as an argument, e.g. ``bisect(f, a, b)``."""
+class _Output(io.BufferedWriter):
+    """``sys.stdout.buffer``. ``sys.stdout = TextIOWrapper(sys.stdout.buffer)`` closes it on the way."""
 
-    def __init__(self, side: StudentSide, ref: int, name: str, doc: str | None) -> None:
-        self._side = side
-        self._ref = ref
-        self.__name__ = self.__qualname__ = name  # for ``functools.wraps``
-        self.__doc__ = doc
-
-    def __call__(self, *args: object, **kwargs: object) -> Any:
-        return self._side.ask("cb", self._ref, args, kwargs)
-
-    def __get__(self, instance: object, owner: type | None = None) -> Any:
-        return self if instance is None else functools.partial(self, instance)
+    def close(self) -> None:
+        self.flush()
 
 
 class JudgeIterator:
@@ -101,26 +99,89 @@ class JudgeIterator:
 
 
 class JudgeStream(io.TextIOBase):
-    """A text stream of the tests: ``sys.stdin`` or a ``StringIO`` argument."""
+    """A text stream of the tests: a ``StringIO`` or an open file as an argument."""
 
     def __init__(self, side: StudentSide, ref: int) -> None:
         self._side = side
         self._ref = ref
+        self._closed = False
+
+    def _ask(self, method: str, *args: Any) -> Any:
+        return self._side.ask("stream", self._ref, (method, *args))
+
+    def __getattr__(self, name: str) -> Any:
+        if name == "getvalue":
+            self._ask(name)  # a file does not have it
+            return functools.partial(self._ask, name)
+        raise AttributeError(f"a text stream of a test has no {name!r} here")
 
     def readable(self) -> bool:
         return True
 
-    def writable(self) -> bool:
-        return True
+    writable = seekable = readable
 
     def read(self, size: int | None = -1) -> str:  # type: ignore[override]
-        return self._side.ask("stream", self._ref, ("read", -1 if size is None else size))
+        return self._ask("read", size)
 
     def readline(self, size: int = -1) -> str:  # type: ignore[override]
-        return self._side.ask("stream", self._ref, ("readline", size))
+        return self._ask("readline", size)
 
     def write(self, text: str) -> int:
-        return self._side.ask("stream", self._ref, ("write", text))
+        return self._ask("write", text)
+
+    def seek(self, offset: int, whence: int = 0) -> int:
+        return self._ask("seek", offset, whence)
+
+    def tell(self) -> int:
+        return self._ask("tell")
+
+    def truncate(self, size: int | None = None) -> int:
+        return self._ask("truncate", size)
+
+    def flush(self) -> None:
+        self._ask("flush")
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    def close(self) -> None:
+        if not self._closed:
+            self._ask("close")
+            self._closed = True
+
+    def __del__(self) -> None:
+        """It is the test that owns the stream."""
+
+
+class JudgeInput(JudgeStream):
+    """``sys.stdin``. A program may ask for its bytes or open it again to choose an encoding."""
+
+    encoding = "utf-8"
+
+    @functools.cached_property
+    def buffer(self) -> io.BufferedReader:
+        return io.BufferedReader(_Bytes(self))
+
+    def detach(self) -> io.BufferedReader:  # type: ignore[override]
+        return self.buffer
+
+    def reconfigure(self, **_options: Any) -> None:
+        """Nothing to do: the judge sends text."""
+
+
+class _Bytes(io.RawIOBase):
+    def __init__(self, text: JudgeInput) -> None:
+        self._text, self._rest = text, b""
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, chunk: Any) -> int:
+        data = self._rest or self._text.read(len(chunk)).encode()
+        size = min(len(chunk), len(data))
+        chunk[:size], self._rest = data[:size], data[size:]
+        return size
 
 
 class StudentSide(wire.Codec):
@@ -136,11 +197,18 @@ class StudentSide(wire.Codec):
         self._operators: dict[type, list[str]] = {}
         self._imported: set[str] = set()
         self._patched: dict[tuple[str, str], object] = {}
-        self._out, self._err = _Sink(), _Sink()
-        sys.stdout = io.TextIOWrapper(io.BufferedWriter(self._out), "utf-8", "backslashreplace", write_through=True)
-        sys.stderr = io.TextIOWrapper(io.BufferedWriter(self._err), "utf-8", "backslashreplace", write_through=True)
-        sys.stdin = JudgeStream(self, 0)  # type: ignore[assignment]
-        builtins.input = lambda prompt="": self.ask("input", 0, (str(prompt),))
+        self._sinks = {"stdout": _Sink(1), "stderr": _Sink(2)}
+        self._outputs = {name: _Output(sink) for name, sink in self._sinks.items()}
+        self._open_streams()
+        builtins.input = lambda *prompt: self.ask("input", 0, tuple(map(str, prompt)))
+
+    def _open_streams(self) -> None:
+        """New ones for each test, as from pytest: a submission may have replaced or closed its own."""
+        for name, output in self._outputs.items():
+            stream = io.TextIOWrapper(output, "utf-8", "backslashreplace", write_through=True)
+            setattr(sys, name, stream)
+            setattr(sys, f"__{name}__", stream)
+        sys.stdin = sys.__stdin__ = JudgeInput(self, 0)  # type: ignore[assignment, misc]
 
     # ---- values -----------------------------------------------------------------------------
 
@@ -230,13 +298,99 @@ class StudentSide(wire.Codec):
         ref = data["id"]
         if ref not in self._from_judge:  # the same function twice must stay one function here
             value = (
-                JudgeFunction(self, ref, data["n"], data["d"]) if tag == "cb"
-                else JudgeIterator(self, ref) if tag == "gen"
+                self._function(ref, data) if tag == "cb" else JudgeIterator(self, ref) if tag == "gen"
                 else JudgeStream(self, ref) if tag == "stream" else object()
             )  # fmt: skip
             self._from_judge[ref] = value
             self._lent[id(value)] = ref
         return self._from_judge[ref]
+
+    def _function(self, ref: int, data: dict[str, Any]) -> types.FunctionType:
+        """A function of the tests: ``bisect(f, a, b)``, or one under a decorator of the submission.
+
+        It has the same name and parameters, because decorators and programs like ``curry`` read them.
+        """
+        signature = self._signature(data["p"])
+        parameters = tuple(signature.parameters.values())
+        defaults = [p.default for p in parameters]
+        header = str(signature.replace(
+            parameters=[
+                p.replace(annotation=p.empty, default=p.empty if p.default is p.empty else _Source(f"_defaults[{n}]"))
+                for n, p in enumerate(parameters)
+            ],
+            return_annotation=signature.empty,
+        ))  # fmt: skip
+        values = "".join(f"{p.name}, " for p in parameters)
+        code = _compiled(f"def function{header}: return _pygrader_call({values})")
+        space = {"__name__": "tests", "_defaults": defaults, "_pygrader_call": self._caller(ref, parameters)}
+        exec(code, space)  # noqa: S102 - its text comes from the judge
+        function: Any = space["function"]
+        function.__name__ = function.__qualname__ = data["n"]
+        function.__code__ = function.__code__.replace(co_name=data["n"], co_qualname=data["n"])
+        function.__doc__ = data["d"]
+        annotations = {p.name: p.annotation for p in parameters if p.annotation is not p.empty}
+        if signature.return_annotation is not signature.empty:
+            annotations["return"] = signature.return_annotation
+        function.__annotate__ = lambda _format: dict(annotations)  # ``functools.wraps`` copies this one
+        if "w" in data:
+            function.__signature__ = self._signature(data["w"])
+        return function
+
+    def _caller(self, ref: int, parameters: tuple[inspect.Parameter, ...]) -> Callable[..., Any]:
+        """Passes on what the function was called with. Values left out are for the tests to fill in."""
+        if all(p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD) and p.default is p.empty for p in parameters):
+            return lambda *values: self.ask("cb", ref, values)
+
+        def call(*values: Any) -> Any:
+            args: list[Any] = []
+            named: dict[str, Any] = {}
+            pairs = list(zip(parameters, values, strict=True))
+            # ``f(1, 2, 3)`` with ``*rest`` gives all that stand before it, ``f(x=1)`` only some.
+            by_position = max(
+                (n for n, (p, value) in enumerate(pairs)
+                 if p.kind is p.VAR_POSITIONAL and value or p.kind is p.POSITIONAL_ONLY and value is not p.default),
+                default=-1,
+            )  # fmt: skip
+            for number, (p, value) in enumerate(pairs):
+                if p.kind is p.VAR_POSITIONAL:
+                    args += value
+                elif p.kind is p.VAR_KEYWORD:
+                    named |= value
+                elif number <= by_position:
+                    args.append(value)
+                elif value is not p.default:
+                    if p.kind is p.KEYWORD_ONLY or len(args) < number:
+                        named[p.name] = value
+                    else:
+                        args.append(value)
+            return self.ask("cb", ref, tuple(args), named)
+
+        return call
+
+    def _signature(self, data: Any) -> inspect.Signature:
+        parameters, returned = data
+        return inspect.Signature(
+            [
+                inspect.Parameter(
+                    name,
+                    kind,
+                    default=_unboxed(default, lambda value: wire.Codec()._dec(value, 0), _Source("...")),
+                    annotation=_unboxed(annotation, self._annotation, Any),
+                )
+                for name, kind, default, annotation in parameters
+            ],
+            return_annotation=_unboxed(returned, self._annotation, Any),
+        )
+
+    def _annotation(self, data: Any) -> Any:
+        if type(data) is not dict:
+            return data  # as text
+        if data["t"] != "source":
+            return self.decode_other(data["t"], data)
+        try:
+            return eval(data["v"], {}, _Imports())  # ``list[int]``, ``int | None``
+        except Exception:  # noqa: BLE001 - a class that only the tests have
+            return Any
 
     # ---- exceptions -------------------------------------------------------------------------
 
@@ -271,10 +425,14 @@ class StudentSide(wire.Codec):
     # ---- talking to the judge ---------------------------------------------------------------
 
     def _output(self) -> dict[str, str]:
-        sys.stdout.flush()
-        sys.stderr.flush()
-        out, err = self._out.take(), self._err.take()
-        return ({"o": out} if out else {}) | ({"e": err} if err else {})
+        printed = {}
+        for name, sink in self._sinks.items():
+            with contextlib.suppress(Exception):  # the submission's own stream may have no ``flush()``
+                getattr(sys, name).flush()
+            self._outputs[name].flush()
+            if sink.data:
+                printed[name] = sink.take()
+        return printed
 
     def ask(self, query: str, ref: int, args: tuple[Any, ...] = (), kwargs: dict[str, Any] | None = None) -> Any:
         """Ask the judge something in the middle of its call: a callback, ``input()``, ..."""
@@ -312,6 +470,8 @@ class StudentSide(wire.Codec):
     def _dispatch(self, message: dict[str, Any]) -> Any:
         self.release(message.get("d", ()))
         value = self.unpack(message)
+        if "t" in message:
+            self._open_streams()
         if "w" in message:
             os.chdir(message["w"])
         if "a" in message:
@@ -357,6 +517,35 @@ class StudentSide(wire.Codec):
     def serve(self) -> None:
         while True:
             self._answer(wire.recv_frame(self._sock))
+
+
+class _Source:
+    """Shown as this text: a piece of code, or a value that only the tests have."""
+
+    def __init__(self, text: str) -> None:
+        self._text = text
+
+    def __repr__(self) -> str:
+        return self._text
+
+
+class _Imports(dict[str, Any]):
+    """The names in an annotation such as ``collections.abc.Callable[[int], float]``."""
+
+    def __missing__(self, name: str) -> Any:
+        if hasattr(builtins, name):
+            raise KeyError(name)
+        return typing if name == "typing" else importlib.import_module(name)
+
+
+@functools.cache
+def _compiled(source: str) -> types.CodeType:
+    return compile(source, "<tests>", "exec")
+
+
+def _unboxed(box: Any, decode: Callable[[Any], Any], unknown: Any) -> Any:
+    """See ``_boxed`` of the judge."""
+    return inspect.Parameter.empty if box is None else decode(box[0]) if box else unknown
 
 
 def _public_names(module: types.ModuleType) -> list[str]:
