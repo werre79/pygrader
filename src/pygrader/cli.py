@@ -12,6 +12,7 @@ from pathlib import Path
 
 from pygrader import grader
 from pygrader.config import Settings, get_settings
+from pygrader.libraries import LOCK_LABEL, read_lock
 from pygrader.models import GradingResult
 from pygrader.storage import SubmissionStorage
 from pygrader.task_store import TaskStore
@@ -48,7 +49,12 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_build = sub.add_parser("build-images", help="Build sandbox Docker images")
-    p_build.add_argument("--profile", choices=["cs1"], default="cs1")
+    p_build.add_argument(
+        "--profile",
+        choices=["cs1", "libs"],
+        default=None,
+        help="Only the base image or only the one with numpy, pandas, scipy and matplotlib",
+    )
 
     sub.add_parser("list-tasks", help="List available grading tasks")
 
@@ -210,7 +216,25 @@ def _inspect_docker_metadata(docker_bin: str, image: str) -> tuple[str, str, lis
 
 
 def _cmd_build_images(args: argparse.Namespace, settings: Settings) -> int:
-    dockerfile = settings.base_dir / "docker" / f"{args.profile}.Dockerfile"
+    if args.profile != "libs":
+        code = _build_image(settings, "cs1", settings.cs1_image)
+        if code != 0 or args.profile == "cs1":
+            return code
+    lock = read_lock(settings.base_dir)
+    label = f"{LOCK_LABEL}={lock.fingerprint if lock is not None else ''}"
+    base = f"BASE={settings.cs1_image}"
+    code = _build_image(settings, "libs", settings.libs_image, "--build-arg", base, "--label", label)
+    if code != 0 and args.profile is None:
+        print(
+            "The base image is ready: tasks without libraries work. "
+            "To build the other one again: pygrader build-images --profile libs",
+            file=sys.stderr,
+        )
+    return code
+
+
+def _build_image(settings: Settings, name: str, image: str, *options: str) -> int:
+    dockerfile = settings.base_dir / "docker" / f"{name}.Dockerfile"
     if not dockerfile.is_file():
         print(f"Dockerfile not found: {dockerfile}", file=sys.stderr)
         return 1
@@ -219,8 +243,9 @@ def _cmd_build_images(args: argparse.Namespace, settings: Settings) -> int:
         "build",
         "-f",
         str(dockerfile),
+        *options,
         "-t",
-        settings.cs1_image,
+        image,
         str(settings.base_dir),
     ]
     try:

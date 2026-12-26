@@ -35,6 +35,8 @@ class Settings:
     db_path: Path
     runs_dir: Path
     cs1_image: str = "pygrader-cs1:latest"
+    # The same with numpy, pandas, scipy and matplotlib, for the tasks that allow them.
+    libs_image: str = "pygrader-libs:latest"
     ruff_bin: str | None = None
     docker_bin: str = "docker"
     max_workers: int = 2

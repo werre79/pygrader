@@ -1,0 +1,8 @@
+# The libraries that a task may allow. After a change make the exact list again and rebuild the image:
+#   uv pip compile docker/libs.in -o docker/libs.lock --no-header --generate-hashes --only-binary :all: \
+#       --python-version 3.14 --python-platform x86_64-manylinux_2_28
+#   pygrader build-images --profile libs
+numpy==2.5.5
+pandas==3.1.2
+scipy==1.18.1
+matplotlib==3.11.2

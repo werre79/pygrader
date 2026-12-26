@@ -13,5 +13,8 @@ RUN pip install --no-cache-dir pytest==9.2.0 \
     && mkdir -p /workspace \
     && chown "${GRADER_UID}:${GRADER_UID}" /workspace
 
+# The containers are read-only, so without this Python would compile its library again in each of them.
+RUN python -m compileall -q -j 0 /usr/local/lib/python3.14 || true
+
 WORKDIR /workspace
 USER ${GRADER_UID}:${GRADER_UID}
