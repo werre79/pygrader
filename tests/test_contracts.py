@@ -19,6 +19,7 @@ from pygrader.config import Settings
 from pygrader.contracts import ReferenceFailsError, ensure_contracts
 from pygrader.models import TaskSpec, VisibleSuiteResult
 from pygrader.models import TestCaseResult as CaseResult
+from pygrader.sandbox import cleanup_orphan_run_dirs
 from pygrader.tasks import InfraConfigError, load_task
 
 TASKS = Path(__file__).resolve().parents[1] / "tasks"
@@ -29,11 +30,13 @@ class FakeRecorder:
 
     def __init__(self) -> None:
         self.staged: list[list[str]] = []
+        self.folders: list[Path] = []
         self.failing: str | None = None
 
     def __call__(self, reference: Path, suite: Path, *_args: Any, **_kwargs: Any) -> tuple[Any, None, dict[str, Any]]:
         files = sorted(p.relative_to(reference).as_posix() for p in reference.rglob("*") if p.is_file())
         self.staged.append(files)
+        self.folders.append(reference.parent)
         status = "failed" if suite.name == self.failing else "passed"
         case = CaseResult(name="test_x", status=status, duration_ms=1, message=None)
         passed = int(status == "passed")
@@ -166,6 +169,15 @@ def test_task_without_reference(task: tuple[TaskSpec, Path, Settings], recorder:
     with pytest.raises(InfraConfigError, match="task_01_grade_stats has no reference solution"):
         ensure_contracts(*task)
     assert recorder.staged == []
+
+
+def test_what_a_killed_recording_leaves_is_removed_at_the_next_start(
+    task: tuple[TaskSpec, Path, Settings], recorder: FakeRecorder, tmp_path: Path
+) -> None:
+    ensure_contracts(*task)
+    assert not any(folder.exists() for folder in recorder.folders)
+    (tmp_path / "left" / recorder.folders[0].name / "submission").mkdir(parents=True)
+    assert cleanup_orphan_run_dirs(tmp_root=tmp_path / "left") == 1
 
 
 def test_reference_that_no_student_could_submit(

@@ -2,7 +2,7 @@
 
 The judge container has the tests and writes the report. The student container has the submission.
 They share nothing but a small in-memory volume, which holds the socket they talk over and the
-files a test exchanges with the submission.
+files a test exchanges with the submission. The report file is all they can change on the host.
 """
 
 from __future__ import annotations
@@ -34,6 +34,7 @@ SHARED_VOLUME_MB = 32
 
 _SHARED_DIR = "/workspace/files"
 _SOCKET = f"{_SHARED_DIR}/.judge"
+_REPORT = "/workspace/report.json"
 
 
 @dataclass(frozen=True, slots=True)
@@ -174,7 +175,7 @@ def _read_report(path: Path) -> dict[str, Any] | None:
             return None
         report = json.loads(path.read_bytes())
     except (OSError, ValueError):
-        return None  # missing, or cut short because the judge was killed while writing it
+        return None  # empty, or cut short because the judge was killed while writing it
     return report if isinstance(report, dict) else None
 
 
@@ -194,15 +195,17 @@ def run_pair(
     """
     tag = uuid.uuid4().hex
     judge, student, volume = (f"pygrader_{part}_{tag}" for part in ("judge", "student", "files"))
-    # mkdtemp leaves run_dir at 0o700: Docker mounts its subdirectories directly, so other host
-    # users can neither read the runtime of a run nor plant a report.
+    # mkdtemp leaves run_dir at 0o700: Docker mounts what is in it directly, so other host users
+    # can neither read the runtime of a run nor plant a report.
     run_dir = Path(tempfile.mkdtemp(prefix=f"{RUN_DIR_PREFIX}{os.getpid()}_"))
     process: subprocess.Popen[bytes] | None = None
     try:
-        runtime_dir, report_dir = run_dir / "runtime", run_dir / "report"
+        runtime_dir, report_file = run_dir / "runtime", run_dir / "report.json"
         _stage_runtime(runtime_dir)
-        report_dir.mkdir()
-        os.chmod(report_dir, 0o777)  # the judge runs as SANDBOX_UID
+        # A file and not a directory: whatever a submission makes the judge create there would
+        # belong to SANDBOX_UID, and nobody here could remove it.
+        report_file.touch()
+        os.chmod(report_file, 0o666)
         error = _create_volume(docker_bin, volume, owner)
         if error is not None:
             return PairResult(error=error)
@@ -223,12 +226,12 @@ def run_pair(
             "budget_s": limits.timeout_s,
             "socket": _SOCKET,
             "files": _SHARED_DIR,
-            "report": "/workspace/report/report.json",
+            "report": _REPORT,
         }
         output = bytearray()
         try:
             process = subprocess.Popen(
-                [docker_bin, "run", "-i", *judge_flags, "-v", f"{report_dir}:/workspace/report:rw"]
+                [docker_bin, "run", "-i", *judge_flags, "-v", f"{report_file}:{_REPORT}:rw"]
                 + [image, "python", "/opt/pygrader/pygrader_judge.py"],
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
@@ -265,7 +268,7 @@ def run_pair(
             process.wait(timeout=CONTAINER_START_GRACE_S + limits.timeout_s + JUDGE_OVERHEAD_S)
         except subprocess.TimeoutExpired:
             timed_out = True
-        report = None if timed_out else _read_report(report_dir / "report.json")
+        report = None if timed_out else _read_report(report_file)
         if report is not None and report.get("state") == "lost":
             # Its process is gone, so the container is stopping; only then is OOMKilled final.
             run_docker(docker_bin, "wait", student, timeout_s=5)

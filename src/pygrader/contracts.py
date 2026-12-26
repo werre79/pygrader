@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING
 
 from pygrader.ingest import InvalidSubmissionError, ingest_submission
 from pygrader.models import TaskSpec, VisibleSuiteResult
+from pygrader.sandbox import RUN_DIR_PREFIX
 from pygrader.sandbox_runtime import RUNTIME_DIR, Contract
 from pygrader.suite_runner import record_contract
 from pygrader.tasks import InfraConfigError
@@ -86,7 +87,7 @@ def _stage_reference(reference_dir: Path, spec: TaskSpec, target: Path) -> None:
 
 
 def _record(spec: TaskSpec, tests_root: Path, settings: Settings, owner: str) -> dict[str, Contract]:
-    staged = Path(tempfile.mkdtemp(prefix="pygrader_reference_"))
+    staged = Path(tempfile.mkdtemp(prefix=f"{RUN_DIR_PREFIX}{os.getpid()}_reference_"))
     try:
         _stage_reference(tests_root / "reference", spec, staged / "submission")
 

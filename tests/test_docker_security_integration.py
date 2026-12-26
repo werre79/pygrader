@@ -7,6 +7,7 @@ import json
 import shutil
 import stat
 import subprocess
+import tempfile
 import time
 import zipfile
 from collections.abc import Iterator
@@ -17,7 +18,8 @@ import pytest
 from pygrader.config import Settings, resolve_ruff_bin
 from pygrader.contracts import ensure_contracts
 from pygrader.grader import SubmissionInput, grade_submission
-from pygrader.models import HiddenSuiteResult, VisibleSuiteResult
+from pygrader.models import HiddenSuiteResult, TaskLimits, VisibleSuiteResult
+from pygrader.suite_runner import run_sandboxed_pytest
 from pygrader.tasks import load_task
 
 pytestmark = pytest.mark.integration
@@ -557,6 +559,44 @@ def summarize_grades(grades):
     )
     assert res.status == ("SANDBOX_ERROR" if "exit" in ending else "FAILED")
     assert res.score == 0.0
+
+
+def test_5f_links_of_a_submission_leave_nothing_on_the_host(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    files = {
+        "suite/test_total.py": """\
+from pathlib import Path
+from solution import total
+
+def test_total(): assert total(Path(__file__).parent / "data" / "numbers.txt") == 6
+""",
+        "suite/data/numbers.txt": "1 2 3",
+        # The judge puts copies of data files into this folder of the shared volume.
+        "submission/solution.py": """\
+import os
+
+os.symlink("/workspace/report", "suite")
+
+def total(path): return 0
+""",
+    }
+    for name, text in files.items():
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text(text, encoding="utf-8")
+    (tmp_path / "host").mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "host"))
+    contract = {"modules": {"solution": False}, "places": ["solution.total"]}
+    result, error = run_sandboxed_pytest(
+        tmp_path / "submission",
+        tmp_path / "suite",
+        TaskLimits(),
+        "pygrader-cs1:latest",
+        contract=contract,
+        include_cases=False,
+    )
+    assert error is None and (result.passed, result.total) == (0, 1)
+    assert list((tmp_path / "host").iterdir()) == []
 
 
 def test_5e_object_that_agrees_with_every_check(integration_settings: Settings) -> None:

@@ -52,7 +52,7 @@ class _Judge:
 class FakeDocker:
     """Scriptable stand-in for ``subprocess.Popen`` and ``subprocess.run`` in the sandbox modules.
 
-    ``report`` is what the judge leaves in its report directory: a dict, raw bytes or ``None``.
+    ``report`` is what the judge writes into its report file: a dict, raw bytes or ``None``.
     ``failing`` names Docker subcommands (``volume create``, ``run``, ...) that return an error.
     """
 
@@ -70,11 +70,12 @@ class FakeDocker:
 
     def popen(self, cmd: list[str], **_kwargs: object) -> _Judge:
         self.commands.append(list(cmd))
-        report_dir = Path(self.mounts(cmd)["/workspace/report"][0])
-        self.run_dir, self.run_dir_mode = report_dir.parent, report_dir.parent.stat().st_mode & 0o777
+        report_file = Path(self.mounts(cmd)["/workspace/report.json"][0])
+        self.run_dir, self.run_dir_mode = report_file.parent, report_file.parent.stat().st_mode & 0o777
+        assert report_file.is_file(), "Docker would create a directory in its place"
+        assert report_file.stat().st_mode & 0o777 == 0o666, "the judge's UID could not write it"
         if self.report is not None:
-            raw = self.report if isinstance(self.report, bytes) else json.dumps(self.report).encode()
-            (report_dir / "report.json").write_bytes(raw)
+            report_file.write_bytes(self.report if isinstance(self.report, bytes) else json.dumps(self.report).encode())
         self.judge = _Judge(self, self.output)
         return self.judge
 

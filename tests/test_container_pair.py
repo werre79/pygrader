@@ -78,7 +78,7 @@ def test_both_containers_are_hardened_and_share_only_one_volume(
     judge_mounts, student_mounts = fake_docker.mounts(judge), fake_docker.mounts(student)
     volume = fake_docker.called("volume", "create")[0][-1]
     assert judge_mounts["/workspace/files"] == student_mounts["/workspace/files"] == (volume, "rw,nocopy")
-    assert judge_mounts.keys() == {"/workspace/files", "/opt/pygrader", "/workspace/report"}
+    assert judge_mounts.keys() == {"/workspace/files", "/opt/pygrader", "/workspace/report.json"}
     assert student_mounts.keys() == {"/workspace/files", "/opt/pygrader", "/workspace/submission"}
     assert student_mounts["/workspace/submission"] == (str(staged_submission), "ro")
     assert judge_mounts["/opt/pygrader"][1] == "ro"
