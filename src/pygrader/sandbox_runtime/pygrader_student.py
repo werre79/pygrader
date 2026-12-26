@@ -130,7 +130,9 @@ class StudentSide(wire.Codec):
         self._lock = threading.RLock()  # the submission may start threads that call back
         self._objects: list[object] = []
         self._ids: dict[int, int] = {}
+        # What the tests have lent, by its number there, and the number of each by its id() here.
         self._from_judge: dict[int, object] = {}
+        self._lent: dict[int, int] = {}
         self._operators: dict[type, list[str]] = {}
         self._imported: set[str] = set()
         self._patched: dict[tuple[str, str], object] = {}
@@ -164,8 +166,8 @@ class StudentSide(wire.Codec):
 
     def encode_other(self, value: Any, depth: int) -> Any:
         cls = type(value)
-        if isinstance(value, JudgeFunction | JudgeIterator | JudgeStream):
-            return {"t": "own", "id": value._ref}
+        if id(value) in self._lent:
+            return {"t": "own", "id": self._lent[id(value)]}
         if isinstance(value, types.ModuleType):
             return {"t": "mod", "n": value.__name__}
         if isinstance(value, type):
@@ -216,14 +218,17 @@ class StudentSide(wire.Codec):
                 return self._dec(data["c"], 0)(*args)
             except Exception:  # noqa: BLE001 - any constructor may refuse; keep the message
                 return RuntimeError(*args)
-        if tag not in ("cb", "gen", "stream"):
+        if tag not in ("cb", "gen", "stream", "object"):
             return super().decode_other(tag, data)
         ref = data["id"]
         if ref not in self._from_judge:  # the same function twice must stay one function here
-            self._from_judge[ref] = (
+            value = (
                 JudgeFunction(self, ref, data["n"], data["d"]) if tag == "cb"
-                else JudgeIterator(self, ref) if tag == "gen" else JudgeStream(self, ref)
+                else JudgeIterator(self, ref) if tag == "gen"
+                else JudgeStream(self, ref) if tag == "stream" else object()
             )  # fmt: skip
+            self._from_judge[ref] = value
+            self._lent[id(value)] = ref
         return self._from_judge[ref]
 
     # ---- exceptions -------------------------------------------------------------------------

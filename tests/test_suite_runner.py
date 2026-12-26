@@ -85,6 +85,7 @@ def test_hidden_suite_shows_only_counts(staged_task: tuple[Path, Path], pair: Fa
         (PairResult(report=ok_report(state="lost", detail="gone"), student=OOM), "OOM_KILLED", "128 MiB"),
         (PairResult(report=ok_report(state="lost", detail="gone"), student=EXITED), "SANDBOX_ERROR", "gone"),
         (PairResult(report=ok_report(state="protocol", detail="bad data")), "SANDBOX_ERROR", "bad data"),
+        (PairResult(report=ok_report(state="broken", detail="broken off")), "SANDBOX_ERROR", "broken off"),
         (PairResult(report=ok_report(state="no_student", detail="nobody")), "INFRA_ERROR", "nobody"),
         (PairResult(report=ok_report(("test_vis.py", "test_other"))), "INFRA_ERROR", "did not find"),
         (PairResult(report=ok_report(("test_new.py", "test_ok"))), "INFRA_ERROR", "did not find"),

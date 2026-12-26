@@ -64,7 +64,7 @@ def _judge_outcome(pair: PairResult, expected: list[TestId], limits: TaskLimits)
         return _Outcome("TIMEOUT", detail)
     if state == "lost" and pair.student.oom_killed:
         return _Outcome("OOM_KILLED", f"Execution exceeded memory limit ({limits.memory_mb} MiB)")
-    if state in ("lost", "protocol"):
+    if state in ("lost", "protocol", "broken"):
         return _Outcome("SANDBOX_ERROR", detail)
     if state != "ok":
         return _Outcome("INFRA_ERROR", detail)

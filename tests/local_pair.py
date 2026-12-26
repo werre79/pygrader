@@ -62,3 +62,45 @@ def outcomes(report: dict[str, Any]) -> dict[str, str]:
 
 def passed(report: dict[str, Any]) -> set[str]:
     return {test["name"] for test in report["tests"] if test["outcome"] == "passed"}
+
+
+def write_files(root: Path, files: dict[str, str] | str, name: str = "solution.py") -> Path:
+    """A folder with these files; one text alone becomes the file ``name``."""
+    for file, text in (files if isinstance(files, dict) else {name: files}).items():
+        (root / file).parent.mkdir(parents=True, exist_ok=True)
+        (root / file).write_text(text, encoding="utf-8")
+    return root
+
+
+def grade_local(root: Path, reference: str, suite: str, programs: dict[str, str]) -> dict[str, dict[str, Any]]:
+    """Record the reference, which must pass, and return the judge's report for every program."""
+    tests = write_files(root / "suite", suite, "test_t.py")
+    trial = run_local(write_files(root / "reference", reference), tests)
+    failed = {test["name"]: test["message"] for test in trial["tests"] if test["outcome"] != "passed"}
+    assert trial["tests"] and (failed, trial["errors"], trial["state"]) == ({}, [], "ok")
+    return {
+        name: run_local(write_files(root / f"program{number}", program), tests, contract=trial["contract"])
+        for number, (name, program) in enumerate(programs.items())
+    }
+
+
+def plain_pytest(submission: Path, suite: Path) -> dict[str, str]:
+    """Outcomes when pytest imports the submission directly, as teachers run it themselves."""
+    run = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-rA", "--tb=no", "-p", "no:cacheprovider", str(suite)],
+        env=os.environ | {"PYTHONPATH": str(submission), "PYTHONDONTWRITEBYTECODE": "1"},
+        cwd=suite,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    words = {"PASSED": "passed", "FAILED": "failed", "ERROR": "error"}
+    verdicts: dict[str, str] = {}
+    for line in run.stdout.splitlines():
+        word, _, rest = line.partition(" ")
+        if word in words and "::" in rest:
+            name = ".".join(rest.partition("[")[0].partition(" - ")[0].split("::")[1:])
+            if verdicts.get(name, "passed") == "passed":
+                verdicts[name] = words[word]
+    assert verdicts, run.stdout
+    return verdicts

@@ -12,7 +12,9 @@ from __future__ import annotations
 
 import importlib.abc
 import importlib.machinery
+import opcode
 import operator
+import sys
 import types
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
@@ -40,8 +42,21 @@ def unexpected(what: str, place: str) -> UnexpectedObjectError:
     return UnexpectedObjectError(f"{place} gives {what}, but in the reference solution it gives plain data")
 
 
+def describe(error: BaseException) -> str:
+    """``ValueError: negative``, the way pytest writes it."""
+    return f"{type(error).__name__}: {error}".removesuffix(": ")
+
+
 def _is_dunder(name: str) -> bool:
     return name[:2] == "__" and name[-2:] == "__"
+
+
+_USES = {opcode.opmap[name] for name in ("LOAD_ATTR", "LOAD_METHOD", "IMPORT_FROM") if name in opcode.opmap}
+
+
+def _is_used(frame: types.FrameType) -> bool:
+    """Whether the code says ``solution.f`` and does not ask ``hasattr(solution, "f")``."""
+    return frame.f_code.co_code[frame.f_lasti] in _USES
 
 
 # ---- functions, classes, iterators --------------------------------------------------------------
@@ -66,7 +81,12 @@ class Remote:
         __tracebackhide__ = True
         if _is_dunder(name) and name not in _FORWARDED_DUNDERS:
             raise AttributeError(name)
-        return self._pg_peer.get(self, name)
+        try:
+            return self._pg_peer.get(self, name)
+        except AttributeError as error:
+            if _is_used(sys._getframe(1)):
+                self._pg_peer.lacks(f".{name}", error)
+            raise
 
     def __repr__(self) -> str:
         if self._pg_path and not isinstance(self, StudentObject):
@@ -122,7 +142,8 @@ class StudentClass(StudentFunction):
         return True
 
     def __mro_entries__(self, _bases: tuple[Any, ...]) -> tuple[type, ...]:
-        raise TypeError("a test cannot define a subclass of the student's class")
+        __tracebackhide__ = True
+        self._pg_peer.refuse("a test cannot define a subclass of the student's class")
 
     def __setattr__(self, name: str, value: object) -> None:
         __tracebackhide__ = True
@@ -306,7 +327,7 @@ class Missing:
 
     def _pg_fail(self, *_args: object, **_kwargs: object) -> Any:
         __tracebackhide__ = True
-        self._pg_peer.foul = str(self._pg_error)
+        self._pg_peer.foul = describe(self._pg_error)
         raise self._pg_error.with_traceback(None)
 
     __call__ = __iter__ = __len__ = __bool__ = __getitem__ = __contains__ = __setattr__ = _pg_fail
@@ -341,7 +362,12 @@ class StudentModule(types.ModuleType):
         peer = self.__dict__.get("_pg_peer")
         if peer is None or (_is_dunder(name) and name != "__all__"):
             raise AttributeError(name)
-        return peer.module_attribute(self, name)
+        try:
+            return peer.module_attribute(self, name)
+        except AttributeError as error:
+            if _is_used(sys._getframe(1)):
+                peer.lacks(f"{self.__name__}.{name}", error)
+            raise
 
     def __setattr__(self, name: str, value: object) -> None:
         __tracebackhide__ = True

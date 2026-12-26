@@ -53,8 +53,8 @@ class DeadlineError(Exception):
     """The peer did not answer in time."""
 
 
-class NotPlainError(TypeError):
-    """A value cannot cross the boundary as plain data."""
+class NotPlainError(Exception):
+    """A value cannot cross the boundary. It is not the submission that refuses it."""
 
 
 def _arm(sock: socket.socket, deadline: float | None) -> None:
@@ -256,7 +256,7 @@ class Codec:
         return self.enc_base(value, depth)
 
     def decode_other(self, tag: str, data: dict[str, Any]) -> Any:
-        raise ProtocolError(f"unknown value tag {tag!r}")
+        raise ProtocolError("unknown value tag")
 
     def namedtuple(self, name: str, fields: tuple[str, ...], values: list[Any]) -> Any:
         return namedtuple_class(name, fields)._make(values)  # type: ignore[attr-defined]

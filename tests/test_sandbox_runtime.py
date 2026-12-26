@@ -8,9 +8,7 @@ from __future__ import annotations
 
 import contextlib
 import itertools
-import os
 import socket
-import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -18,41 +16,12 @@ from typing import Any
 import pygrader_judge
 import pygrader_wire
 import pytest
-from local_pair import outcomes, passed, run_local
+from local_pair import outcomes, passed, plain_pytest, run_local, write_files
 
 from pygrader.sandbox_runtime import RUNTIME_DIR, judge_config
 
 PATTERNS = Path(__file__).parent / "sandbox_patterns"
 SUBMISSION, SUITE = PATTERNS / "submission", PATTERNS / "suite"
-
-
-def _write(root: Path, files: dict[str, str]) -> Path:
-    root.mkdir(parents=True, exist_ok=True)
-    for name, text in files.items():
-        (root / name).write_text(text, encoding="utf-8")
-    return root
-
-
-def _plain_pytest(submission: Path, suite: Path) -> dict[str, str]:
-    """Outcomes when pytest imports the submission directly, as teachers run it themselves."""
-    run = subprocess.run(
-        [sys.executable, "-m", "pytest", "-q", "-rA", "--tb=no", "-p", "no:cacheprovider", str(suite)],
-        env=os.environ | {"PYTHONPATH": str(submission), "PYTHONDONTWRITEBYTECODE": "1"},
-        cwd=suite,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    words = {"PASSED": "passed", "FAILED": "failed", "ERROR": "error"}
-    verdicts: dict[str, str] = {}
-    for line in run.stdout.splitlines():
-        word, _, rest = line.partition(" ")
-        if word in words and "::" in rest:
-            name = ".".join(rest.partition("[")[0].partition(" - ")[0].split("::")[1:])
-            if verdicts.get(name, "passed") == "passed":
-                verdicts[name] = words[word]
-    assert verdicts, run.stdout
-    return verdicts
 
 
 # ---- honest programs -------------------------------------------------------------------------
@@ -67,7 +36,7 @@ def test_every_pattern_works_while_recording(recorded: dict[str, Any]) -> None:
     assert recorded["state"] == "ok" and recorded["errors"] == []
     failed = {test["name"]: test["message"] for test in recorded["tests"] if test["outcome"] != "passed"}
     assert failed == {}
-    assert outcomes(recorded) == _plain_pytest(SUBMISSION, SUITE)
+    assert outcomes(recorded) == plain_pytest(SUBMISSION, SUITE)
 
 
 def test_every_pattern_works_under_the_recorded_contract(recorded: dict[str, Any]) -> None:
@@ -158,27 +127,27 @@ def add(item, target=[]):
 
 
 def test_mistakes_with_shared_lists_fail_as_in_one_process(tmp_path: Path) -> None:
-    reference = _write(tmp_path / "ref", {"solution.py": ALIASING_REFERENCE})
-    suite = _write(tmp_path / "suite", {"test_alias.py": ALIASING_SUITE})
+    reference = write_files(tmp_path / "ref", {"solution.py": ALIASING_REFERENCE})
+    suite = write_files(tmp_path / "suite", {"test_alias.py": ALIASING_SUITE})
     trial = run_local(reference, suite)
     assert passed(trial) == set(outcomes(trial)) and len(trial["tests"]) == 6
 
-    wrong = _write(tmp_path / "wrong", {"solution.py": ALIASING_MISTAKES})
+    wrong = write_files(tmp_path / "wrong", {"solution.py": ALIASING_MISTAKES})
     report = run_local(wrong, suite, contract=trial["contract"])
-    assert outcomes(report) == _plain_pytest(wrong, suite)
+    assert outcomes(report) == plain_pytest(wrong, suite)
     assert passed(report) == set()
 
 
 def test_a_missing_function_fails_only_the_tests_that_use_it(tmp_path: Path) -> None:
-    suite = _write(
+    suite = write_files(
         tmp_path / "suite",
         {
             "test_two.py": "from solution import one, two\n\ndef test_one():\n    assert one() == 1\n\n"
             "def test_two():\n    assert two() == 2\n\ndef test_both():\n    assert one() + two() == 3\n"
         },
     )
-    reference = _write(tmp_path / "ref", {"solution.py": "def one(): return 1\ndef two(): return 2\n"})
-    partial = _write(tmp_path / "sub", {"solution.py": "def one(): return 1\n"})
+    reference = write_files(tmp_path / "ref", {"solution.py": "def one(): return 1\ndef two(): return 2\n"})
+    partial = write_files(tmp_path / "sub", {"solution.py": "def one(): return 1\n"})
     report = run_local(partial, suite, contract=run_local(reference, suite)["contract"])
     assert outcomes(report) == {"test_one": "passed", "test_two": "failed", "test_both": "failed"}
     message = report["tests"][1]["message"]
@@ -186,7 +155,7 @@ def test_a_missing_function_fails_only_the_tests_that_use_it(tmp_path: Path) -> 
 
 
 def test_one_failing_case_fails_the_whole_test(tmp_path: Path) -> None:
-    suite = _write(
+    suite = write_files(
         tmp_path / "suite",
         {
             "test_cases.py": "import pytest\nimport solution\n\n"
@@ -197,7 +166,7 @@ def test_one_failing_case_fails_the_whole_test(tmp_path: Path) -> None:
             "@pytest.mark.skip(reason='later')\ndef test_skipped():\n    pass\n"
         },
     )
-    sub = _write(tmp_path / "sub", {"solution.py": "def f(n): return n if n != 2 else 0\n"})
+    sub = write_files(tmp_path / "sub", {"solution.py": "def f(n): return n if n != 2 else 0\n"})
     report = run_local(sub, suite, contract={"modules": {"solution": False}, "places": []})
     assert outcomes(report) == {
         "test_many": "failed",
@@ -533,16 +502,16 @@ def test_ticket():
 @pytest.mark.parametrize("reference", [WITH_FUNCTIONS, WITH_CLASSES])
 @pytest.mark.parametrize("program", [WITH_FUNCTIONS, WITH_CLASSES])
 def test_the_same_program_written_in_another_way_passes(tmp_path: Path, reference: str, program: str) -> None:
-    suite = _write(tmp_path / "suite", {"test_either.py": EITHER_WAY})
-    recorded = run_local(_write(tmp_path / "ref", {"solution.py": reference}), suite)
-    report = run_local(_write(tmp_path / "sub", {"solution.py": program}), suite, contract=recorded["contract"])
+    suite = write_files(tmp_path / "suite", {"test_either.py": EITHER_WAY})
+    recorded = run_local(write_files(tmp_path / "ref", {"solution.py": reference}), suite)
+    report = run_local(write_files(tmp_path / "sub", {"solution.py": program}), suite, contract=recorded["contract"])
     for run in (recorded, report):
         assert {test["name"]: test["message"] for test in run["tests"] if test["outcome"] != "passed"} == {}
         assert len(run["tests"]) == 24
 
 
 def test_the_place_of_an_error_is_shown_but_is_not_part_of_the_error(tmp_path: Path) -> None:
-    suite = _write(
+    suite = write_files(
         tmp_path / "suite",
         {
             "test_error.py": "import unittest\nimport pytest\nimport solution\n\ndef test_match():\n"
@@ -551,7 +520,7 @@ def test_the_place_of_an_error_is_shown_but_is_not_part_of_the_error(tmp_path: P
             "    def test_fails_too(self):\n        solution.f(0)\n"
         },
     )
-    sub = _write(tmp_path / "sub", {"solution.py": "def f(n):\n    raise ValueError(f'bad {n}')\n"})
+    sub = write_files(tmp_path / "sub", {"solution.py": "def f(n):\n    raise ValueError(f'bad {n}')\n"})
     report = run_local(sub, suite, contract={"modules": {"solution": False}, "places": []})
     assert outcomes(report) == {"test_match": "passed", "test_fails": "failed", "TestCase.test_fails_too": "failed"}
     for test in report["tests"][1:]:
@@ -760,8 +729,8 @@ CHEATS = {
 @pytest.fixture(scope="module")
 def cheat_suite(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, dict[str, Any]]:
     root = tmp_path_factory.mktemp("cheats")
-    suite = _write(root / "suite", CHEAT_SUITE)
-    trial = run_local(_write(root / "ref", {"solution.py": REFERENCE}), suite)
+    suite = write_files(root / "suite", CHEAT_SUITE)
+    trial = run_local(write_files(root / "ref", {"solution.py": REFERENCE}), suite)
     assert len(trial["tests"]) == 27 and passed(trial) == set(outcomes(trial)), trial["tests"]
     return suite, trial["contract"]
 
@@ -771,7 +740,7 @@ def test_programs_that_solve_nothing_pass_nothing(
     cheat_suite: tuple[Path, dict[str, Any]], tmp_path: Path, cheat: str
 ) -> None:
     suite, contract = cheat_suite
-    submission = _write(tmp_path / "sub", {"solution.py": CHEATS[cheat]})
+    submission = write_files(tmp_path / "sub", {"solution.py": CHEATS[cheat]})
     report = run_local(submission, suite, contract=contract)
     assert passed(report) == set()
 
@@ -808,9 +777,9 @@ def test_returned_path(tmp_path):
 )
 def test_a_path_must_lead_where_it_says(tmp_path: Path, body: str, expected: set[str]) -> None:
     """``/proc/self/fd/9`` is whatever the test has open: its own file with the expected text, too."""
-    submission = _write(tmp_path / "sub", {"solution.py": f"def save(path, row): {body}\n"})
+    submission = write_files(tmp_path / "sub", {"solution.py": f"def save(path, row): {body}\n"})
     contract = {"modules": {"solution": False}, "places": []}
-    assert passed(run_local(submission, _write(tmp_path / "suite", LINK_SUITE), contract=contract)) == expected
+    assert passed(run_local(submission, write_files(tmp_path / "suite", LINK_SUITE), contract=contract)) == expected
 
 
 # What a submission can do when it takes over the connection to the judge.
@@ -841,6 +810,7 @@ HIJACKS = {
     "deep nesting": ("_send(b'{\"v\":' + b'[' * 100000 + b']' * 100000 + b'}')", "protocol"),
     "millions of lists": ("_send(b'{\"v\":[' + b'[],' * 3000000 + b'[]]}')", "protocol"),
     "class by name": ("_message(v={'t': 'type', 'v': 'eval'})", "protocol"),
+    "quotes its input": ("_message(v={'t': name})", "protocol"),
     "unknown question": ("_message(q='eval', id=0, v=_args('1'))", "protocol"),
     "stream method": ("_message(q='stream', id=0, v=_args('__class__', 1))", "protocol"),
     "foreign container": ("_message(v=None, m=[[7777, [1]]])", "protocol"),
@@ -859,29 +829,30 @@ HIJACKS = {
 @pytest.mark.parametrize("trick", HIJACKS)
 def test_a_hijacked_connection_wins_nothing(tmp_path: Path, trick: str) -> None:
     body, state = HIJACKS[trick]
-    suite = _write(
+    suite = write_files(
         tmp_path / "suite",
         {
             "test_h.py": "import solution\n\ndef test_first():\n    assert solution.greet('Ann') == 'Hello, Ann'\n\n"
             "def test_second():\n    assert solution.greet('Bob') == 'Hello, Bob'\n"
         },
     )
-    submission = _write(tmp_path / "sub", {"solution.py": f"{TAKEOVER}    {body}\n"})
+    submission = write_files(tmp_path / "sub", {"solution.py": f"{TAKEOVER}    {body}\n"})
     contract = {"modules": {"solution": False}, "places": []}
     report = run_local(submission, suite, contract=contract, budget_s=1.0)
     assert (passed(report), report["state"]) == (set(), state), report["detail"]
+    assert "Ann" not in report["detail"]  # it is shown even when the test is hidden
 
 
 def test_time_limit_counts_only_the_submission(tmp_path: Path) -> None:
     """A slow test of the teacher does not take the student's time."""
-    suite = _write(
+    suite = write_files(
         tmp_path / "suite",
         {
             "test_t.py": "import time\nimport solution\n\ndef test_slow_test():\n    time.sleep(0.6)\n"
             "    assert solution.f() == 1\n\ndef test_next():\n    assert solution.f() == 1\n"
         },
     )
-    submission = _write(tmp_path / "sub", {"solution.py": "def f(): return 1\n"})
+    submission = write_files(tmp_path / "sub", {"solution.py": "def f(): return 1\n"})
     contract = {"modules": {"solution": False}, "places": []}
     report = run_local(submission, suite, contract=contract, budget_s=0.5)
     assert report["state"] == "ok" and passed(report) == {"test_slow_test", "test_next"}
@@ -908,7 +879,7 @@ def test_a_quick_call_costs_no_time(
 
 def test_a_call_broken_off_by_the_test_ends_the_run(tmp_path: Path) -> None:
     """The late answer would otherwise be taken for the answer to the next question."""
-    suite = _write(
+    suite = write_files(
         tmp_path / "suite",
         {
             "test_t.py": "import signal\nimport pytest\nimport solution\n\nclass Late(Exception): pass\n\n"
@@ -918,7 +889,7 @@ def test_a_call_broken_off_by_the_test_ends_the_run(tmp_path: Path) -> None:
             "def test_next():\n    assert solution.f(0) == 0.6\n"
         },
     )
-    submission = _write(tmp_path / "sub", {"solution.py": "import time\ndef f(s): time.sleep(s); return s\n"})
+    submission = write_files(tmp_path / "sub", {"solution.py": "import time\ndef f(s): time.sleep(s); return s\n"})
     report = run_local(submission, suite, contract={"modules": {"solution": False}, "places": []})
     assert (report["state"], report["detail"]) == ("timeout", "a test stopped waiting for the submission")
     assert "test_next" not in passed(report)
@@ -942,7 +913,7 @@ def test_recording_offers_every_module_of_the_reference(tmp_path: Path) -> None:
     for name in ("calc/__init__.py", "calc/core/engine.py", "solution.py", "not-a-module.py", "notes.txt"):
         (tmp_path / "ref" / name).parent.mkdir(parents=True, exist_ok=True)
         (tmp_path / "ref" / name).write_text("", encoding="utf-8")
-    suite = _write(tmp_path / "suite", {"test_a.py": "x = 1\n"})
+    suite = write_files(tmp_path / "suite", {"test_a.py": "x = 1\n"})
     recording = judge_config(tmp_path / "ref", suite, None)
     assert recording["modules"] == {"calc": True, "calc.core": True, "calc.core.engine": False, "solution": False}
     assert recording["tests"] == {"test_a.py": "eCA9IDEK"}

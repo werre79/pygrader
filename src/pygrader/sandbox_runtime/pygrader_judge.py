@@ -10,6 +10,7 @@ from __future__ import annotations
 import ast
 import base64
 import builtins
+import collections
 import contextlib
 import errno
 import functools
@@ -28,7 +29,7 @@ import types
 import weakref
 from collections.abc import Iterable
 from pathlib import Path, PosixPath
-from typing import Any
+from typing import Any, NoReturn
 
 import pygrader_wire as wire
 from pygrader_proxies import (
@@ -43,6 +44,7 @@ from pygrader_proxies import (
     StudentModule,
     StudentObject,
     Unexpected,
+    describe,
     error_class,
     items_of,
     object_class,
@@ -139,7 +141,8 @@ class StudentPeer(wire.Codec):
         self.modules = modules if contract is None else contract["modules"]
         self.imported = imported_names(tests_dir)
         self.recorded: dict[str, Any] = {"modules": {}, "places": set()}
-        self.state, self.detail = "ok", ""
+        # ``reason`` is for whoever repairs the judge: never shown, it may quote a hidden test.
+        self.state, self.detail, self.reason = "ok", "", ""
         self.collecting = True
         self.calls = 0
         self._dropped: list[int] = []
@@ -171,7 +174,11 @@ class StudentPeer(wire.Codec):
         if self._dropped:
             header["d"] = self._dropped
         self._places = ("argument",)
-        raw = super().message(value, **header)
+        try:
+            raw = super().message(value, **header)
+        except wire.NotPlainError as exc:
+            self.foul = str(exc)  # ``pytest.raises(Exception)`` must not take it for a refusal
+            raise
         self._dropped = []
         return raw
 
@@ -260,6 +267,8 @@ class StudentPeer(wire.Codec):
             return {**self._export("cb", value), "n": name if isinstance(name, str) else "function", "d": doc}
         if hasattr(type(value), "__next__"):
             return self._export("gen", value)
+        if type(value) is object:
+            return self._export("object", value)
         raise wire.NotPlainError(f"a test cannot pass an object of type {type(value).__name__} to the submission")
 
     def _export(self, tag: str, value: Any) -> dict[str, Any]:
@@ -275,6 +284,20 @@ class StudentPeer(wire.Codec):
         if self._record:
             self.recorded["places"].update(places)
         return self._record or not self._contract.isdisjoint(places)
+
+    def lacks(self, what: str, error: BaseException) -> None:
+        """The submission has no ``what``: a test that uses it cannot pass, whatever error it expects.
+
+        ``pytest.raises(ValueError)`` must not take a module that fails to import for a refusal.
+        """
+        if not self._reference_has(f"no {what}"):
+            self.foul = describe(error)
+
+    def refuse(self, text: str) -> NoReturn:
+        """A test asks for something that does not work here: it fails with the reference as well."""
+        __tracebackhide__ = True
+        self.foul = text
+        raise wire.NotPlainError(text)
 
     def decode_other(self, tag: str, data: dict[str, Any]) -> Any:
         """Something that is not plain data: it is trusted only where the reference has one too."""
@@ -352,7 +375,7 @@ class StudentPeer(wire.Codec):
         if known is not None:
             return known
         cls = getattr(sys.modules.get(module), name, None) if _is_stdlib(module) else None
-        if not (isinstance(cls, type) and issubclass(cls, Exception)) or _is_skip(cls):
+        if not (isinstance(cls, type) and issubclass(cls, Exception)) or _steers_the_run(module, name):
             bases = tuple(self._exception_class(base, depth + 1) for base in desc["b"][:8]) or (Exception,)
             cls = error_class(self, ref, str(module), _safe_name(name, "StudentError"), bases)
         self._exception_classes[ref] = cls
@@ -364,8 +387,8 @@ class StudentPeer(wire.Codec):
             return self._errors[own].with_traceback(None)  # the test's own error came back
         text = str(info["s"])
         cls = self._exception_class(info["c"], 0)
-        if not issubclass(cls, Exception | SystemExit):
-            return RuntimeError(f"{cls.__name__}: {text}")
+        if not issubclass(cls, Exception | SystemExit) or issubclass(cls, KeyboardInterrupt | GeneratorExit):
+            return RuntimeError(f"{cls.__name__}: {text}")  # it would stop pytest itself
         plain = {str(name): wire.Codec().unpack({"v": value}) for name, value in info["d"].items()}
         # Not ``cls(...)``: the constructor of the submission's class has already run over there.
         base, args = wire.nearest_builtin(cls), plain.pop("", (text,))
@@ -375,7 +398,7 @@ class StudentPeer(wire.Codec):
         except (TypeError, ValueError):
             return RuntimeError(f"{cls.__name__}: {text}")
         for name, value in plain.items():
-            if name.isidentifier() and not name.startswith("_"):
+            if name.isidentifier() and not name.startswith("_") and not hasattr(BaseException, name):
                 try:
                     setattr(exc, name, value)
                 except (AttributeError, TypeError, ValueError):
@@ -473,14 +496,15 @@ class StudentPeer(wire.Codec):
         __tracebackhide__ = True
         name = module.__name__
         module.__dict__["_pg_peer"] = self
-        module.__dict__.pop("_pg_error", None)
         try:
             module.__dict__["_pg_id"] = self._request("import", name, n=name)
+            module.__dict__.pop("_pg_error", None)
         except StudentGoneError:
             raise
         except (Exception, SystemExit) as exc:  # noqa: BLE001 - any error the student's module raised
             error = exc if isinstance(exc, Exception) else ImportError(f"{name} called sys.exit() on import")
             if not self.collecting:
+                self.lacks(name, error)
                 raise error from None
             # Keep collecting, so the report lists every test as failed instead of losing the file.
             module.__dict__["_pg_error"] = error
@@ -498,6 +522,7 @@ class StudentPeer(wire.Codec):
         if error is not None:
             if wanted:
                 return Missing(self, error)
+            self.lacks(module.__name__, error)
             raise error.with_traceback(None)
         try:
             value = self.get(module, name)
@@ -546,7 +571,8 @@ class StudentPeer(wire.Codec):
             except wire.PeerClosedError:
                 self._lose("lost", "the submission's process ended before the tests did")
             except wire.ProtocolError as exc:
-                self._lose("protocol", f"the submission's process sent invalid data ({exc})")
+                self.reason = str(exc)
+                self._lose("protocol", "the submission's process sent invalid data")
             except BaseException:
                 if self.state == "ok":
                     # A signal handler of the test broke off the wait. The late answer would be taken
@@ -626,9 +652,9 @@ def _is_stdlib(module: object) -> bool:
     return isinstance(module, str) and module.partition(".")[0] in sys.stdlib_module_names
 
 
-def _is_skip(cls: type) -> bool:
-    case = sys.modules.get("unittest.case")
-    return case is not None and issubclass(cls, case.SkipTest)
+def _steers_the_run(module: str, name: str) -> bool:
+    """Exceptions that tell unittest or pytest to skip a test, or to end it as if all were well."""
+    return name.startswith("_") or module.partition(".")[0] in ("unittest", "doctest", "bdb")
 
 
 def _safe_name(name: object, default: str) -> str:
@@ -645,6 +671,7 @@ class JudgePlugin:
         self.peer = peer
         self.tests: dict[str, dict[str, Any]] = {}
         self.errors: list[dict[str, str]] = []
+        self._unfinished: collections.Counter[str] = collections.Counter()
         self._tests_dir = tests_dir
         self._files = files
         self._session: Any = None
@@ -653,7 +680,8 @@ class JudgePlugin:
         self._session = session
         tempfile.tempdir = self._files  # ``tempfile`` in a test: a file the submission can open
 
-    def pytest_collection_finish(self) -> None:
+    def pytest_collection_finish(self, session: Any) -> None:
+        self._unfinished.update(_test_name(item.nodeid) for item in session.items)
         for module in sorted({module for module, _name in self.peer.imported}):
             # A test may import a helper module only while it runs, when its file is gone.
             if (self._tests_dir / f"{module.replace('.', '/')}.py").is_file():
@@ -676,7 +704,7 @@ class JudgePlugin:
         # Runs just before pytest writes the report. A test that reads the error must not see this.
         place = call.excinfo and vars(call.excinfo.value).pop("_pg_place", None)
         if place:
-            call.excinfo.value.add_note(place)
+            BaseException.add_note(call.excinfo.value, place)
 
     def pytest_runtest_logreport(self, report: Any) -> None:
         if self.peer.state != "ok":
@@ -685,7 +713,8 @@ class JudgePlugin:
             # ``pytest.raises(Exception)`` must not take a missing function for a refusal.
             report.outcome, report.longrepr = "failed", self.peer.foul
         case = report.nodeid
-        name = case.partition("[")[0]
+        name = _test_name(case)
+        self._unfinished[name] -= report.when == "teardown"
         entry = self.tests.setdefault(name, {"outcome": "passed", "ms": 0.0, "message": None})
         entry["ms"] += report.duration * 1000
         if report.passed or entry["outcome"] in ("failed", "error"):
@@ -700,9 +729,13 @@ class JudgePlugin:
 
     def report(self) -> dict[str, Any]:
         peer = self.peer
+        for name, entry in self.tests.items():
+            if entry["outcome"] == "passed" and self._unfinished[name]:
+                entry.update(outcome="error", message="The test did not finish")
         return {
             "state": peer.state,
             "detail": peer.detail,
+            "reason": peer.reason,
             "tests": [
                 {"file": nodeid.partition("::")[0], "name": ".".join(nodeid.split("::")[1:]), **entry}
                 for nodeid, entry in self.tests.items()
@@ -712,6 +745,11 @@ class JudgePlugin:
             "student_ms": peer.student_ms,
             "calls": peer.calls,
         }
+
+
+def _test_name(case: str) -> str:
+    """``test_a.py::test_b`` of ``test_a.py::test_b[1-2]``."""
+    return case.partition("[")[0]
 
 
 def imported_names(tests_dir: Path) -> set[tuple[str, str]]:
@@ -781,7 +819,10 @@ def main() -> None:
         ],
         plugins=[plugin],
     )
-    _write_report(config["report"], {**plugin.report(), "exit_code": int(exit_code)})
+    finished = (pytest.ExitCode.OK, pytest.ExitCode.TESTS_FAILED, pytest.ExitCode.NO_TESTS_COLLECTED)
+    if PEER.state == "ok" and exit_code not in finished:
+        PEER.state, PEER.detail = "broken", "the test run was broken off before its end"
+    _write_report(config["report"], plugin.report())
 
 
 def _write_report(path: str, report: dict[str, Any]) -> None:

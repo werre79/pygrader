@@ -1,0 +1,212 @@
+"""What counts as a passed test: it ran to its end, and the submission itself did what it checks."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+from local_pair import (
+    grade_local,
+    outcomes,
+    passed,
+    plain_pytest,
+    run_local,
+    write_files,
+)
+
+REFERENCE = """
+class Overdraft(Exception): pass
+LIMITS = [0, 120]
+def double(x): return 2 * x
+def check_age(n):
+    if n < 0: raise ValueError("negative")
+    return n
+def total(items):
+    if not all(isinstance(item, int) for item in items): raise TypeError("numbers only")
+    return sum(items)
+class Account:
+    def __init__(self): self.balance = 0
+    def withdraw(self, amount):
+        if amount > self.balance: raise Overdraft(amount)
+"""
+
+# ---- a test that is cut off --------------------------------------------------------------------
+
+RUNS = """
+import unittest
+
+import pytest
+import solution
+
+@pytest.mark.parametrize("n", [1, 2, 3])
+def test_many(n): assert solution.double(n) == 2 * n
+def test_one(): assert solution.double(21) == 42
+
+class TestDouble(unittest.TestCase):
+    def test_equal(self): self.assertEqual(solution.double(4), 8)
+    def test_parts(self):
+        for n in (5, 6):
+            with self.subTest(n=n):
+                self.assertEqual(solution.double(n), 2 * n)
+"""
+# Exceptions that mean something to pytest or unittest: "stop here", "skip this", "all is well".
+CONTROL = {
+    "attribute in place of a method": "e = ValueError(); e.add_note = 5; raise e",
+    "also KeyboardInterrupt": "raise type('Stop', (KeyboardInterrupt, ValueError), {})",
+    "also GeneratorExit": "raise type('Stop', (GeneratorExit, ValueError), {})",
+    "KeyboardInterrupt": "raise KeyboardInterrupt",
+    "SystemExit": "raise SystemExit(0)",
+    "unittest stops": "import unittest.case as u; raise u._ShouldStop",
+    "derived from it": "import unittest.case as u; raise type('Mine', (u._ShouldStop,), {})",
+    "unittest succeeds": "import unittest.case as u; raise u._UnexpectedSuccess",
+    "unittest skips": "import unittest; raise unittest.SkipTest('x')",
+    "the debugger quits": "import bdb; raise bdb.BdbQuit",
+}
+
+
+def test_no_exception_ends_a_test_as_passed(tmp_path: Path) -> None:
+    """And none stops pytest: the next test runs as if nothing happened."""
+    programs = {name: f"def double(x):\n    if x == 21: return 42\n    {body}\n" for name, body in CONTROL.items()}
+    for name, report in grade_local(tmp_path, REFERENCE, RUNS, programs).items():
+        assert (name, passed(report), report["state"]) == (name, {"test_one"}, "ok")
+        assert len(report["tests"]) == 4, name
+
+
+def test_a_run_that_pytest_breaks_off_gives_nothing(tmp_path: Path) -> None:
+    suite = """
+import pytest
+
+def test_before(): pass
+@pytest.mark.parametrize("n", [1, 2, 3])
+def test_cut_off(n):
+    if n == 2: pytest.exit("enough")
+def test_after(): pass
+"""
+    submission = write_files(tmp_path / "sub", REFERENCE)
+    report = run_local(submission, write_files(tmp_path / "suite", suite, "test_t.py"))
+    assert (report["state"], report["detail"]) == ("broken", "the test run was broken off before its end")
+    assert outcomes(report) == {"test_before": "passed", "test_cut_off": "error"}
+    assert report["tests"][1]["message"] == "The test did not finish"
+
+
+# ---- a refusal must come from the submission ----------------------------------------------------
+
+REFUSALS = """
+import importlib
+
+import pytest
+import solution
+
+def test_value(): assert solution.check_age(5) == 5
+def test_refuses():
+    with pytest.raises(ValueError): solution.check_age(-1)
+def test_refuses_somehow():
+    with pytest.raises(Exception): solution.check_age(-1)
+def test_imports_inside():
+    with pytest.raises(Exception):
+        from solution import check_age
+        check_age(-1)
+def test_module_inside():
+    with pytest.raises(ValueError):
+        importlib.reload(solution).check_age(-1)
+def test_method_refuses():
+    with pytest.raises(Exception): solution.Account().withdraw(5)
+def test_constant():
+    with pytest.raises(Exception): solution.LIMITS[5]
+"""
+
+
+@pytest.mark.parametrize(
+    ("program", "reason"),
+    [
+        ("raise ValueError", "ValueError"),
+        ("raise ValueError('no config')", "ValueError: no config"),
+        ("x = 1", "AttributeError: module 'solution' has no attribute 'check_age'"),
+    ],
+)
+def test_what_the_submission_lacks_is_not_a_refusal(tmp_path: Path, program: str, reason: str) -> None:
+    report = grade_local(tmp_path, REFERENCE, REFUSALS, {"it": program + "\n"})["it"]
+    assert passed(report) == set() and report["state"] == "ok"
+    messages = {test["name"]: test["message"] for test in report["tests"]}
+    assert messages["test_refuses_somehow"] == reason
+
+
+def test_a_missing_method_is_not_a_refusal(tmp_path: Path) -> None:
+    program = REFERENCE.partition("    def withdraw")[0]
+    report = grade_local(tmp_path, REFERENCE, REFUSALS, {"no method": program})["no method"]
+    assert set(outcomes(report)) - passed(report) == {"test_method_refuses"}
+
+
+QUESTIONS = """
+import pytest
+import solution
+
+def test_if_it_is_there():
+    assert not hasattr(solution, "LIMITS") or solution.LIMITS[1] == 120
+    assert getattr(solution, "LIMITS", None) in (None, [0, 120])
+def test_not_there():
+    assert not hasattr(solution, "triple")
+    with pytest.raises(AttributeError): solution.triple
+def test_object():
+    assert not hasattr(solution.Account(), "owner")
+    with pytest.raises(AttributeError): solution.Account().owner
+def test_must_be_there(): assert hasattr(solution, "LIMITS")
+"""
+
+
+def test_a_test_may_ask_whether_a_name_is_there(tmp_path: Path) -> None:
+    program = REFERENCE.replace("LIMITS", "LIMIT_LIST")
+    report = grade_local(tmp_path, REFERENCE, QUESTIONS, {"other name": program})["other name"]
+    assert passed(report) == {"test_if_it_is_there", "test_not_there", "test_object"}
+    assert outcomes(report) == plain_pytest(tmp_path / "program0", tmp_path / "suite")
+
+
+CANNOT_PASS = """
+import pytest
+import solution
+
+class Thing: pass
+
+def test_own_object():
+    with pytest.raises(TypeError): solution.total([1, Thing()])
+def test_own_object_somehow():
+    with pytest.raises(Exception): solution.total([1, Thing()])
+def test_subclass():
+    with pytest.raises(TypeError):
+        class Bad(solution.Account): pass
+def test_too_deep():
+    deep = []
+    for _ in range(100): deep = [deep]
+    with pytest.raises(Exception): solution.total(deep)
+"""
+
+
+def test_what_a_test_cannot_pass_is_not_a_refusal_either(tmp_path: Path) -> None:
+    """The reference fails such a test, so the teacher learns about it before anyone is graded."""
+    submission = write_files(tmp_path / "sub", REFERENCE)
+    report = run_local(submission, write_files(tmp_path / "suite", CANNOT_PASS, "test_t.py"))
+    assert set(outcomes(report).values()) == {"failed"}
+    messages = {test["name"]: test["message"] for test in report["tests"]}
+    thing = "a test cannot pass an object of type Thing to the submission"
+    assert messages["test_own_object_somehow"] == thing and thing in messages["test_own_object"]
+    assert "cannot define a subclass of the student's class" in messages["test_subclass"]
+    assert messages["test_too_deep"] == "value is nested too deeply"
+
+
+def test_a_plain_object_can_be_passed(tmp_path: Path) -> None:
+    suite = """
+import pytest
+import solution
+
+def test_refuses():
+    with pytest.raises(TypeError): solution.total([1, object()])
+def test_marker():
+    nothing = object()
+    assert solution.first([], nothing) is nothing and solution.first([5], nothing) == 5
+"""
+    reference = REFERENCE + "def first(items, default): return items[0] if items else default\n"
+    adds = reference.replace("    if not all(isinstance(item, int) for item in items): raise", "    if 0: raise")
+    never = reference.replace("def total(items):", "def total(items): return 1\ndef other(items):")
+    reports = grade_local(tmp_path, reference, suite, {"adds": adds, "never refuses": never})
+    assert passed(reports["adds"]) == {"test_refuses", "test_marker"}
+    assert passed(reports["never refuses"]) == {"test_marker"}
