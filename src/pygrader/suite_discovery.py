@@ -54,9 +54,15 @@ def _is_allowed_test_class_base(base: ast.expr) -> bool:
     return _base_name(base) in ("object", "TestCase")
 
 
+def _is_fixture(decorator: ast.expr) -> bool:
+    return _base_name(decorator.func if isinstance(decorator, ast.Call) else decorator) == "fixture"
+
+
 def _is_test_function(node: ast.stmt) -> TypeGuard[ast.FunctionDef | ast.AsyncFunctionDef]:
-    return isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith(
-        _TEST_FUNCTION_PREFIX
+    return (
+        isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and node.name.startswith(_TEST_FUNCTION_PREFIX)
+        and not any(map(_is_fixture, node.decorator_list))  # ``@pytest.fixture def test_data()``
     )
 
 

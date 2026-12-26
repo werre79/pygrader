@@ -224,10 +224,10 @@ class StudentSide(wire.Codec):
         operators = self._operators.get(cls)
         if operators is None:
             members: dict[str, Any] = {}
-            for base in reversed(cls.__mro__):  # getattr() would also find methods of ``type``
+            for base in reversed(cls.__mro__[:-1]):  # getattr() would also find methods of ``type``
                 members.update(vars(base))
-            operators = [n for n in wire.OPERATORS if members.get(f"__{n}__") is not None]
-            self._operators[cls] = operators
+            names = (*wire.OPERATORS, *wire.FROM_OBJECT)
+            operators = self._operators[cls] = [n for n in names if members.get(f"__{n}__") is not None]
         with contextlib.suppress(Exception):  # it has none, or the student's ``__hash__`` fails
             extra["h"] = hash(value)
         return self._ref(value, "obj", s=operators, p=wire.nearest_builtin(cls).__name__, **extra)
@@ -236,6 +236,8 @@ class StudentSide(wire.Codec):
         cls = type(value)
         if id(value) in self._lent:
             return {"t": "own", "id": self._lent[id(value)]}
+        if id(value) in wire.INHERITED_NAMES:
+            return {"t": "inherited", "n": wire.INHERITED_NAMES[id(value)]}
         if isinstance(value, types.ModuleType):
             return {"t": "mod", "n": value.__name__}
         if isinstance(value, type):
@@ -505,6 +507,8 @@ class StudentSide(wire.Codec):
             return None
         if query == "names":
             return _public_names(target)
+        if query == "dir":
+            return dir(target)
         if query == "patch":
             module, _, attribute = name.partition(".")
             owner = importlib.import_module(module)

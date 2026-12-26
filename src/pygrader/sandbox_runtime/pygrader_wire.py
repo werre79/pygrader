@@ -37,6 +37,11 @@ UNARY = ("len", "bool", "iter", "next", "reversed", "contains", "getitem", "seti
 BINARY = ("add", "sub", "mul", "truediv", "floordiv", "mod", "matmul", "and", "or", "xor",
           "lshift", "rshift", "pow", "divmod")  # fmt: skip
 OPERATORS = ("call", "exit", *UNARY, *BINARY, *("r" + n for n in BINARY), *("i" + n for n in BINARY[:-1]))
+# What a class has from ``object`` when it defines none of its own: ``Point.__str__ is object.__str__``.
+FROM_OBJECT = ("str", "repr", "format", "hash", "eq", "ne", "lt", "le", "gt", "ge",
+               "init", "new", "setattr", "delattr")  # fmt: skip
+INHERITED = {f"__{name}__": getattr(object, f"__{name}__") for name in FROM_OBJECT}
+INHERITED_NAMES = {id(method): name for name, method in INHERITED.items()}
 
 _HEADER = struct.Struct(">I")
 _I64 = 2**63
@@ -269,6 +274,8 @@ class Codec:
         return self.enc_base(value, depth)
 
     def decode_other(self, tag: str, data: dict[str, Any]) -> Any:
+        if tag == "inherited":
+            return INHERITED[data["n"]]
         raise ProtocolError("unknown value tag")
 
     def namedtuple(self, name: str, fields: tuple[str, ...], values: list[Any]) -> Any:

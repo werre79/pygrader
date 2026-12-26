@@ -44,6 +44,7 @@ from pygrader_proxies import (
     StudentClass,
     StudentFinder,
     StudentFunction,
+    StudentGenerator,
     StudentGoneError,
     StudentIterator,
     StudentModule,
@@ -65,7 +66,9 @@ MAX_ROUTES = 8  # ways to one object: ``best()[0]`` and ``best().student`` of a 
 MAX_ROUTE_CHARS = 200
 MAX_RECORDED_ROUTES = 20_000
 
-_NOT_DATA = frozenset({"ref", "mod", "own", "type", "exc", "err", "ntclass"})  # tags of ``decode_other``
+_NOT_DATA = frozenset(  # tags of ``decode_other``
+    ("ref", "mod", "own", "type", "exc", "err", "ntclass", "inherited")
+)
 
 _STREAM_METHODS = frozenset(
     ("read", "readline", "write", "seek", "tell", "truncate", "flush", "close", "getvalue")
@@ -348,6 +351,8 @@ class StudentPeer(wire.Codec):
             return self._enc(value._pg_value, depth)
         if isinstance(value, Missing):
             value._pg_fail()
+        if id(value) in wire.INHERITED_NAMES:
+            return {"t": "inherited", "n": wire.INHERITED_NAMES[id(value)]}
         if isinstance(value, type):
             if value in wire.BUILTIN_CLASS_NAMES:
                 return {"t": "type", "v": wire.BUILTIN_CLASS_NAMES[value]}
@@ -503,6 +508,8 @@ class StudentPeer(wire.Codec):
         elif tag == "ntclass":
             defaults = tuple(self.dec_all(data["v"], 0))
             value, what = wire.namedtuple_class(data["n"], tuple(data["f"]), defaults), "a class"
+        elif tag == "inherited":
+            value, what = super().decode_other(tag, data), "a function"
         else:
             return super().decode_other(tag, data)
         if tag == "err" and trusted:
@@ -514,7 +521,8 @@ class StudentPeer(wire.Codec):
         if type(ref) is not int or kind not in ("call", "class", "obj", "iter"):
             raise wire.ProtocolError("malformed object")
         if kind == "iter":
-            return StudentIterator(self, ref, place, False, (self._routes(),), self._careful)
+            iterator = StudentGenerator if data["c"] == "generator" else StudentIterator
+            return iterator(self, ref, place, False, (self._routes(),), self._careful)
         base = self._dec(data["b"], 0) if "b" in data else None  # always: its lists and dicts have numbers
         trusted, careful, routes = self._provenance()
         # A decorator may give a function or an object that can be called: the test sees no difference.
@@ -643,6 +651,11 @@ class StudentPeer(wire.Codec):
         return self._request(
             "get", f"{start}.{name}", owner=owner, step=f".{name}", attribute=kind, id=owner._pg_id, n=name
         )
+
+    def names(self, owner: Any) -> Any:
+        """``dir(owner)``"""
+        __tracebackhide__ = True
+        return self._request("dir", "", id=owner._pg_id)
 
     def set(self, owner: Any, name: str, value: object) -> None:
         __tracebackhide__ = True

@@ -32,7 +32,11 @@ if TYPE_CHECKING:
 
 _SET = object.__setattr__
 _ABSENT = object()
-_FORWARDED_DUNDERS = frozenset({"__name__", "__qualname__", "__annotations__", "__defaults__", "__wrapped__"})
+# Special names that a test may ask for. The answer is about the student's function, class or object,
+# never about its stand-in: ``hasattr(solution.Stack, "__len__")``, ``point.__dict__``.
+_OF_ANY = frozenset({"__name__", "__qualname__", "__annotations__", "__defaults__", "__wrapped__"})
+_OF_OBJECTS = _OF_ANY | {"__dict__", "__slots__"}
+_OF_CLASSES = _OF_ANY | {"__slots__", *wire.INHERITED, *(f"__{op}__" for op in wire.OPERATORS if op != "call")}
 
 
 class StudentGoneError(Exception):
@@ -110,6 +114,7 @@ class Remote:
         "__weakref__", "_pg_careful", "_pg_hash", "_pg_id", "_pg_message", "_pg_path", "_pg_peer",
         "_pg_routes", "_pg_trusted",
     )  # fmt: skip
+    _pg_asked = _OF_ANY
 
     def __init__(
         self, peer: StudentPeer, ref: int, path: str, trusted: bool, routes: Any = (), careful: bool = False
@@ -124,7 +129,7 @@ class Remote:
 
     def __getattr__(self, name: str) -> Any:
         __tracebackhide__ = True
-        if (_is_dunder(name) and name not in _FORWARDED_DUNDERS) or self._pg_peer.is_busy():
+        if (_is_dunder(name) and name not in self._pg_asked) or self._pg_peer.is_busy():
             raise AttributeError(name)
         try:
             return self._pg_peer.get(self, name)
@@ -152,6 +157,9 @@ class Remote:
 
     def __deepcopy__(self, _memo: object) -> Any:
         return self
+
+    def __dir__(self) -> Any:
+        return self._pg_peer.names(self)
 
 
 class StudentFunction(Remote):
@@ -185,6 +193,13 @@ class StudentClass(StudentFunction):
     """A class of the submission, where the reference solution has a class too."""
 
     __slots__ = ()
+    _pg_asked = _OF_CLASSES
+
+    def __getattribute__(self, name: str) -> Any:
+        """``len(solution.Color)`` needs a method here, but ``solution.Color.__len__`` is asked there."""
+        if name in _OF_CLASSES:
+            raise AttributeError(name)  # so that ``__getattr__`` comes next
+        return super().__getattribute__(name)
 
     @property
     def __bases__(self) -> tuple[type, ...]:
@@ -218,6 +233,13 @@ class StudentIterator(Remote):
         self._pg_count += 1
         step = f"[{self._pg_count - 1}]"
         return self._pg_peer.op("next", (self,), items_of(self._pg_path), owner=self, step=step)
+
+
+class StudentGenerator(StudentIterator):
+    """``isinstance(solution.primes(), types.GeneratorType)`` looks at the class it tells."""
+
+    __slots__ = ()
+    __class__ = property(lambda self: types.GeneratorType)  # type: ignore[assignment]
 
 
 def items_of(place: str) -> str:
@@ -297,13 +319,28 @@ def _compare(op: str, dunder: str) -> Callable[..., Any]:
     return method
 
 
-class StudentObject(Remote):
+class ObjectClass(type):
+    """The class of stand-ins for the objects of one student class, see ``object_class``.
+
+    ``type(point).__str__ is object.__str__`` is true when that class has no ``__str__`` of its own.
+    """
+
+    _pg_own = frozenset(wire.INHERITED)
+
+    def __getattribute__(cls, name: str) -> Any:
+        if name in wire.INHERITED and name not in cls._pg_own:
+            return wire.INHERITED[name]
+        return super().__getattribute__(name)
+
+
+class StudentObject(Remote, metaclass=ObjectClass):
     """An instance of a student class, where the reference has an object too.
 
     ``__len__``, ``__add__``, ... are added per class, only those the student's class has.
     """
 
     __slots__ = ()
+    _pg_asked = _OF_OBJECTS
 
     def __setattr__(self, name: str, value: object) -> None:
         __tracebackhide__ = True
@@ -353,10 +390,11 @@ for _name in wire.BINARY:
 for _name in ("len", "iter", "contains", "getitem"):  # iterating an Enum, Color["RED"]
     setattr(StudentClass, f"__{_name}__", _METHODS[_name])
 
-# Set after the classes exist: a docstring of the proxy must not stand in for the student's.
+# Set after the classes exist: what the proxy has itself must not stand in for the student's.
 _DOC = property(lambda self: self._pg_peer.get(self, "__doc__"))
 for _cls in (StudentFunction, StudentClass, StudentObject):
     _cls.__doc__ = _DOC  # type: ignore[assignment]
+del Remote.__slots__, StudentObject.__slots__
 
 
 def object_class(name: str, operators: tuple[str, ...], plain: type) -> type[StudentObject]:
@@ -364,12 +402,16 @@ def object_class(name: str, operators: tuple[str, ...], plain: type) -> type[Stu
 
     ``plain`` is the builtin type which that class extends, or ``object``.
     """
-    methods: dict[str, Any] = {f"__{op}__": _METHODS[op] for op in operators}
+    names = {op: f"__{op}__" for op in operators}
+    own = frozenset(name for name in names.values() if name in wire.INHERITED)
+    methods: dict[str, Any] = {name: _METHODS[op] for op, name in names.items() if name not in own}
     if "iter" in operators or "getitem" in operators:
         methods.setdefault("__contains__", _search)
     if plain is not object:
         methods["__class__"] = property(lambda self: plain)  # ``isinstance(stack, list)`` looks here too
-    return type(name, (StudentObject,), {"__slots__": (), "__doc__": _DOC, **methods})
+    cls = ObjectClass(name, (StudentObject,), {"__slots__": (), "__doc__": _DOC, "_pg_own": own, **methods})
+    del cls.__slots__  # it has done its work
+    return cls
 
 
 # ---- things a test must not use -----------------------------------------------------------------
@@ -431,6 +473,9 @@ class StudentModule(types.ModuleType):
             if _is_used(sys._getframe(1)):
                 peer.lacks(f"{self.__name__}.{name}", error)
             raise
+
+    def __dir__(self) -> Any:
+        return self._pg_peer.names(self)
 
     def __setattr__(self, name: str, value: object) -> None:
         __tracebackhide__ = True

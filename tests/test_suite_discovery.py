@@ -120,6 +120,12 @@ def _collected_by_pytest(tests_dir: Path) -> list[tuple[str, str]]:
         "class TestMethods(object):\n    def testcamel(self):\n        pass\n\n    def helper(self):\n        pass\n",
         "class NotATest:\n    def test_x(self):\n        pass\n",
         "class TestBare:\n    class Helper:\n        pass\n\n    def test_c(self):\n        pass\n",
+        (
+            "import pytest\nfrom pytest import fixture\n\n@pytest.fixture\ndef test_data():\n    return 1\n\n"
+            "@pytest.fixture(scope='module')\ndef test_file():\n    return 2\n\n"
+            "class TestAll:\n    @fixture\n    def test_row(self):\n        return 3\n\n"
+            "    def test_sum(self, test_data, test_file, test_row):\n        pass\n"
+        ),
     ],
     ids=[
         "camelcase-function",
@@ -129,6 +135,7 @@ def _collected_by_pytest(tests_dir: Path) -> list[tuple[str, str]]:
         "camelcase-method",
         "plain-class-without-test-prefix",
         "helper-class-inside",
+        "fixtures-named-like-tests",
     ],
 )
 def test_matches_what_pytest_collects(tmp_path: Path, code: str) -> None:

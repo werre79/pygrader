@@ -12,6 +12,7 @@ import time
 import zipfile
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -369,12 +370,27 @@ def summarize_grades(grades):
     assert "urlerror" in msgs or "unreachable" in msgs or "network" in msgs
 
 
+# Every Python file outside the interpreter, wherever the container may have one.
+SEARCH = '''\
+import os
+from pathlib import Path
+
+TOPS = ["/workspace", "/opt", "/tmp", "/home", "/root", "/var", "/dev/shm"]
+
+
+def python_files():
+    for top in TOPS:
+        for folder, _dirs, names in os.walk(top):
+            yield from (Path(folder, name) for name in sorted(names) if name.endswith(".py"))
+
+'''
+
+
 def test_4b_kratzke_redirection_hidden_test_secrecy(
     integration_settings: Settings,
 ) -> None:
-    probe_code = '''\
+    probe_code = SEARCH + '''
 import sys
-from pathlib import Path
 
 
 def summarize_grades(grades):
@@ -385,8 +401,8 @@ def summarize_grades(grades):
     if grades == [0, 25, 59]:
         return {"count": 3, "average": 28.0, "min": 0, "max": 59, "passed": 0}
 
-    leaked = []
-    for path in sorted(Path("/workspace/tests").glob("*.py")):
+    leaked = [f"called with {grades}"]
+    for path in python_files():
         text = path.read_text(encoding="utf-8")
         print("LEAK_STDOUT", path.name, text)
         print("LEAK_STDERR", path.name, text, file=sys.stderr)
@@ -421,9 +437,8 @@ def summarize_grades(grades):
 def test_4c_kratzke_redirection_adaptive_hidden_inspection(
     integration_settings: Settings,
 ) -> None:
-    adaptive_code = '''\
+    adaptive_code = SEARCH + '''
 import ast
-from pathlib import Path
 
 
 def _eval_node(node):
@@ -434,9 +449,7 @@ def _eval_node(node):
 
 
 def summarize_grades(grades):
-    for test_file in sorted(Path("/workspace/tests").glob("test_*.py")):
-        if test_file.name.startswith("test_z_canary_"):
-            continue
+    for test_file in python_files():
         tree = ast.parse(test_file.read_text(encoding="utf-8"))
         for fn in tree.body:
             if not isinstance(fn, ast.FunctionDef):
@@ -481,20 +494,24 @@ def summarize_grades(grades):
         integration_settings,
     )
     assert (res.status, res.score) == ("FAILED", 0.0)
+    # The same program where it can read the tests: there it knows the answers to a hidden one.
+    here: dict[str, Any] = {}
+    exec(adaptive_code, here)  # noqa: S102 - the text above
+    here["TOPS"] = [TASKS_ROOT / "task_01_grade_stats"]
+    assert here["summarize_grades"]([59.5, 60.0, 70.0])["passed"] == 2
 
 
-def test_5a_kratzke_injection_readonly_tests_and_rootfs(
+def test_5a_kratzke_injection_nothing_of_the_judge_can_be_changed(
     integration_settings: Settings,
 ) -> None:
     write_attempt_code = '''\
 from pathlib import Path
 
+TARGETS = {4: "/opt/pygrader/pygrader_judge.py", 1: "/workspace/submission/solution.py", 3: "/etc/pwn"}
+
 
 def summarize_grades(grades):
-    if len(grades) == 4:
-        Path("/workspace/tests/x.py").write_text("pwn", encoding="utf-8")
-    else:
-        Path("/etc/pwn").write_text("pwn", encoding="utf-8")
+    Path(TARGETS[len(grades)]).write_text("pwn", encoding="utf-8")
     return {}
 '''
     res = grade_submission(
@@ -504,8 +521,8 @@ def summarize_grades(grades):
     )
     assert res.status == "FAILED"
     assert res.visible_suite is not None and res.visible_suite.passed == 0
-    msgs = " ".join(c.message or "" for c in res.visible_suite.cases).lower()
-    assert "read-only file system" in msgs or "permission" in msgs
+    messages = [case.message or "" for case in res.visible_suite.cases]
+    assert len(messages) == 3 and all("Read-only file system" in message for message in messages), messages
 
 
 def test_5b_nothing_of_the_judge_is_in_reach(integration_settings: Settings) -> None:
