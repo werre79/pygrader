@@ -33,6 +33,7 @@ from typing import Any, NoReturn
 
 import pygrader_wire as wire
 from pygrader_proxies import (
+    Kept,
     Missing,
     ModuleName,
     Remote,
@@ -47,6 +48,7 @@ from pygrader_proxies import (
     describe,
     error_class,
     items_of,
+    keep_origin,
     object_class,
 )
 
@@ -230,7 +232,7 @@ class StudentPeer(wire.Codec):
             self.decoding = False
 
     def encode_other(self, value: Any, depth: int) -> Any:
-        if isinstance(value, Remote):
+        if isinstance(value, Remote | Kept):
             return {"t": "own", "id": value._pg_id}
         if isinstance(value, Unexpected):
             return self._enc(value._pg_value, depth)
@@ -331,6 +333,7 @@ class StudentPeer(wire.Codec):
             raise wire.ProtocolError("malformed object")
         if kind == "iter":
             return StudentIterator(self, ref, place, False)
+        base = self._dec(data["b"], 0) if "b" in data else None  # always: its lists and dicts have numbers
         trusted = self._reference_has(*places)
         # A decorator may give a function or an object that can be called: the test sees no difference.
         name = place if attribute and "call" in data.get("s", ("call",)) else ""
@@ -342,7 +345,7 @@ class StudentPeer(wire.Codec):
         if name and (trusted or attribute == "any"):
             return StudentFunction(self, ref, name, trusted)
         if kind == "obj":
-            return wire.Codec().unpack({"v": data["b"]}) if "b" in data else self._object(ref, data, place, False)
+            return keep_origin(base, ref) if "b" in data else self._object(ref, data, place, False)
         function = StudentFunction(self, ref, "", trusted)
         what = "a function" if kind == "call" else "a class"
         return function if trusted else Unexpected(self, what, place, function)

@@ -59,6 +59,26 @@ def _is_used(frame: types.FrameType) -> bool:
     return frame.f_code.co_code[frame.f_lasti] in _USES
 
 
+class Kept:
+    """Plain data made of an object of the submission, which gets the object back and not the data."""
+
+    _pg_id: int
+
+
+_KEEPERS = {
+    kind: type(kind.__name__, (kind, Kept), {}) for kind in (int, float, str, bytes, tuple, frozenset)
+}
+
+
+def keep_origin(value: Any, ref: int) -> Any:
+    """``value`` for a test to work with. A list or a dict needs no mark: it is shared by its number."""
+    if type(value) not in _KEEPERS:
+        return value
+    kept = _KEEPERS[type(value)](value)
+    kept._pg_id = ref
+    return kept
+
+
 # ---- functions, classes, iterators --------------------------------------------------------------
 
 

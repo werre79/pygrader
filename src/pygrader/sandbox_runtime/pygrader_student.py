@@ -179,11 +179,7 @@ class StudentSide(wire.Codec):
         if _is_student_class(cls):
             # A class built on list, int, ... may be the point of the task or a detail of the
             # solution, so both forms are sent and the judge picks the one the reference has.
-            encode = wire.encode_namedtuple if hasattr(cls, "_fields") else wire.Codec.enc_base
-            try:
-                return self._object(value, b=encode(wire.Codec(), value, 0))
-            except wire.NotPlainError:
-                return self._object(value)
+            return self._object(value, **self._base_form(value, depth))
         try:
             return self.enc_base(value, depth)
         except wire.NotPlainError:
@@ -193,6 +189,17 @@ class StudentSide(wire.Codec):
         if hasattr(cls, "__enter__") or not (hasattr(cls, "__next__") or callable(value)):
             return self._object(value)
         return self._ref(value, "iter" if hasattr(cls, "__next__") else "call")
+
+    def _base_form(self, value: object, depth: int) -> dict[str, Any]:
+        """The plain data that an object is built on; nothing for an object that has none."""
+        first = self._next
+        encode = wire.encode_namedtuple if hasattr(type(value), "_fields") else wire.Codec.enc_base
+        try:
+            return {"b": encode(self, value, depth)}
+        except wire.NotPlainError:
+            self.release(range(first, self._next))
+            self._next = first
+            return {}
 
     def _encode_class(self, cls: type, depth: int) -> dict[str, Any]:
         if issubclass(cls, BaseException):
