@@ -16,9 +16,9 @@ import contextlib
 import errno
 import functools
 import importlib
+import importlib.machinery
 import inspect
 import io
-import itertools
 import json
 import os
 import random
@@ -28,10 +28,10 @@ import socket
 import sys
 import tempfile
 import threading
-import time
 import types
 import weakref
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
+from itertools import chain  # by name: a test may replace ``itertools.chain``
 from pathlib import Path, PosixPath
 from typing import Any, NoReturn
 
@@ -74,23 +74,62 @@ _STREAM_METHODS = frozenset(
     ("read", "readline", "write", "seek", "tell", "truncate", "flush", "close", "getvalue")
 )
 
-_watched_originals: dict[tuple[str, str], object] = {}
+_UNWATCHED = frozenset({"sys", "threading", "warnings"})  # pytest changes them itself, also during a test
+_DOTTED = re.compile(r"\w+(\.\w+)+")
+_INDEX = re.compile(r"\[[^]]*]")
 
 
 class _WatchedModule(types.ModuleType):
-    """``random``, ``time`` or ``print``: what a test replaces here is replaced for the submission too."""
+    """``math`` or ``builtins``: what a test replaces here is replaced for the submission too."""
 
     def __setattr__(self, name: str, value: object) -> None:
         __tracebackhide__ = True
-        if self is builtins and name != "print":
-            super().__setattr__(name, value)
+        real = wire.REPLACED.real(self, name)
+        if name == "__import__" and value is not real:
+            PEER.refuse("a test cannot replace __import__() for the submission")
+        if name[:2] == "__" or isinstance(value, types.ModuleType) or PEER.is_busy():
+            super().__setattr__(name, value)  # Python has loaded a part of a package
             return
-        original = _watched_originals.setdefault((self.__name__, name), getattr(self, name, None))
-        super().__setattr__(name, value)
-        PEER.tell("patch", None if value is original else (value,), n=f"{self.__name__}.{name}")
+        PEER.tell("patch", None if value is real else (value,), n=f"{self.__name__}.{name}")
+        wire.REPLACED.put(self, name, value)
+
+    def __delattr__(self, name: str) -> None:
+        __tracebackhide__ = True
+        PEER.tell("patch", (), n=f"{self.__name__}.{name}")
+        wire.REPLACED.put(self, name, wire.GONE)
 
 
-def _watch_modules() -> None:
+# The tests have a module ``builtins`` of their own: pytest cannot work without a ``len`` that a test forbids.
+_BUILTINS = _WatchedModule("builtins")
+
+
+def _give_builtins(tests_dir: Path) -> None:
+    vars(_BUILTINS).update(vars(builtins))
+    sys.modules["builtins"] = _BUILTINS
+
+    def create_module(_loader: Any, spec: Any) -> types.ModuleType | None:  # for a helper file of the tests
+        return _module_of_tests(spec) if str(spec.origin).startswith(f"{tests_dir}/") else None
+
+    importlib.machinery.SourceFileLoader.create_module = create_module  # type: ignore[method-assign]
+
+
+def _module_of_tests(spec: Any) -> types.ModuleType:
+    module = types.ModuleType(spec.name)
+    vars(module)["__builtins__"] = vars(_BUILTINS)
+    return module
+
+
+def watch(module: object) -> None:
+    """From now on what a test replaces in this standard module is replaced for the submission too."""
+    if type(module) is not types.ModuleType or module.__name__ in _UNWATCHED or not _is_stdlib(module.__name__):
+        return
+    module.__class__ = _WatchedModule
+    if module is os:
+        watch(os.path)
+
+
+def _watch_modules(tests_dir: Path) -> None:
+    """Those that the tests import, or name in a text: ``mock.patch("calendar.isleap")``."""
     seed = random.seed
 
     def forwarding_seed(a: Any = None, version: int = 2) -> None:
@@ -98,7 +137,19 @@ def _watch_modules() -> None:
         PEER.tell("seed", a)
 
     random.seed = forwarding_seed
-    random.__class__ = time.__class__ = builtins.__class__ = _WatchedModule
+    names: set[str] = set()
+    for node in _syntax(tests_dir):
+        if isinstance(node, ast.Import):
+            names.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
+            names.update(f"{node.module}.{alias.name}" for alias in node.names)
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str) and _DOTTED.fullmatch(node.value):
+            names.add(node.value)
+    for name in sorted(filter(_is_stdlib, names)):
+        parts = name.split(".")
+        with contextlib.suppress(Exception):  # ``math.sqrt`` is not a module
+            for end in range(1, len(parts) + 1):
+                watch(importlib.import_module(".".join(parts[:end])))
 
 
 def _check_opened_files(tests_dir: Path, files: str) -> None:
@@ -452,7 +503,7 @@ class StudentPeer(wire.Codec):
         do when no item is plain data: tests like ``board[random.randrange(8)]``.
         """
         if self._record:
-            for route in itertools.chain.from_iterable(owner._pg_routes):
+            for route in chain.from_iterable(owner._pg_routes):
                 self._asked.setdefault(route, set()).add(question)
             return True
         if not (owner._pg_trusted and owner._pg_careful):
@@ -669,11 +720,8 @@ class StudentPeer(wire.Codec):
         self, target: Remote, args: tuple[Any, ...], kwargs: dict[str, Any], path: str, ignored: bool = False
     ) -> Any:
         __tracebackhide__ = True
-        args = tuple(self._lend(arg) for arg in args)
-        named = tuple((name, self._lend(arg)) for name, arg in kwargs.items())
-        return self._request(
-            "call", path, (args, named), owner=target, step="()", ignored=ignored, id=target._pg_id
-        )
+        value = args, tuple(kwargs.items())
+        return self._request("call", path, value, owner=target, step="()", ignored=ignored, id=target._pg_id)
 
     def _lend(self, value: Any) -> Any:
         """A path to a data file of the suite becomes a path to a copy the submission can open.
@@ -725,7 +773,7 @@ class StudentPeer(wire.Codec):
         return result
 
     def tell(self, query: str, value: object, **header: Any) -> None:
-        """Repeat in the student process what a test did to ``random``, ``time`` or ``print`` here."""
+        """Repeat in the student process what a test did to ``random``, ``math`` or ``print`` here."""
         __tracebackhide__ = True
         if self.state == "ok":
             self._request(query, "", value, **header)
@@ -773,7 +821,10 @@ class StudentPeer(wire.Codec):
             if wanted and f"{module.__name__}.{name}" not in self.modules:
                 return Missing(self, ImportError(f"cannot import name {name!r} from {module.__name__!r}"))
             raise
-        return importlib.import_module(value) if type(value) is ModuleName else value
+        if type(value) is not ModuleName:
+            return value
+        watch(found := importlib.import_module(value))
+        return found
 
     def _star_names(self, module: StudentModule) -> list[str]:
         """``from solution import *`` takes the names the reference has: never a new ``abs``."""
@@ -806,7 +857,7 @@ class StudentPeer(wire.Codec):
         __tracebackhide__ = True
         routes, careful = (place,), False
         if owner is not None and not isinstance(owner, StudentModule):
-            ways = itertools.chain.from_iterable(owner._pg_routes or (("error",),))
+            ways = chain.from_iterable(owner._pg_routes or (("error",),))
             routes = tuple(_short(way + step) for way in ways)[-MAX_ROUTES:]
             careful = owner._pg_careful
         with self._lock:
@@ -815,40 +866,50 @@ class StudentPeer(wire.Codec):
             if self.state != "ok":
                 raise StudentGoneError(self.detail)
             self.calls += 1
-            cwd = _current_dir()
-            if cwd not in (None, self._cwd):
-                self._cwd = cwd
-                header["w"] = self._lend(cwd)
-            if sys.argv != self._argv:
-                self._argv = list(sys.argv)
-                header["a"] = [self._lend(str(arg)) for arg in sys.argv]
-            if self._new_test:
-                self._new_test, header["t"] = False, 1
-            if query != "base":
-                self._copies.clear()
-            raw = self.message(value, route=routes[-1], q=query, **header)
+            shown = wire.REPLACED.show(False)
             try:
-                reply = self._talk(raw)
-                result, error = self._read(reply, place, routes, careful, attribute, ignored)
-            except wire.DeadlineError:
-                self._lose("timeout", f"Execution timed out after {self._budget_s:g}s")
-            except wire.PeerClosedError:
-                self._lose("lost", "the submission's process ended before the tests did")
-            except wire.ProtocolError as exc:
-                self.reason = str(exc)
-                self._lose("protocol", "the submission's process sent invalid data")
-            except BaseException:
-                if self.state == "ok":
-                    # A signal handler of the test broke off the wait. The late answer would be taken
-                    # for the answer to the next question, so there can be no next question.
-                    self.state, self.detail = "timeout", "a test stopped waiting for the submission"
-                raise
+                result, error = self._exchange(query, value, header, place, routes, careful, attribute, ignored)
+            finally:
+                wire.REPLACED.show(shown)
             broken, self._output_error = self._output_error, None
         if broken is not None:
             raise broken
         if error is not None:
             raise error
         return result
+
+    def _exchange(self, query: str, value: Any, header: dict[str, Any], *origin: Any) -> tuple[Any, Any]:
+        __tracebackhide__ = True
+        if query == "call":
+            args, named = value
+            value = tuple(map(self._lend, args)), tuple((name, self._lend(arg)) for name, arg in named)
+        cwd = _current_dir()
+        if cwd not in (None, self._cwd):
+            self._cwd = cwd
+            header["w"] = self._lend(cwd)
+        if sys.argv != self._argv:
+            self._argv = list(sys.argv)
+            header["a"] = [self._lend(str(arg)) for arg in sys.argv]
+        if self._new_test:
+            self._new_test, header["t"] = False, 1
+        if query != "base":
+            self._copies.clear()
+        raw = self.message(value, route=origin[1][-1], q=query, **header)
+        try:
+            return self._read(self._talk(raw), *origin)
+        except wire.DeadlineError:
+            self._lose("timeout", f"Execution timed out after {self._budget_s:g}s")
+        except wire.PeerClosedError:
+            self._lose("lost", "the submission's process ended before the tests did")
+        except wire.ProtocolError as exc:
+            self.reason = str(exc)
+            self._lose("protocol", "the submission's process sent invalid data")
+        except BaseException:
+            if self.state == "ok":
+                # A signal handler of the test broke off the wait. The late answer would be taken
+                # for the answer to the next question, so there can be no next question.
+                self.state, self.detail = "timeout", "a test stopped waiting for the submission"
+            raise
 
     def _read(self, reply: dict[str, Any], *origin: Any) -> tuple[Any, BaseException | None]:
         value = self._read_value(reply, *origin)
@@ -861,7 +922,7 @@ class StudentPeer(wire.Codec):
         except (KeyError, IndexError, TypeError, ValueError, AttributeError) as exc:
             raise wire.ProtocolError(f"malformed exception: {type(exc).__name__}") from None
 
-    def _lose(self, state: str, detail: str) -> None:
+    def _lose(self, state: str, detail: str) -> NoReturn:
         __tracebackhide__ = True
         self.state, self.detail = state, detail
         raise StudentGoneError(detail) from None
@@ -904,16 +965,20 @@ class StudentPeer(wire.Codec):
             query, ref = message["q"], message["id"]
             name = getattr(self._exports[ref], "__qualname__", query)
             args, kwargs = self._read_value(message, "callback argument", (f"callback {name}",))
-            if query == "input":
-                result = builtins.input(*args)
-            elif query == "stream" and args[0] in _STREAM_METHODS and (ref == 0 or _is_text(self._exports[ref])):
-                result = getattr(sys.stdin if ref == 0 else self._exports[ref], args[0])(*args[1:])
-            elif query == "next":
-                result = next(self._exports[ref])
-            elif query == "cb":
-                result = self._exports[ref](*args, **dict(kwargs))
-            else:
-                raise wire.ProtocolError("unknown question")
+            wire.REPLACED.show(True)  # the code of the test runs
+            try:
+                if query == "input":
+                    result = _BUILTINS.input(*args)
+                elif query == "stream" and args[0] in _STREAM_METHODS and (ref == 0 or _is_text(self._exports[ref])):
+                    result = getattr(sys.stdin if ref == 0 else self._exports[ref], args[0])(*args[1:])
+                elif query == "next":
+                    result = next(self._exports[ref])
+                elif query == "cb":
+                    result = self._exports[ref](*args, **dict(kwargs))
+                else:
+                    raise wire.ProtocolError("unknown question")
+            finally:
+                wire.REPLACED.show(False)
             return self.message(result)
         except StopIteration:
             return self.message(stop=1)
@@ -964,7 +1029,7 @@ def _short(route: str) -> str:
 
 def _any_item(route: str) -> str:
     """``f()[*].x`` of ``f()[3].x``."""
-    return re.sub(r"\[[^]]*]", "[*]", route)
+    return _INDEX.sub("[*]", route)
 
 
 def _safe_name(name: object, default: str) -> str:
@@ -986,9 +1051,12 @@ class JudgePlugin:
         self._files = files
         self._session: Any = None
 
+    def pytest_load_initial_conftests(self, early_config: Any) -> None:
+        early_config.pluginmanager.rewrite_hook.create_module = _module_of_tests  # it loads the test files
+
     def pytest_sessionstart(self, session: Any) -> None:
         self._session = session
-        tempfile.tempdir = self._files  # ``tempfile`` in a test: a file the submission can open
+        vars(tempfile)["tempdir"] = self._files  # ``tempfile`` in a test: a file the submission can open
 
     def pytest_collection_finish(self, session: Any) -> None:
         self._unfinished.update(_test_name(item.nodeid) for item in session.items)
@@ -1008,13 +1076,18 @@ class JudgePlugin:
             self.errors.append({"where": report.nodeid, "message": str(report.longrepr)[-MAX_MESSAGE_CHARS:]})
 
     def pytest_runtest_logstart(self) -> None:
+        wire.REPLACED.show(True)
         self.peer.start_test()
 
     def pytest_runtest_setup(self) -> None:
         self.peer.unread = (sys.stdout, sys.stderr)  # before any fixture, such as ``capsys``
 
+    def pytest_runtest_call(self) -> None:
+        wire.REPLACED.show(True)
+
     def pytest_runtest_makereport(self, call: Any) -> None:
         # Runs just before pytest writes the report. A test that reads the error must not see this.
+        wire.REPLACED.show(False)  # pytest needs ``os.getcwd`` to describe a failure
         place = call.excinfo and vars(call.excinfo.value).pop("_pg_place", None)
         if place:
             BaseException.add_note(call.excinfo.value, place)
@@ -1065,19 +1138,20 @@ def _test_name(case: str) -> str:
     return case.partition("[")[0]
 
 
+def _syntax(tests_dir: Path) -> Iterator[ast.AST]:
+    for file in sorted(tests_dir.rglob("*.py")):
+        with contextlib.suppress(SyntaxError):  # pytest reports it as a collection error
+            yield from ast.walk(ast.parse(file.read_bytes()))
+
+
 def imported_names(tests_dir: Path) -> set[tuple[str, str]]:
     """Every ``from module import name`` in the test files, and ``(module, "")`` for ``import module``."""
     found: set[tuple[str, str]] = set()
-    for file in sorted(tests_dir.rglob("*.py")):
-        try:
-            tree = ast.parse(file.read_bytes())
-        except SyntaxError:
-            continue  # pytest reports it as a collection error
-        for node in ast.walk(tree):
-            if isinstance(node, ast.ImportFrom) and node.module and not node.level:
-                found.update((node.module, alias.name) for alias in node.names)
-            elif isinstance(node, ast.Import):
-                found.update((alias.name, "") for alias in node.names)
+    for node in _syntax(tests_dir):
+        if isinstance(node, ast.ImportFrom) and node.module and not node.level:
+            found.update((node.module, alias.name) for alias in node.names)
+        elif isinstance(node, ast.Import):
+            found.update((alias.name, "") for alias in node.names)
     return found
 
 
@@ -1117,8 +1191,9 @@ def main() -> None:
         files=config["files"],
     )
     sys.meta_path.append(StudentFinder(PEER))
-    _watch_modules()
     _check_opened_files(tests_dir, config["files"])
+    _give_builtins(tests_dir)
+    _watch_modules(tests_dir)
     plugin = JudgePlugin(PEER, tests_dir, config["files"])
     exit_code = pytest.main(
         [
@@ -1132,6 +1207,7 @@ def main() -> None:
         ],
         plugins=[plugin],
     )
+    wire.REPLACED.show(False)
     finished = (pytest.ExitCode.OK, pytest.ExitCode.TESTS_FAILED, pytest.ExitCode.NO_TESTS_COLLECTED)
     if PEER.state == "ok" and exit_code not in finished:
         PEER.state, PEER.detail = "broken", "the test run was broken off before its end"

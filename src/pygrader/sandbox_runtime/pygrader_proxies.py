@@ -17,12 +17,12 @@ import dis
 import functools
 import importlib.abc
 import importlib.machinery
-import itertools
 import opcode
 import operator
 import sys
 import types
 from collections.abc import Callable
+from itertools import pairwise  # by name: a test may replace ``itertools.pairwise``
 from typing import TYPE_CHECKING, Any, NoReturn
 
 import pygrader_wire as wire
@@ -71,7 +71,7 @@ def _is_used(frame: types.FrameType) -> bool:
 
 @functools.cache
 def _ignored_calls(code: types.CodeType) -> frozenset[int]:
-    steps = itertools.pairwise(dis.get_instructions(code))
+    steps = pairwise(dis.get_instructions(code))
     return frozenset(a.offset for a, b in steps if a.opname.startswith("CALL") and b.opname == "POP_TOP")
 
 
@@ -311,6 +311,8 @@ def _search(self: Remote, item: object) -> bool:
 
 
 def _compare(op: str, dunder: str) -> Callable[..., Any]:
+    compare = getattr(operator, op)
+
     def method(self: StudentObject, other: object) -> Any:
         __tracebackhide__ = True
         if isinstance(other, Remote):
@@ -320,7 +322,7 @@ def _compare(op: str, dunder: str) -> Callable[..., Any]:
         # The expected value stays here: forwarding it would let the student's ``__eq__`` agree to
         # anything. A class built on list, int, ... still compares by the data it holds now.
         base = self._pg_peer.base(self)
-        return NotImplemented if base is None else getattr(operator, op)(base[0], other)
+        return NotImplemented if base is None else compare(base[0], other)
 
     return method
 

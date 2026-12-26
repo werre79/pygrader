@@ -6,6 +6,8 @@ whatever bytes the peer sends, a decoded value is built from the fixed list of t
 
 from __future__ import annotations
 
+__builtins__ = dict(vars(__import__("builtins")))  # a test may forbid ``len`` to the submission, not to this file
+
 import base64
 import builtins
 import collections
@@ -45,6 +47,52 @@ INHERITED_NAMES = {id(method): name for name, method in INHERITED.items()}
 
 _HEADER = struct.Struct(">I")
 _I64 = 2**63
+
+
+GONE: Any = object()  # in place of a function that a test has deleted
+
+
+class Replacements:
+    """What the running test has replaced in Python's own modules, such as ``math.sqrt``.
+
+    It is there only while code of the tests or of the submission runs. The exchange between the two
+    processes needs the real functions, so it puts the others aside for its time.
+    """
+
+    def __init__(self) -> None:
+        self._names: dict[tuple[types.ModuleType, str], tuple[Any, Any]] = {}  # the real one, the new one
+        self._shown = True
+
+    def real(self, module: types.ModuleType, name: str) -> Any:
+        known = self._names.get((module, name))
+        return known[0] if known else getattr(module, name, GONE)
+
+    def put(self, module: types.ModuleType, name: str, value: Any) -> None:
+        real = self.real(module, name)
+        if value is real:
+            self._names.pop((module, name), None)
+        else:
+            self._names[module, name] = real, value
+        if self._shown or value is real:
+            _place(module, name, value)
+
+    def show(self, shown: bool) -> bool:
+        """Put the replacements in their places, or the real functions. The answer is how it was."""
+        before, self._shown = self._shown, shown
+        if before is not shown:
+            for (module, name), (real, value) in tuple(self._names.items()):
+                _place(module, name, value if shown else real)
+        return before
+
+
+def _place(module: types.ModuleType, name: str, value: Any) -> None:
+    if value is GONE:
+        vars(module).pop(name, None)
+    else:
+        vars(module)[name] = value
+
+
+REPLACED = Replacements()
 
 
 class ProtocolError(Exception):

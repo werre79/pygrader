@@ -6,6 +6,8 @@ module. So nothing here is trusted; the judge checks every byte that leaves this
 
 from __future__ import annotations
 
+__builtins__ = dict(vars(__import__("builtins")))  # a test may forbid ``len`` to the submission, not to this file
+
 import builtins
 import collections.abc
 import contextlib
@@ -196,7 +198,6 @@ class StudentSide(wire.Codec):
         self._lent: dict[int, int] = {}
         self._operators: dict[type, list[str]] = {}
         self._imported: set[str] = set()
-        self._patched: dict[tuple[str, str], object] = {}
         self._sinks = {"stdout": _Sink(1), "stderr": _Sink(2)}
         self._outputs = {name: _Output(sink) for name, sink in self._sinks.items()}
         self._open_streams()
@@ -439,18 +440,22 @@ class StudentSide(wire.Codec):
     def ask(self, query: str, ref: int, args: tuple[Any, ...] = (), kwargs: dict[str, Any] | None = None) -> Any:
         """Ask the judge something in the middle of its call: a callback, ``input()``, ..."""
         with self._lock:
-            question = self.message((args, tuple((kwargs or {}).items())), q=query, id=ref, **self._output())
-            wire.send_frame(self._sock, question)
-            while "q" in (message := wire.recv_frame(self._sock)):
-                self._answer(message)
-            self.release(message.get("d", ()))
-            value = self.unpack(message)
+            shown = wire.REPLACED.show(False)
+            try:
+                question = self.message((args, tuple((kwargs or {}).items())), q=query, id=ref, **self._output())
+                wire.send_frame(self._sock, question)
+                while "q" in (message := wire.recv_frame(self._sock)):
+                    self._answer(message)
+                self.release(message.get("d", ()))
+                value = self.unpack(message)
+                error = self._dec(message["x"]["e"], 0) if "x" in message else None
+            finally:
+                wire.REPLACED.show(shown)
         if "stop" in message:
             raise StopIteration
-        if "x" in message:
-            exc = self._dec(message["x"]["e"], 0)
-            exc._pygrader_own = message["x"]["own"]
-            raise exc
+        if error is not None:
+            error._pygrader_own = message["x"]["own"]
+            raise error
         return value
 
     def _answer(self, message: dict[str, Any]) -> None:
@@ -480,6 +485,18 @@ class StudentSide(wire.Codec):
             sys.argv[:] = message["a"]
         query, name = message["q"], message.get("n", "")
         target: Any = self._objects[message["id"]] if "id" in message else None
+        if query == "patch":
+            module, _, attribute = name.rpartition(".")
+            owner = importlib.import_module(module)
+            new = wire.REPLACED.real(owner, attribute) if value is None else value[0] if value else wire.GONE
+            return wire.REPLACED.put(owner, attribute, new)
+        shown = wire.REPLACED.show(True)  # from here on the code of the submission runs
+        try:
+            return self._perform(query, name, target, value)
+        finally:
+            wire.REPLACED.show(shown)
+
+    def _perform(self, query: str, name: str, target: Any, value: Any) -> Any:
         if query == "call":
             args, kwargs = value
             return target(*args, **dict(kwargs))
@@ -509,16 +526,12 @@ class StudentSide(wire.Codec):
             return _public_names(target)
         if query == "dir":
             return dir(target)
-        if query == "patch":
-            module, _, attribute = name.partition(".")
-            owner = importlib.import_module(module)
-            original = self._patched.setdefault((module, attribute), getattr(owner, attribute, None))
-            return setattr(owner, attribute, original if value is None else value[0])
         if query == "seed":
             return random.seed(value)
         raise wire.ProtocolError(f"unknown request {query!r}")
 
     def serve(self) -> None:
+        wire.REPLACED.show(False)
         while True:
             self._answer(wire.recv_frame(self._sock))
 
