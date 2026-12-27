@@ -7,6 +7,7 @@ import os
 import stat
 import zipfile
 import zlib
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
@@ -329,3 +330,24 @@ def ingest_submission(
             max_unpacked_bytes=max_unpacked_bytes,
         )
     raise InvalidSubmissionError(f"Unsupported file extension {suffix!r}; expected .py or .zip")
+
+
+def ingest_files(
+    target_dir: Path, entry_file: str, files: Mapping[str, bytes], *, file_name: str
+) -> IngestedSubmission:
+    """Stage files that were accepted before the way they came: ``file_name`` alone or an archive."""
+    if not file_name.lower().endswith(".zip"):
+        (data,) = files.values()
+        return ingest_submission(target_dir, entry_file, file_name=file_name, file_bytes=data)
+    archive = io.BytesIO()
+    with zipfile.ZipFile(archive, "w") as zf:
+        for name, data in files.items():
+            zf.writestr(name, data)
+    return ingest_submission(
+        target_dir,
+        entry_file,
+        file_name=file_name,
+        file_bytes=archive.getvalue(),
+        # The contents were within the limits; this archive is not packed as well as the first one.
+        max_submission_bytes=4 * 1024 * 1024,
+    )

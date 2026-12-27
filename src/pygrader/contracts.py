@@ -8,18 +8,16 @@ a new version of a task, of the tests or of the judge simply gets a new record.
 from __future__ import annotations
 
 import hashlib
-import io
 import json
 import os
 import tempfile
 import threading
 import uuid
-import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from pygrader.ingest import InvalidSubmissionError, ingest_submission
+from pygrader.ingest import InvalidSubmissionError, ingest_files, ingest_submission
 from pygrader.models import TaskSpec, VisibleSuiteResult
 from pygrader.sandbox import RUN_DIR_PREFIX
 from pygrader.sandbox_runtime import RUNTIME_DIR, Contract
@@ -77,15 +75,13 @@ def _stage_reference(reference_dir: Path, spec: TaskSpec, target: Path) -> None:
     files = _files_below(reference_dir) if reference_dir.is_dir() else []
     if not files:
         raise InfraConfigError(f"Task {spec.id} has no reference solution")
-    name, data = files[0].name, files[0].read_bytes()
-    if len(files) > 1 or files[0].parent != reference_dir:
-        archive = io.BytesIO()
-        with zipfile.ZipFile(archive, "w") as zf:
-            for path in files:
-                zf.writestr(path.relative_to(reference_dir).as_posix(), path.read_bytes())
-        name, data = "reference.zip", archive.getvalue()
+    contents = {path.relative_to(reference_dir).as_posix(): path.read_bytes() for path in files}
     try:
-        ingest_submission(target, spec.entry_file, file_name=name, file_bytes=data)
+        if len(files) == 1 and files[0].parent == reference_dir:
+            (name, data), = contents.items()
+            ingest_submission(target, spec.entry_file, file_name=name, file_bytes=data)
+        else:
+            ingest_files(target, spec.entry_file, contents, file_name="reference.zip")
     except InvalidSubmissionError as exc:
         raise InfraConfigError(f"The reference solution of {spec.id} is not accepted: {exc}") from exc
 

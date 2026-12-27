@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+import os
 import re
 import tempfile
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -13,7 +14,7 @@ from typing import cast
 from pygrader.config import Settings
 from pygrader.contracts import ReferenceFailsError, ensure_contracts
 from pygrader.explainer import FeedbackExplainer, NoOpExplainer
-from pygrader.ingest import InvalidSubmissionError, ingest_submission
+from pygrader.ingest import InvalidSubmissionError, ingest_files, ingest_submission
 from pygrader.models import (
     GradingResult,
     HiddenSuiteResult,
@@ -23,12 +24,12 @@ from pygrader.models import (
     TaskSpec,
     VisibleSuiteResult,
 )
-from pygrader.sandbox import sandbox_image
+from pygrader.sandbox import RUN_DIR_PREFIX, sandbox_image
 from pygrader.sandbox_runtime import Contract
 from pygrader.static_analysis import InfraToolError, analyze_submission
 from pygrader.storage import SubmissionNotFoundError, SubmissionStorage
 from pygrader.suite_runner import hide_cases, run_sandboxed_pytest
-from pygrader.task_store import TaskStore
+from pygrader.task_store import ResolvedTask, TaskStore
 from pygrader.tasks import InfraConfigError
 from pygrader.utils import (
     cleanup_tree,
@@ -490,6 +491,29 @@ def _run_phases(
     )
 
 
+def _graded(
+    base: GradingResult, settings: Settings, elapsed_ms: Callable[[], int], run: Callable[[], GradingResult]
+) -> GradingResult:
+    """What ``run`` returns; whatever goes wrong in it becomes an outcome of the submission too."""
+    try:
+        return run()
+    except InvalidSubmissionError as exc:
+        return _derive_result(
+            base,
+            "INVALID_SUBMISSION",
+            duration_ms=elapsed_ms(),
+            score=0.0,
+            error_reason=sanitize_utf8_text(str(exc))[:MAX_ERROR_REASON_LENGTH],
+        )
+    except (InfraToolError, InfraConfigError) as exc:
+        reason = str(exc)
+    except Exception as exc:  # noqa: BLE001 — prevents worker crashes from leaving rows stuck in RUNNING
+        reason = f"Unexpected grading error: {type(exc).__name__}: {exc}"
+    return _derive_result(
+        base, "INFRA_ERROR", duration_ms=elapsed_ms(), error_reason=_sanitize_error_reason(reason, settings)
+    )
+
+
 def execute_grading(
     submission_id: str,
     task: TaskSpec,
@@ -531,8 +555,8 @@ def execute_grading(
             running, "INFRA_ERROR", duration_ms=elapsed_ms(), error_reason="The submission was deleted"
         )
 
-    try:
-        final_result = _run_phases(
+    def run() -> GradingResult:
+        return _run_phases(
             base=running,
             task=task,
             submission_dir=submission_dir,
@@ -542,30 +566,9 @@ def execute_grading(
             tests_root=tests_root,
             trial=trial,
         )
-    except InvalidSubmissionError as exc:
-        final_result = _derive_result(
-            running,
-            "INVALID_SUBMISSION",
-            duration_ms=elapsed_ms(),
-            score=0.0,
-            error_reason=sanitize_utf8_text(str(exc))[:MAX_ERROR_REASON_LENGTH],
-        )
-    except (InfraToolError, InfraConfigError) as exc:
-        final_result = _derive_result(
-            running,
-            "INFRA_ERROR",
-            duration_ms=elapsed_ms(),
-            error_reason=_sanitize_error_reason(str(exc), settings),
-        )
-    except Exception as exc:  # noqa: BLE001 — prevents worker crashes from leaving rows stuck in RUNNING
-        final_result = _derive_result(
-            running,
-            "INFRA_ERROR",
-            duration_ms=elapsed_ms(),
-            error_reason=_sanitize_error_reason(
-                f"Unexpected grading error: {type(exc).__name__}: {exc}", settings
-            ),
-        )
+
+    try:
+        final_result = _graded(running, settings, elapsed_ms, run)
     finally:
         if trial:
             cleanup_tree(submission_dir)
@@ -577,6 +580,49 @@ def execute_grading(
         active_explainer,
         update_existing=True,
     )
+
+
+def grade_again(
+    current: GradingResult, files: Mapping[str, bytes], resolved: ResolvedTask, settings: Settings
+) -> GradingResult:
+    """Grade the stored files of ``current`` by ``resolved``; nothing is written to the database.
+
+    The files go the way of a new submission, but as a copy, which is removed afterwards.
+    """
+    elapsed_ms = start_stopwatch()
+    task = resolved.spec
+    base = _new_result(
+        task,
+        current.submission_id,
+        current.student_name,
+        current.filename,
+        "RUNNING",
+        created_at=current.created_at,
+        task_version=resolved.version,
+    )
+
+    def run() -> GradingResult:
+        staged = Path(tempfile.mkdtemp(prefix=f"{RUN_DIR_PREFIX}{os.getpid()}_again_"))
+        try:
+            ingested = ingest_files(staged / "submission", task.entry_file, files, file_name=current.filename)
+            return _run_phases(
+                base=base,
+                task=task,
+                submission_dir=ingested.submission_dir,
+                settings=settings,
+                owner="web",
+                elapsed_ms=elapsed_ms,
+                tests_root=resolved.root,
+                trial=False,
+            )
+        finally:
+            cleanup_tree(staged)
+
+    result = _graded(base, settings, elapsed_ms, run)
+    if result.status == "SANDBOX_ERROR":
+        # A container that was stopped from outside looks the same, and a good score would become 0.
+        result = _graded(base, settings, elapsed_ms, run)
+    return result.model_copy(update={"graded_at": _now_iso()})
 
 
 def grade_submission(

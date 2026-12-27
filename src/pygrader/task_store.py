@@ -159,14 +159,17 @@ class TaskStore:
             raise InfraConfigError(f"Task ID mismatch in {task_id} v{version}: got {spec.id}")
         return ResolvedTask(spec=spec, root=root.resolve(), version=version, source="web")
 
-    def resolve_published(self, task_id: str) -> ResolvedTask:
-        """Return the version students may use; built-in ids take precedence."""
+    def resolve_published(self, task_id: str, *, even_hidden: bool = False) -> ResolvedTask:
+        """Return the version students may use; built-in ids take precedence.
+
+        ``even_hidden``: for the teacher, who often corrects the tests after the last day.
+        """
         if self.is_builtin(task_id):
             spec = load_task(task_id, self.builtin_dir)
             root = (self.builtin_dir / task_id).resolve()
             return ResolvedTask(spec=spec, root=root, version=None, source="builtin")
         meta = self.read_meta(task_id)
-        if meta.hidden or meta.published_version is None:
+        if meta.published_version is None or (meta.hidden and not even_hidden):
             raise TaskNotFoundError(f"Task not found: {task_id}")
         return self.resolve_version(task_id, meta.published_version)
 

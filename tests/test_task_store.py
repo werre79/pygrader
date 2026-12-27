@@ -50,6 +50,18 @@ def test_create_version_writes_immutable_versions_atomically(tmp_path: Path) -> 
     assert (versions / "v1/reference/solution.py").read_bytes() == REFERENCE[1]
 
 
+def test_hidden_task_is_found_when_asked_for(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    _create(store)
+    with pytest.raises(TaskNotFoundError):
+        store.resolve_published("demo_sum", even_hidden=True)  # a draft has no works yet
+    store.publish("demo_sum", 1)
+    store.set_hidden("demo_sum", True)
+    assert store.resolve_published("demo_sum", even_hidden=True).version == 1
+    with pytest.raises(TaskNotFoundError):
+        store.resolve_published("demo_sum")
+
+
 def test_unpublished_or_hidden_web_task_is_not_public(tmp_path: Path) -> None:
     store = _store(tmp_path)
     _create(store)

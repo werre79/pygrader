@@ -5,7 +5,7 @@ import zipfile
 
 import pytest
 
-from pygrader.ingest import InvalidSubmissionError, ingest_submission
+from pygrader.ingest import InvalidSubmissionError, ingest_files, ingest_submission
 
 
 def _make_zip(entries: list[tuple[str, bytes, int | None]]) -> bytes:
@@ -278,3 +278,16 @@ def test_ingest_zip_allows_stdlib_names_inside_own_package(tmp_path):
         tmp_path / "pkg", "calc/__init__.py", file_name="calc.zip", file_bytes=archive
     )
     assert (res.submission_dir / "calc" / "json.py").is_file()
+
+
+def test_ingest_files_takes_accepted_files_again(tmp_path):
+    one = ingest_files(tmp_path / "one", "lab.py", {"solution.py": b"x = 1\r\n"}, file_name="work.py")
+    assert one.python_files == [tmp_path / "one/lab.py"]
+    assert (tmp_path / "one/lab.py").read_bytes() == b"x = 1\r\n"
+
+    files = {"pkg/__init__.py": b"", "pkg/core.py": b"x = 1\n", "data.csv": b"\xff\x00"}
+    ingest_files(tmp_path / "many", "pkg/core.py", files, file_name="Work.ZIP")
+    stored = {p.relative_to(tmp_path / "many").as_posix(): p.read_bytes() for p in (tmp_path / "many").rglob("*.*")}
+    assert stored == files
+    with pytest.raises(InvalidSubmissionError, match="lab.py"):
+        ingest_files(tmp_path / "other", "lab.py", files, file_name="work.zip")
