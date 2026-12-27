@@ -147,11 +147,13 @@ def test_module_of_the_submission_named_like_a_hidden_package(tmp_path: Path) ->
 
 
 def test_submission_that_crashes_the_tests(tmp_path: Path) -> None:
-    """numpy ends the process that adds to an array inside itself, so this is not a trouble of Docker."""
-    program = "import numpy as np\nitems = np.array([1, 2], object)\ndef get(): return items\ndef change(): {}\n"
-    suite = "import solution\ndef test_a():\n    items = solution.get()\n    solution.change()\n    assert (items + 1)[1] == 3\n"
+    """A library may end the process of the tests on some data: this is not a trouble of Docker.
+
+    numpy does so with an array inside itself, but not every time, so here the test ends the process.
+    """
+    suite = "import os, solution\ndef test_a():\n    if solution.f() == 2:\n        os.abort()\n"
     reason = "The submission's data crashed the tests"
-    result = _grade(tmp_path, program.format("pass"), suite, program.format("items[0] = items"), reason=reason)
+    result = _grade(tmp_path, "def f(): return 1\n", suite, "def f(): return 2\n", reason=reason)
     assert (result.verdict, result.passed, result.total) == ("SANDBOX_ERROR", 0, 1)
 
 
