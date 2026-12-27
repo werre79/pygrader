@@ -181,11 +181,15 @@ def _noticed(change: Callable[..., None]) -> Callable[..., None]:
 
     def noticed(owner: Any, name: str, *value: Any) -> None:
         __tracebackhide__ = True
-        alone = isinstance(owner, WatchedModule) or (owner is sys and name in _OWN_OF_SYS) or PEER.is_busy()
-        if alone or not libraries.place_of(owner)[0]:
+        cls = type(owner)
+        if cls is WatchedModule or (owner is sys and name in _OWN_OF_SYS) or PEER.is_busy():
             change(owner, name, *value)
-        else:
+        elif libraries.place_of(owner)[0]:
             _replace(owner, name, *value or (wire.GONE,))
+        elif wire.is_data_of_library(cls) and callable(getattr(cls, name, None)):
+            PEER.refuse(f"a test cannot replace {name}() of one {cls.__name__}, only of the class")
+        else:
+            change(owner, name, *value)
 
     return noticed
 

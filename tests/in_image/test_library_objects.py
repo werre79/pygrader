@@ -474,6 +474,27 @@ def test_replaced_functions(tmp_path: Path) -> None:
     assert {test for test, outcome in alone["by library"].items() if outcome != "passed"} == {f"test_{t}" for t in fails.split()}
 
 
+def test_ban_on_a_method_of_one_table(tmp_path: Path) -> None:
+    """The submission gets a table of its own, where nothing is forbidden. So the test is refused."""
+    program = "def rows(df): return len(df.groupby('a'))\n"
+    suite = """
+import pandas as pd
+import solution
+def forbidden(*args, **kwargs): raise AssertionError("not allowed in this task")
+def test_ban(monkeypatch):
+    table = pd.DataFrame({"a": [1, 1]})
+    monkeypatch.setattr(table, "groupby", forbidden)
+    solution.rows(table)
+def test_part_that_is_data(monkeypatch):
+    table = pd.DataFrame({"b": [1, 1]})
+    monkeypatch.setattr(table, "columns", ["a"])
+    assert solution.rows(table) == 1
+"""
+    trial = run_local(write_files(tmp_path / "s", program), write_files(tmp_path / "t", suite, "test_t.py"), libraries=ALL)
+    (failed,) = [test for test in trial["tests"] if test["outcome"] != "passed"]
+    assert failed["name"] == "test_ban" and "groupby() of one DataFrame" in failed["message"]
+
+
 # ---- what does not work -------------------------------------------------------------------------
 
 LIMITS_PROGRAM = """
