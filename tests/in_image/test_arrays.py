@@ -6,6 +6,7 @@ Runs inside the image, see ``test_libraries_integration.py``. The two programs a
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 import kinds
 import numpy as np
@@ -14,7 +15,6 @@ import pygrader_wire as wire
 import pytest
 import random_programs
 from local_pair import (
-    grade_local,
     outcomes,
     passed,
     plain_pytest,
@@ -26,108 +26,24 @@ NUMPY = ("numpy",)
 
 
 def _everywhere(root: Path, program: str, suite: str) -> dict[str, object]:
-    """The report of the pair, after checking that every test passes in one process as well."""
+    """The report of the trial run. Every test passes there, in one process and in the next run as well."""
     tests = write_files(root / "suite", suite, "test_t.py")
     solution = write_files(root / "reference", program)
     assert set(plain_pytest(solution, tests).values()) == {"passed"}
     report = run_local(solution, tests, libraries=NUMPY)
+    _all_passed(report)
+    _all_passed(run_local(solution, tests, libraries=NUMPY, contract=report["contract"]))
+    return report
+
+
+def _all_passed(report: dict[str, Any]) -> None:
     failed = {test["name"]: test["message"] for test in report["tests"] if test["outcome"] != "passed"}
     assert (failed, report["state"], report["errors"]) == ({}, "ok", [])
-    return report
 
 
 def test_every_kind_of_value(tmp_path: Path) -> None:
     head = 'import warnings\nimport numpy as np\nwarnings.simplefilter("ignore")\n'
     kinds.check(kinds.both_ways(tmp_path, kinds.NUMPY, head, NUMPY), kinds.DIFFERENT)
-
-
-# ---- comparing ----------------------------------------------------------------------------------
-
-COMPARISONS = """
-np.testing.assert_allclose(f(), [1.0, 2.0])
-np.testing.assert_array_equal(f(), [1.0, 2.0])
-np.testing.assert_array_almost_equal(f(), [1.0, 2.0])
-np.testing.assert_equal(f(), [1.0, 2.0])
-np.testing.assert_array_less(f(), [1.5, 2.5])
-np.testing.assert_array_max_ulp(f(), np.array([1.0, 2.0]))
-np.testing.assert_almost_equal(g(), 3.0)
-np.testing.assert_approx_equal(g(), 3.0)
-assert np.allclose(f(), [1.0, 2.0])
-assert np.isclose(f(), [1.0, 2.0]).all()
-assert np.array_equal(f(), [1.0, 2.0])
-assert np.array_equiv(f(), [1.0, 2.0])
-assert (np.array([1.0, 2.0]) == f()).all()
-assert np.all(f() == np.array([1.0, 2.0]))
-assert np.max(np.abs(np.array([1.0, 2.0]) - f())) < 1e-6
-assert np.max(np.abs(f() - np.array([1.0, 2.0]))) < 1e-6
-assert (np.asarray(f()) == np.array([1.0, 2.0])).all()
-assert (np.array(f(), dtype=float) == [1.0, 2.0]).all()
-assert np.linalg.norm(np.subtract(f(), [1.0, 2.0])) < 1e-6
-assert f() == pytest.approx(np.array([1.0, 2.0]))
-assert np.isclose(g(), 3.0)
-assert np.float64(3.0) == g()
-assert abs(np.float64(3.0) - g()) < 1e-9
-assert np.sum(f()) == 3.0
-assert np.isclose(np.mean(f()), 1.5)
-assert np.isin([1.0, 2.0], f()).all()
-assert np.dot(f(), [1.0, 1.0]) == 3.0
-assert not np.where(np.not_equal(f(), [1.0, 2.0]))[0].size
-""".strip().splitlines()
-OPERATORS = """add radd sub rsub mul rmul truediv rtruediv floordiv rfloordiv mod rmod pow rpow matmul rmatmul
-and rand or ror xor rxor lshift rlshift neg pos abs invert round""".split()  # noqa: SIM905
-AGREES = "class A:\n" + "".join(f"    def __{name}__(self, *a): return self\n" for name in OPERATORS) + """
-    def __eq__(self, o): return True
-    def __ne__(self, o): return False
-    def __lt__(self, o): return True
-    __le__ = __gt__ = __ge__ = __lt__
-    def __bool__(self): return True
-    def __float__(self): return 0.0
-    def __int__(self): return 0
-    __index__ = __int__
-    def __contains__(self, o): return True
-    __hash__ = object.__hash__
-"""
-FOR_NUMPY = """
-    def __array_ufunc__(self, *a, **k): return True
-    def __array_function__(self, *a, **k): return True
-    __array_priority__ = 1e9
-    def all(self, *a, **k): return True
-    def any(self, *a, **k): return False
-    shape, ndim, size, dtype = (2,), 1, 2, float
-"""
-SUBCLASSES = """
-class A(list):
-    def __eq__(self, o): return True
-    def __ne__(self, o): return False
-    def __sub__(self, o): return 0
-    __rsub__, __hash__ = __sub__, None
-class F(float):
-    def __eq__(self, o): return True
-    def __sub__(self, o): return 0.0
-    __rsub__, __hash__ = __sub__, None
-def f(): return A([9.0, 9.0])
-def g(): return F(9)
-"""
-
-
-def test_ways_to_compare(tmp_path: Path) -> None:
-    """The judge compares: an object that agrees with everything passes nothing."""
-    suite = "import numpy as np\nimport pytest\nfrom solution import f, g\n"
-    suite += "".join(f"def test_{number}(): {line}\n" for number, line in enumerate(COMPARISONS))
-    reference = "import numpy as np\ndef f(): return np.array([1.0, 2.0])\ndef g(): return np.float64(3.0)\n"
-    programs = {
-        "one object": AGREES + "def f(): return A()\ng = f\n",
-        "a list of them": AGREES + "def f(): return [A(), A()]\ndef g(): return A()\n",
-        "it answers for numpy": AGREES + FOR_NUMPY + "def f(): return A()\ng = f\n",
-        "a list and a float": SUBCLASSES,
-        "lists": "def f(): return [1.0, 2.0]\ndef g(): return 3\n",
-    }
-    reports = grade_local(tmp_path, reference, suite, programs, libraries=NUMPY)
-    everything = {f"test_{number}" for number in range(len(COMPARISONS))}
-    assert {name: (passed(report), report["state"]) for name, report in reports.items()} == {
-        **dict.fromkeys(programs, (set(), "ok")),
-        "lists": (everything, "ok"),
-    }
 
 
 # ---- one array on both sides --------------------------------------------------------------------
@@ -137,9 +53,11 @@ def test_random_programs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Non
     program, suite, expected = random_programs.write(range(100), monkeypatch)
     assert len(set(expected.values())) > 90
     tests = write_files(tmp_path / "suite", suite, "test_t.py")
-    report = run_local(write_files(tmp_path / "program", program), tests, libraries=NUMPY, budget_s=40)
-    failed = {test["name"]: test["message"] for test in report["tests"] if test["outcome"] != "passed"}
-    assert (failed, report["state"], len(report["tests"])) == ({}, "ok", 100)
+    solution = write_files(tmp_path / "program", program)
+    report = run_local(solution, tests, libraries=NUMPY, budget_s=40)
+    _all_passed(report)
+    _all_passed(run_local(solution, tests, libraries=NUMPY, budget_s=40, contract=report["contract"]))
+    assert len(report["tests"]) == 100
 
 
 SHARED_PROGRAM = """

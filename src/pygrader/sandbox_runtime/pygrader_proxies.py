@@ -47,9 +47,9 @@ class UnexpectedObjectError(Exception):
     """A test let a function or an object of the submission answer for plain data."""
 
 
-def unexpected(what: str, place: str) -> UnexpectedObjectError:
+def unexpected(what: str, place: str, expected: str = "plain data") -> UnexpectedObjectError:
     place = place.lstrip(".") or "the submission"
-    return UnexpectedObjectError(f"{place} gives {what}, but in the reference solution it gives plain data")
+    return UnexpectedObjectError(f"{place} gives {what}, but in the reference solution it gives {expected}")
 
 
 def describe(error: BaseException) -> str:
@@ -451,16 +451,22 @@ class Missing:
     __radd__ = __rsub__ = __rmul__ = __str__ = __enter__ = __instancecheck__ = _pg_fail
     __hash__ = object.__hash__
 
+    def __deepcopy__(self, _memo: object) -> Any:
+        return self
+
 
 class Unexpected(Missing):
     """A function, a class, ... where the reference has plain data: to be ignored or given back."""
 
-    def __init__(self, peer: StudentPeer, what: str, place: str, value: object) -> None:
-        super().__init__(peer, unexpected(what, place))
+    def __init__(self, peer: StudentPeer, what: str, place: str, value: object, expected: str = "plain data") -> None:
+        super().__init__(peer, unexpected(what, place, expected))
         _SET(self, "_pg_value", value)
 
     def __bool__(self) -> bool:
         return bool(self._pg_value)
+
+    def __repr__(self) -> str:  # ``isinstance(x, list)`` cannot fail with this text
+        return f"<{self._pg_error}>"
 
 
 # ---- modules ------------------------------------------------------------------------------------

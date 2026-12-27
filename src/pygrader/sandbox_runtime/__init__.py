@@ -3,9 +3,10 @@
 ``pygrader_judge.py`` runs the tests, ``pygrader_student.py`` runs the submission, and
 ``pygrader_wire.py`` is the format they talk in. ``pygrader_proxies.py`` is what the tests hold in
 place of the submission's objects, ``pygrader_libraries.py`` loads what the task allows, and
-``pygrader_arrays.py`` adds the types of numpy to the format. They are mounted into the containers
-as plain files and never imported here, so they may use only the standard library (the judge also
-pytest, ``pygrader_arrays.py`` numpy).
+``pygrader_arrays.py`` adds the types of numpy to the format, ``pygrader_answers.py`` finds arrays
+that numpy would call equal to anything. They are mounted into the containers as plain files and
+never imported here, so they may use only the standard library (the judge also pytest, the last two
+also numpy).
 """
 
 from __future__ import annotations
@@ -22,6 +23,7 @@ RUNTIME_FILES = (
     "pygrader_wire.py",
     "pygrader_libraries.py",
     "pygrader_arrays.py",
+    "pygrader_answers.py",
     "pygrader_proxies.py",
     "pygrader_judge.py",
     "pygrader_student.py",

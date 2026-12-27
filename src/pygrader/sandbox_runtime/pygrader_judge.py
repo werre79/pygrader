@@ -57,6 +57,7 @@ from pygrader_proxies import (
     keep_origin,
     key_text,
     object_class,
+    unexpected,
 )
 
 CONNECT_TIMEOUT_S = 30.0
@@ -70,6 +71,8 @@ MAX_RECORDED_ROUTES = 20_000
 _NOT_DATA = frozenset(  # tags of ``decode_other``
     ("ref", "mod", "own", "type", "exc", "err", "ntclass", "inherited", "named")
 )
+
+_GIVES = frozenset(("call", "op", "set", "patch", "seed"))  # questions that bring data to the submission
 
 _STREAM_METHODS = frozenset(
     ("read", "readline", "write", "seek", "tell", "truncate", "flush", "close", "getvalue")
@@ -217,6 +220,11 @@ class StudentPeer(wire.Codec):
         self._contract = frozenset(contract["places"])
         self._mixed = frozenset(contract.get("mixed", ()))
         self._asked: dict[str, Any] = contract.get("asked") or {}
+        self._answers: Any = None
+        if libraries.is_library("numpy"):
+            from pygrader_answers import Answers
+
+            self._answers = Answers(None if self._record else contract.get("answers", {}))
         self.imported = imported_names(tests_dir)
         self.recorded: dict[str, Any] = {"modules": {}, "places": set()}
         self._plain_places: set[str] = set()
@@ -245,6 +253,10 @@ class StudentPeer(wire.Codec):
         self._origins: dict[int, tuple[Any, ...]] = {}
         self._attribute, self._ignored = "", False
         self._messages = 0
+        self._callbacks = 0  # that are running now, one inside another
+        self._changed: dict[int, Any] = {}  # shared lists and arrays, during one call
+        self._unfinished_call = False  # reading what such a list is like while a callback runs
+        self._stepped: set[int] = set()  # generators that were asked for an item
         self._busy = 0  # the thread that is writing or reading a message
         # Plain copies of objects, see ``base``: those that can change, until the submission runs again.
         self._copies: dict[int, Any] = {}
@@ -266,8 +278,10 @@ class StudentPeer(wire.Codec):
         """This thread is in the middle of a message: there can be no question to the submission now."""
         return self._busy == threading.get_ident()
 
-    def start_test(self) -> None:
+    def start_test(self, name: str) -> None:
         self.foul, self._new_test = None, True
+        if self._answers is not None:
+            self._answers.start(name)
         self._printed.clear()
 
     # -- values --
@@ -299,10 +313,12 @@ class StudentPeer(wire.Codec):
         super()._share(part, number)
 
     def _refill(self, number: int, part: Any, data: Any) -> None:
-        here = self._places, self._way, self._careful, self._ignored
+        here = self._places, self._way, self._careful, self._ignored, self._unfinished_call
         (self._places, self._way, self._careful), self._ignored = self._origins[number], False
+        self._unfinished_call = self._callbacks > 0
         super()._refill(number, part, data)
-        self._places, self._way, self._careful, self._ignored = here
+        self._places, self._way, self._careful, self._ignored, self._unfinished_call = here
+        self._changed[number] = part
 
     def _places_inside(self) -> tuple[str, ...]:
         items = tuple(map(items_of, self._places[:4]))
@@ -311,7 +327,7 @@ class StudentPeer(wire.Codec):
 
     def _read_item(self, data: Any, depth: int, *names: str) -> Any:
         way, self._way = self._way, (self._way, names)
-        value = self._dec(data, depth)
+        value = self._answer(self._dec(data, depth))
         self._saw((data,))
         self._way = way
         return value
@@ -324,6 +340,41 @@ class StudentPeer(wire.Codec):
         ):
             self._plain_places.update(self._places)
             self._plain_routes.update(map(_any_item, self._routes()))
+
+    def _answer(self, value: Any) -> Any:
+        """``value``, or what fails a test in its place when numpy would call it equal to anything.
+
+        A test may still ignore it, or see that it is false.
+        """
+        if self._answers is None or self._ignored or self._unfinished_call:
+            return value
+        if not self._places[0] or self._places[0].startswith("callback"):
+            return value
+        wrong = self._answers.look(value, self._routes)
+        return value if wrong is None else Unexpected(self, wrong[0], self._routes()[0], value, wrong[1])
+
+    def _look_at_changes(self) -> None:
+        """At the end of a call: before that a list may be empty for a moment, while a callback runs."""
+        for number, part in self._changed.items() if self._answers is not None else ():
+            if number in self._origins:
+                _places, self._way, _careful = self._origins[number]
+                if wrong := self._answers.look(part, self._routes):
+                    self.foul = str(unexpected(wrong[0], self._routes()[0], wrong[1]))
+        self._changed.clear()
+
+    def _look_inside(self, owner: Any, name: str, operands: tuple[Any, ...], count: Any) -> None:
+        """To numpy an object with items is an array, as a list is. And a generator may give no items."""
+        if self._answers is None or name not in ("len", "next", "getitem"):
+            return
+        first = name == "len" or (name == "getitem" and type(operands[1]) is int and operands[1] == 0)
+        if name == "next" and owner._pg_id not in self._stepped:
+            self._stepped.add(owner._pg_id)
+            first = True
+        if first and type(count) is int:
+            wrong = self._answers.look(range(count), lambda: tuple(chain.from_iterable(owner._pg_routes)))
+            if wrong is not None:
+                what = "generator" if name == "next" else type(owner).__name__
+                self.foul = str(unexpected(f"an empty {what}", self.spot(owner), wrong[1]))
 
     def dec_all(self, data: Any, depth: int) -> list[Any]:
         plain = type(data) is not list or wire.JSON_SCALARS.issuperset(map(type, data))
@@ -346,7 +397,7 @@ class StudentPeer(wire.Codec):
         places, self._places, pairs = self._places, self._places_inside(), []
         for raw_key, raw_value in data:
             key = self._read_item(raw_key, depth, "[key]")
-            name = "" if type(raw_value) in wire.JSON_SCALARS else f"[{key_text(key)}]"
+            name = "" if type(raw_value) in wire.JSON_SCALARS and not self._record else f"[{key_text(key)}]"
             pairs.append((key, self._read_item(raw_value, depth, name)))
         self._places = places
         return pairs
@@ -395,6 +446,9 @@ class StudentPeer(wire.Codec):
         finally:
             self._busy = 0
         self._saw((message["v"],))
+        value = self._answer(value)
+        if not self._callbacks:
+            self._look_at_changes()
         return value
 
     def encode_other(self, value: Any, depth: int) -> Any:
@@ -635,6 +689,7 @@ class StudentPeer(wire.Codec):
             "places": sorted(places),
             "mixed": sorted(mixed),
             "asked": {route: sorted(questions) for route, questions in asked.items()},
+            "answers": {} if self._answers is None else self._answers.facts(),
         }
 
     # -- exceptions --
@@ -740,7 +795,13 @@ class StudentPeer(wire.Codec):
 
     def op(self, name: str, operands: tuple[Any, ...], path: str, *, owner: Any = None, step: str = "") -> Any:
         __tracebackhide__ = True
-        return self._request("op", path, (operands,), owner=owner, step=step, n=name)
+        try:
+            result = self._request("op", path, (operands,), owner=owner, step=step, n=name)
+        except (StopIteration, IndexError):
+            self._look_inside(owner, name, operands, 0)
+            raise
+        self._look_inside(owner, name, operands, result if name == "len" else 2)
+        return result
 
     def leave(self, target: StudentObject, cls: type | None, exc: BaseException | None) -> Any:
         """``__exit__()``: it hides an error of the ``with`` block only where the reference does so too.
@@ -867,8 +928,10 @@ class StudentPeer(wire.Codec):
                 raise StudentGoneError(self.detail)
             self.calls += 1
             shown = wire.REPLACED.show(False)
+            # Where the reference has plain data there are no questions to an object.
+            gives = query in _GIVES and (query != "op" or (getattr(owner, "_pg_trusted", True) and len(value[0]) > 1))
             try:
-                result, error = self._exchange(query, value, header, place, routes, careful, attribute, ignored)
+                result, error = self._exchange(query, value, header, gives, place, routes, careful, attribute, ignored)
             finally:
                 wire.REPLACED.show(shown)
             broken, self._output_error = self._output_error, None
@@ -878,7 +941,7 @@ class StudentPeer(wire.Codec):
             raise error
         return result
 
-    def _exchange(self, query: str, value: Any, header: dict[str, Any], *origin: Any) -> tuple[Any, Any]:
+    def _exchange(self, query: str, value: Any, header: dict[str, Any], gives: bool, *origin: Any) -> tuple[Any, Any]:
         __tracebackhide__ = True
         if query == "call":
             args, named = value
@@ -894,6 +957,8 @@ class StudentPeer(wire.Codec):
             self._new_test, header["t"] = False, 1
         if query != "base":
             self._copies.clear()
+        if gives and self._answers is not None:
+            self._answers.give(value)
         parts = self.message(value, route=origin[1][-1], q=query, **header)
         try:
             return self._read(self._talk(parts), *origin)
@@ -961,6 +1026,8 @@ class StudentPeer(wire.Codec):
 
     def _serve(self, message: dict[str, Any]) -> list[Any]:
         """Answer a question the submission asks while it runs: a callback or ``input()``."""
+        self._callbacks += 1
+        given = self._answers and self._answers.given
         try:
             query, ref = message["q"], message["id"]
             name = getattr(self._exports[ref], "__qualname__", query)
@@ -987,6 +1054,10 @@ class StudentPeer(wire.Codec):
         except BaseException as exc:  # noqa: BLE001 - goes to the submission and may come back
             self._errors.append(exc)
             return self.message(x={"e": self.encode_other(exc, 0), "own": len(self._errors) - 1})
+        finally:
+            self._callbacks -= 1
+            if self._answers is not None:
+                self._answers.given = given  # one program asks more often than another
 
 
 def _new_exception(cls: type[BaseException], args: tuple[Any, ...]) -> BaseException:
@@ -1091,9 +1162,9 @@ class JudgePlugin:
         if report.failed:
             self.errors.append({"where": report.nodeid, "message": str(report.longrepr)[-MAX_MESSAGE_CHARS:]})
 
-    def pytest_runtest_logstart(self) -> None:
+    def pytest_runtest_logstart(self, nodeid: str) -> None:
         wire.REPLACED.show(True)
-        self.peer.start_test()
+        self.peer.start_test(_test_name(nodeid))
 
     def pytest_runtest_setup(self) -> None:
         self.peer.unread = (sys.stdout, sys.stderr)  # before any fixture, such as ``capsys``

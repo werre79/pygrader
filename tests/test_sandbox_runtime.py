@@ -922,7 +922,7 @@ def test_runtime_uses_only_the_standard_library() -> None:
     """
     import ast
 
-    libraries = {"pygrader_arrays.py": {"numpy"}}
+    libraries = {"pygrader_arrays.py": {"numpy"}, "pygrader_answers.py": {"numpy"}}
     for file in RUNTIME_DIR.glob("pygrader_*.py"):
         own = {file.stem for file in RUNTIME_DIR.glob("pygrader_*.py")} | {"pytest"} | libraries.get(file.name, set())
         for node in ast.walk(ast.parse(file.read_text(encoding="utf-8"))):
