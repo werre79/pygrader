@@ -1,7 +1,8 @@
-"""Wire format between the judge and the student process: length-prefixed JSON, data only.
+"""Wire format between the judge and the student process: JSON and the bytes of arrays, data only.
 
 Both containers run this file, so it uses nothing but the standard library. There is no pickle:
-whatever bytes the peer sends, a decoded value is built from the fixed list of types below.
+whatever bytes the peer sends, a decoded value is built from the fixed list of types below. Where a
+task allows a library, ``pygrader_arrays`` adds that library's types to the list.
 """
 
 from __future__ import annotations
@@ -29,6 +30,8 @@ from time import monotonic  # by name: a test may replace ``time.monotonic``
 from typing import Any
 
 MAX_FRAME_BYTES = 16 * 1024 * 1024
+MAX_RAW_BYTES = 32 * 1024 * 1024  # of arrays, beside the text of one message
+MIN_PACKED = 16  # so many numbers of a library in one list go as an array
 MAX_CONTAINERS = 500_000
 MAX_DEPTH = 64
 MAX_NAMEDTUPLE_FIELDS = 64
@@ -45,7 +48,8 @@ FROM_OBJECT = ("str", "repr", "format", "hash", "eq", "ne", "lt", "le", "gt", "g
 INHERITED = {f"__{name}__": getattr(object, f"__{name}__") for name in FROM_OBJECT}
 INHERITED_NAMES = {id(method): name for name, method in INHERITED.items()}
 
-_HEADER = struct.Struct(">I")
+_HEADER = struct.Struct(">II")  # the size of the text and of the bytes after it
+_SMALL = 64 * 1024  # bytes that are quicker to copy than to send alone
 _I64 = 2**63
 
 
@@ -121,54 +125,63 @@ def _arm(sock: socket.socket, deadline: float | None) -> None:
     sock.settimeout(left)
 
 
-def dump(message: dict[str, Any]) -> bytes:
-    raw = json.dumps(message, separators=(",", ":")).encode("ascii")
-    if len(raw) > MAX_FRAME_BYTES:
-        raise NotPlainError(f"value is too large to transfer ({len(raw)} bytes)")
-    return _HEADER.pack(len(raw)) + raw
+def dump(message: dict[str, Any], raw: Iterable[Any] = ()) -> list[Any]:
+    """The pieces of one frame; a big array is one of them, and not copied."""
+    text, raw = json.dumps(message, separators=(",", ":")).encode("ascii"), list(raw)
+    size = sum(map(len, raw))
+    if len(text) > MAX_FRAME_BYTES or size > MAX_RAW_BYTES:
+        raise NotPlainError(f"value is too large to transfer ({len(text) + size} bytes)")
+    return [_HEADER.pack(len(text), size) + text, *raw]
 
 
-def send_frame(sock: socket.socket, raw: bytes, deadline: float | None = None) -> None:
-    _arm(sock, deadline)
+def send_frame(sock: socket.socket, parts: Iterable[Any], deadline: float | None = None) -> None:
     try:
-        sock.sendall(raw)
+        for part in parts:
+            _arm(sock, deadline)
+            sock.sendall(part)
     except TimeoutError:
         raise DeadlineError from None
     except OSError:
         raise PeerClosedError from None
 
 
-def _recv_exact(sock: socket.socket, size: int, deadline: float | None) -> bytes:
-    chunks: list[bytes] = []
-    while size:
+def _recv_exact(sock: socket.socket, size: int, deadline: float | None) -> bytearray:
+    data = bytearray(size)
+    left = memoryview(data)
+    while left:
         _arm(sock, deadline)
         try:
-            chunk = sock.recv(min(size, 1 << 20))
+            received = sock.recv_into(left)
         except TimeoutError:
             raise DeadlineError from None
         except OSError:
             raise PeerClosedError from None
-        if not chunk:
+        if not received:
             raise PeerClosedError
-        chunks.append(chunk)
-        size -= len(chunk)
-    return b"".join(chunks)
+        left = left[received:]
+    return data
 
 
 def recv_frame(sock: socket.socket, deadline: float | None = None) -> dict[str, Any]:
-    (size,) = _HEADER.unpack(_recv_exact(sock, _HEADER.size, deadline))
-    if size > MAX_FRAME_BYTES:
+    size, raw_size = _HEADER.unpack(_recv_exact(sock, _HEADER.size, deadline))
+    if size > MAX_FRAME_BYTES or raw_size > MAX_RAW_BYTES:
         raise ProtocolError("frame is too large")
-    raw = _recv_exact(sock, size, deadline)
+    text = _recv_exact(sock, size, deadline)
+    return parse(text, _recv_exact(sock, raw_size, deadline))
+
+
+def parse(text: Any, raw: Any) -> dict[str, Any]:
+    """The message of a frame; the bytes that came beside the text are its ``raw``."""
     # Counting brackets first keeps a small hostile frame from inflating into gigabytes of objects.
-    if raw.count(b"[") + raw.count(b"{") > 4 * MAX_CONTAINERS:
+    if text.count(b"[") + text.count(b"{") > 4 * MAX_CONTAINERS:
         raise ProtocolError("frame has too many containers")
     try:
-        message = json.loads(raw)
+        message = json.loads(text)
     except (ValueError, RecursionError):
         raise ProtocolError("frame is not valid JSON") from None
     if type(message) is not dict:
         raise ProtocolError("frame is not an object")
+    message["raw"] = raw
     return message
 
 
@@ -221,7 +234,8 @@ class Codec:
     Lists, dicts and sets keep their identity. Each one that crosses gets the next number in a
     table that both processes keep in step, and from then on it is sent as that number. Every
     message also carries what this side has changed in them, so ``[[0] * 3] * 3`` or a method
-    that returns its internal list misbehaves in the tests as it would in one process.
+    that returns its internal list misbehaves in the tests as it would in one process. Arrays of a
+    library are shared in the same way, see ``KINDS``.
     """
 
     def __init__(self) -> None:
@@ -231,32 +245,81 @@ class Codec:
         self._wrappers: dict[int, Any] = {}  # the ``UserDict`` whose ``data`` has this number
         self._next = 0
         self._budget = MAX_CONTAINERS
+        self._unfinished: set[int] = set()  # arrays whose items are being written
+        self._raw: list[Any] | None = None  # bytes for the message being written, None when there is none
+        self._raw_size = 0
+        self._given: Any = b""  # bytes of the message being read
+        self._taken = 0
 
     # -- messages --
 
-    def message(self, value: object = None, **header: Any) -> bytes:
+    def message(self, value: object = None, **header: Any) -> list[Any]:
         """One frame: ``value`` and every change made here since the previous message."""
         first, self._budget = self._next, MAX_CONTAINERS
-        changed = [n for n, part in self._shared.items() if not _unchanged(part, self._contents[n])]
+        self._raw, self._raw_size = [], 0
+        changed = self._changes()
         try:
             if changed:
                 header["m"] = [[n, self._enc_inside(self._shared[n])] for n in changed]
             header["v"] = self._enc(value, 0)
-            raw = dump(header)
+            parts = dump(header, self._raw)
         except BaseException:
             self.release(range(first, self._next))
             self._next = first
             raise
+        finally:
+            self._raw = None
         self._note(changed, first)
-        return raw
+        return parts
+
+    def _changes(self) -> list[int]:
+        """The numbers of what is no longer as the peer knows it."""
+        changed = [n for n, part in self._shared.items() if not _unchanged(part, self._contents[n])]
+        for number in changed[:]:
+            part, before = self._shared[number], self._contents[number]
+            kind = KINDS.get(container_kind(type(part)))
+            if kind is not None and kind.is_another(part, before):
+                del self._numbers[id(part)]
+                self._shared[number], self._contents[number] = before, kind.keep(before)
+                self._numbers[id(before)] = number
+                changed.remove(number)
+        return changed
+
+    def put(self, data: Any) -> Any:
+        """Send these bytes beside the text; the answer tells ``take`` where they are."""
+        if self._raw is None:  # a value that is described on its own, such as a default of a function
+            return _b64(data)
+        start, size = self._raw_size, len(data)
+        if size >= _SMALL:
+            self._raw.append(memoryview(data))
+        elif self._raw and type(self._raw[-1]) is bytearray:
+            self._raw[-1] += data
+        else:
+            self._raw.append(bytearray(data))
+        self._raw_size += size
+        return [start, size]
+
+    def take(self, place: Any) -> Any:
+        """The bytes of ``put``, in the same order: none twice, or a short message could ask for gigabytes."""
+        if type(place) is str:
+            return base64.b64decode(place, validate=True)
+        start, size = place
+        if type(start) is not int or type(size) is not int or start != self._taken:
+            raise ProtocolError("malformed place of bytes")
+        if not 0 <= size <= len(self._given) - start:
+            raise ProtocolError("bytes that were not sent")
+        self._taken += size
+        return memoryview(self._given)[start : start + size]
 
     def unpack(self, message: dict[str, Any]) -> Any:
         """The value inside a peer's message, after applying the changes it carries."""
         first, changed = self._next, []
+        self._given, self._taken = message.get("raw", b""), 0
         try:
             for number, data in message.get("m") or ():
                 part = self._shared[number]
-                container_kind(type(part)).clear(part)
+                if container_kind(type(part)) not in KINDS:
+                    container_kind(type(part)).clear(part)
                 self._refill(number, part, data)
                 changed.append(number)
             value = self._dec(message["v"], 0)
@@ -264,6 +327,8 @@ class Codec:
             raise ProtocolError(f"malformed message: {type(exc).__name__}") from None
         except RecursionError:
             raise ProtocolError("value is nested too deeply") from None
+        finally:
+            self._given = b""
         self._note(changed, first)
         return value
 
@@ -292,15 +357,23 @@ class Codec:
     def shared(self, number: int) -> Any:
         return self._wrappers.get(number, self._shared[number])
 
-    def _share(self, part: Any) -> None:
-        self._shared[self._next] = part
-        self._numbers[id(part)] = self._next
+    def _reserve(self) -> int:
+        """The next number, for a value whose items have to be read before it can be made."""
         self._next += 1
+        return self._next - 1
+
+    def _share(self, part: Any, number: int | None = None) -> None:
+        number = self._reserve() if number is None else number
+        self._shared[number] = part
+        self._numbers[id(part)] = number
 
     def _note(self, changed: list[int], first: int) -> None:
         for number in (*changed, *range(first, self._next)):
             part = self._shared[number]
-            self._contents[number] = bytes(part) if isinstance(part, bytearray) else list(_items(part))
+            kind = container_kind(type(part))
+            self._contents[number] = (
+                KINDS[kind].keep(part) if kind in KINDS else bytes(part) if kind is bytearray else list(_items(part))
+            )
 
     # -- values --
 
@@ -324,6 +397,8 @@ class Codec:
     def decode_other(self, tag: str, data: dict[str, Any]) -> Any:
         if tag == "inherited":
             return INHERITED[data["n"]]
+        if tag == "named":
+            return NAMED[data["v"]]
         raise ProtocolError("unknown value tag")
 
     def namedtuple(self, name: str, fields: tuple[str, ...], values: list[Any]) -> Any:
@@ -337,7 +412,7 @@ class Codec:
             return value if -_I64 <= value < _I64 else {"t": "int", "v": hex(value)}
         if kind is float:
             return value if math.isfinite(value) else {"t": "float", "v": repr(value)}
-        if kind in _MUTABLE:
+        if kind in _MUTABLE or kind in KINDS:
             return self._enc_container(value, depth)
         self._spend(depth)
         encoder = _ENCODERS.get(kind)
@@ -354,21 +429,37 @@ class Codec:
 
     def _enc_container(self, part: Any, depth: int) -> Any:
         number = self._numbers.get(id(part))
+        if number in self._unfinished:  # the other side makes an array after its items
+            raise NotPlainError(f"an object of type {type(part).__name__} contains itself")
         if number is not None:
             return {"t": "same", "v": number}
         self._spend(depth)
-        self._share(part)
-        return _ENCODERS[container_kind(type(part))](self, part, depth + 1)
+        self._share(part, number := self._reserve())
+        kind = container_kind(type(part))
+        if kind in KINDS:
+            self._unfinished.add(number)
+        try:
+            return _ENCODERS[kind](self, part, depth + 1)
+        finally:
+            self._unfinished.discard(number)
 
-    def enc_all(self, values: Any, depth: int) -> list[Any]:
-        if type(values) is list and _is_json_as_is(values):
-            return values
+    def enc_all(self, values: Any, depth: int) -> Any:
+        """A list of the encoded items, or one array for a long list of numbers of a library."""
+        if type(values) is list:
+            kinds = set(map(type, values))
+            if _is_json_as_is(values, kinds):
+                return values
+            if len(kinds) == 1 and len(values) >= MIN_PACKED and (pack := PACKED.get(*kinds)):
+                return pack(self, values)
         return [self._enc(item, depth) for item in values]
 
     def enc_pairs(self, mapping: Any, depth: int) -> list[Any]:
         return [[self._enc(k, depth), self._enc(v, depth)] for k, v in _inside(mapping)]
 
     def _enc_inside(self, part: Any) -> Any:
+        kind = container_kind(type(part))
+        if kind in KINDS:
+            return KINDS[kind].whole(self, part, 1)
         if isinstance(part, dict):
             return self.enc_pairs(part, 1)
         return _b64(part) if isinstance(part, bytearray) else self.enc_all(_inside(part), 1)
@@ -379,7 +470,7 @@ class Codec:
             return data
         if depth > 2 * MAX_DEPTH:
             raise ProtocolError("value is nested too deeply")
-        if kind is list:
+        if kind is list or data.get("t") == "many":
             result: list[Any] = []
             self._share(result)
             result.extend(self.dec_all(data, depth + 1))
@@ -396,6 +487,8 @@ class Codec:
             raise ProtocolError(f"malformed {tag} value: {type(exc).__name__}") from None
 
     def dec_all(self, data: Any, depth: int) -> list[Any]:
+        if type(data) is dict:
+            return _DECODERS["many"](self, data["v"], data, depth)
         if type(data) is not list:
             raise ProtocolError("expected a list")
         if JSON_SCALARS.issuperset(map(type, data)):
@@ -415,7 +508,9 @@ class Codec:
 
     def _fill(self, part: Any, data: Any, depth: int) -> None:
         kind = container_kind(type(part))
-        if kind in _DICTS:
+        if kind in KINDS:
+            _checked(KINDS[kind].refill)(self, part, data)
+        elif kind in _DICTS:
             for key, value in self.dec_pairs(data, depth):
                 kind.__setitem__(part, key, value)
         elif kind is bytearray:
@@ -426,6 +521,97 @@ class Codec:
             kind.extend(part, self.dec_all(data, depth))
 
 
+# ---- types of a library -------------------------------------------------------------------------
+
+
+class Kind:
+    """Does for a value that can change in place, such as an array, what this file does for lists."""
+
+    def whole(self, codec: Codec, value: Any, depth: int) -> dict[str, Any]:
+        """All of the value as JSON: ``{"t": tag, "v": ...}``."""
+        raise NotImplementedError
+
+    def make(self, codec: Codec, v: Any, data: dict[str, Any], depth: int) -> Any:
+        """The value again, from what ``whole`` gave."""
+        raise NotImplementedError
+
+    def keep(self, value: Any) -> Any:
+        """What the value is like now, for ``unchanged``."""
+        raise NotImplementedError
+
+    def unchanged(self, value: Any, before: Any) -> bool:
+        raise NotImplementedError
+
+    def is_another(self, _value: Any, _before: Any) -> bool:
+        """Whether a change is one that the other side cannot repeat.
+
+        Then the value is a new one from here on, and the other side goes on with the old one. In
+        this case ``keep`` has to give a copy of the value.
+        """
+        return False
+
+    def refill(self, codec: Codec, value: Any, data: dict[str, Any]) -> None:
+        """Make the value equal to the other side's copy, from what ``whole`` gave there."""
+        raise NotImplementedError
+
+
+KINDS: dict[type, Kind] = {}
+PACKED: dict[type, Callable[[Codec, list[Any]], Any]] = {}  # numbers: many in a list go as one array
+# Classes of plain data and functions of numbers. The submission may send only these by name: any
+# other class or function would run in the judge's process.
+NAMED: dict[str, Any] = {}
+NAMES: dict[int, str] = {}  # their names by id()
+
+
+def share_name(name: str, value: Any) -> None:
+    NAMED[name] = value
+    NAMES.setdefault(id(value), name)
+
+
+def add_values(
+    tag: str,
+    classes: Iterable[type],
+    write: Callable[[Codec, Any, int], Any],
+    read: Callable[[Codec, Any, dict[str, Any], int], Any],
+) -> None:
+    """Plain data that cannot change. ``write`` gives ``{"t": tag, "v": ...}``."""
+    global PLAIN_NAMES
+    for cls in classes:
+        _ENCODERS[cls] = write
+        PLAIN_NAMES |= set(dir(cls))
+    _DECODERS[tag] = _checked(read)
+
+
+def add_kind(tag: str, classes: Iterable[type], kind: Kind) -> None:
+    """Plain data that both sides share as they share a list, see ``KINDS``."""
+
+    def read(codec: Codec, v: Any, data: dict[str, Any], depth: int) -> Any:
+        number = codec._reserve()  # as on the other side: before the numbers of what is inside
+        value = kind.make(codec, v, data, depth)
+        codec._share(value, number)
+        return value
+
+    KINDS.update(dict.fromkeys(classes := list(classes), kind))
+    container_kind.cache_clear()
+    add_values(tag, classes, kind.whole, read)
+
+
+def _checked(read: Callable[..., Any]) -> Callable[..., Any]:
+    """Whatever error a library finds in the data, the peer has sent something wrong."""
+
+    def checked(*args: Any) -> Any:
+        try:
+            return read(*args)
+        except (ProtocolError, RecursionError):
+            raise
+        except Exception as exc:  # noqa: BLE001 - a library has errors of its own, MemoryError among them
+            raise ProtocolError(f"malformed data of a library: {type(exc).__name__}") from None
+
+    return checked
+
+
+# ---- types of the standard library --------------------------------------------------------------
+
 JSON_SCALARS = frozenset({type(None), bool, int, float, str})
 _DICTS = frozenset({dict, collections.OrderedDict, collections.Counter, collections.defaultdict})
 _MUTABLE = _DICTS | {list, set, bytearray, collections.deque}
@@ -434,7 +620,7 @@ _MUTABLE = _DICTS | {list, set, bytearray, collections.deque}
 @functools.cache
 def container_kind(cls: type) -> Any:
     """The container ``cls`` is built on, if any: its methods reach what is inside, whatever ``cls`` overrides."""
-    return next((base for base in cls.__mro__ if base in _MUTABLE), None)
+    return next((base for base in cls.__mro__ if base in _MUTABLE or base in KINDS), None)
 
 
 def _inside(part: Any) -> Any:
@@ -445,9 +631,8 @@ def _inside(part: Any) -> Any:
     return kind.items(part) if kind in _DICTS else kind.__iter__(part)
 
 
-def _is_json_as_is(items: list[Any]) -> bool:
+def _is_json_as_is(items: list[Any], kinds: set[type]) -> bool:
     """Whether JSON keeps every item exactly; written without a loop, for lists of numbers."""
-    kinds = set(map(type, items))
     if kinds == {int}:
         return min(items) >= -_I64 and max(items) < _I64
     if kinds == {float}:
@@ -460,9 +645,12 @@ def _items(part: Any) -> Iterable[Any]:
 
 
 def _unchanged(part: Any, before: Any) -> bool:
-    if isinstance(part, bytearray):
+    kind = container_kind(type(part))
+    if kind in KINDS:
+        return KINDS[kind].unchanged(part, before)
+    if kind is bytearray:
         return bytes(part) == before
-    size = container_kind(type(part)).__len__(part)
+    size = kind.__len__(part)
     return (2 * size if isinstance(part, dict) else size) == len(before) and all(
         map(operator.is_, _items(part), before)
     )
@@ -565,6 +753,9 @@ _BASES: tuple[tuple[type | tuple[type, ...], Callable[[Any], Any]], ...] = (
 def base_value(value: Any) -> Any:
     """A plain copy of an object whose class extends int, str, list, ..."""
     kind = container_kind(type(value))
+    if kind in KINDS:
+        alone = Codec()
+        return alone._dec(alone.enc_base(value), 0)
     if kind is collections.deque:
         return kind(_inside(value), value.maxlen)
     if kind is collections.defaultdict:

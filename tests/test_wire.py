@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import array
 import collections
 import datetime
 import decimal
@@ -27,7 +28,14 @@ class Ends:
 
     def send(self, value: Any, *, back: bool = False) -> Any:
         sender, receiver = (self.b, self.a) if back else (self.a, self.b)
-        return receiver.unpack(json.loads(sender.message(value)[4:]))
+        return receiver.unpack(_message(sender.message(value)))
+
+
+def _message(parts: list[Any]) -> dict[str, Any]:
+    """What ``recv_frame`` makes of a message that ``send_frame`` has sent."""
+    frame = b"".join(parts)
+    size, _ = struct.unpack(">II", frame[:8])
+    return wire.parse(frame[8 : 8 + size], frame[8 + size :])
 
 
 VALUES = [
@@ -182,6 +190,8 @@ def test_depth_and_size_are_limited() -> None:
         wire.Codec().message([[] for _ in range(wire.MAX_CONTAINERS + 1)])
     with pytest.raises(wire.NotPlainError, match="too large"):
         wire.Codec().message("x" * wire.MAX_FRAME_BYTES)
+    with pytest.raises(wire.NotPlainError, match=r"too large to transfer \(33554435 bytes\)"):
+        wire.dump({}, [bytes(wire.MAX_RAW_BYTES), b"x"])
 
 
 def test_a_value_that_cannot_be_sent_leaves_the_table_as_it_was() -> None:
@@ -204,18 +214,24 @@ def sockets() -> Iterator[tuple[socket.socket, socket.socket]]:
 
 def test_frames_travel_whole(sockets: tuple[socket.socket, socket.socket]) -> None:
     left, right = sockets
-    wire.send_frame(left, wire.dump({"v": "x" * 1000}) + wire.dump({"v": 2}))
-    assert wire.recv_frame(right) == {"v": "x" * 1000}
-    assert wire.recv_frame(right) == {"v": 2}
+    wire.send_frame(left, wire.dump({"v": "x" * 1000}, [b"ab", b"c"]) + wire.dump({"v": 2}))
+    assert wire.recv_frame(right) == {"v": "x" * 1000, "raw": b"abc"}
+    assert wire.recv_frame(right) == {"v": 2, "raw": b""}
 
 
 @pytest.mark.parametrize(
-    "raw",
-    [b"\xff\xff\xff\xff", b"\0\0\0\5hello", b"\0\0\0\2[]", b"\0\0\0\1\xff"],
-    ids=["4-GB-frame", "not-json", "not-an-object", "not-text"],
+    ("size", "raw_size", "text"),
+    [
+        (2**32 - 1, 0, b""),
+        (2, 2**32 - 1, b"{}"),
+        (5, 0, b"hello"),
+        (2, 0, b"[]"),
+        (1, 0, b"\xff"),
+    ],
+    ids=["4-GB-frame", "4-GB-beside-it", "not-json", "not-an-object", "not-text"],
 )
-def test_hostile_frames(sockets: tuple[socket.socket, socket.socket], raw: bytes) -> None:
-    sockets[0].sendall(raw)
+def test_hostile_frames(sockets: tuple[socket.socket, socket.socket], size: int, raw_size: int, text: bytes) -> None:
+    sockets[0].sendall(struct.pack(">II", size, raw_size) + text)
     with pytest.raises(wire.ProtocolError):
         wire.recv_frame(sockets[1], time.monotonic() + 1)
 
@@ -223,14 +239,14 @@ def test_hostile_frames(sockets: tuple[socket.socket, socket.socket], raw: bytes
 def test_a_small_frame_cannot_inflate(sockets: tuple[socket.socket, socket.socket], monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(wire, "MAX_CONTAINERS", 100)
     raw = b'{"v":[' + b"[]," * 500 + b"[]]}"
-    sockets[0].sendall(struct.pack(">I", len(raw)) + raw)
+    sockets[0].sendall(struct.pack(">II", len(raw), 0) + raw)
     with pytest.raises(wire.ProtocolError, match="too many containers"):
         wire.recv_frame(sockets[1])
 
 
 def test_a_slow_drip_does_not_extend_the_deadline(sockets: tuple[socket.socket, socket.socket]) -> None:
     left, right = sockets
-    left.sendall(struct.pack(">I", 100) + b"{")
+    left.sendall(struct.pack(">II", 100, 0) + b"{")
     started = time.monotonic()
     with pytest.raises(wire.DeadlineError):
         wire.recv_frame(right, started + 0.1)
@@ -241,3 +257,139 @@ def test_a_closed_connection(sockets: tuple[socket.socket, socket.socket]) -> No
     sockets[0].close()
     with pytest.raises(wire.PeerClosedError):
         wire.recv_frame(sockets[1])
+
+
+# ---- values of a library ------------------------------------------------------------------------
+
+
+class Numbers(wire.Kind):
+    """``array.array``, added to the format as ``pygrader_arrays`` adds the arrays of numpy."""
+
+    def whole(self, codec: wire.Codec, value: Any, depth: int) -> dict[str, Any]:
+        return {"t": "numbers", "v": codec.put(value.tobytes())}
+
+    def make(self, codec: wire.Codec, v: Any, data: dict[str, Any], depth: int) -> Any:
+        return array.array("d", bytes(codec.take(v)))
+
+    def keep(self, value: Any) -> Any:
+        return value[:]
+
+    def unchanged(self, value: Any, before: Any) -> bool:
+        return value == before
+
+    def is_another(self, value: Any, before: Any) -> bool:
+        return len(value) > 10
+
+    def refill(self, codec: wire.Codec, value: Any, data: dict[str, Any]) -> None:
+        value[:] = self.make(codec, data["v"], data, 1)
+
+
+@pytest.fixture
+def numbers(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    for name in ("KINDS", "_ENCODERS", "_DECODERS", "PLAIN_NAMES"):
+        monkeypatch.setattr(wire, name, getattr(wire, name).copy())
+    wire.container_kind.cache_clear()
+    wire.add_kind("numbers", [array.array], Numbers())
+    yield
+    wire.container_kind.cache_clear()
+
+
+@pytest.mark.usefixtures("numbers")
+def test_a_kind_of_a_library_is_shared_like_a_list() -> None:
+    ends, row = Ends(), array.array("d", [1, 2])
+    pair = ends.send([row, row, [row]])
+    assert pair[0] == row and pair[0] is pair[1] is pair[2][0] and pair[0] is not row
+    pair[0].append(3)
+    assert ends.send(None, back=True) is None and list(row) == [1, 2, 3]
+    row[0] = 9
+    assert ends.send((row, [])) == (row, []) and list(pair[0]) == [9, 2, 3]
+    assert "buffer_info" in wire.PLAIN_NAMES
+
+
+@pytest.mark.usefixtures("numbers")
+def test_a_change_that_the_other_side_cannot_repeat_makes_a_new_value() -> None:
+    """Each side goes on with a value of its own, and nothing else in the message is lost."""
+    ends, row, other = Ends(), array.array("d", [1]), [1]
+    copy, others = ends.send((row, other))
+    row.extend([2] * 20)
+    other.append(2)
+    again = ends.send(row)
+    assert again == row and again is not copy and list(copy) == [1] and others == [1, 2]
+    copy.append(5)
+    assert ends.send(again, back=True) is row and list(row) == [1] + [2] * 20
+    assert list(ends.send(copy, back=True)) == [1, 5]
+
+
+@pytest.mark.usefixtures("numbers")
+def test_a_subclass_of_a_library_class_travels_as_its_base() -> None:
+    class Mine(array.array):
+        pass
+
+    assert type(Ends().send(Mine("d", [1]))) is array.array
+    assert type(wire.base_value(Mine("d", [1]))) is array.array
+
+
+@pytest.mark.usefixtures("numbers")
+def test_small_values_go_in_one_piece_and_big_ones_uncopied() -> None:
+    parts = wire.Codec().message([array.array("d", [n]) for n in range(1000)] + [array.array("d", bytes(8 * 10**5))])
+    assert len(parts) == 3 and [len(part) for part in parts[1:]] == [8000, 8 * 10**5]
+
+
+@pytest.mark.usefixtures("numbers")
+def test_a_value_outside_a_message_is_text() -> None:
+    """Such as a default value of a function, or an argument of an exception."""
+    data = json.loads(json.dumps(wire.Codec()._enc([array.array("d", [1.5])], 0)))
+    assert wire.Codec().unpack({"v": data}) == [array.array("d", [1.5])]
+
+
+@pytest.mark.usefixtures("numbers")
+@pytest.mark.parametrize(
+    "places",
+    [
+        [[0, 17]],
+        [[9, 8]],
+        [[-8, 8]],
+        [[0, -1]],
+        [["0", 8]],
+        [[0.0, 8]],
+        [[0]],
+        [None],
+        [5],
+        ["?"],
+        [[0, 7]],
+        [[0, 16], [0, 8]],
+    ],
+    ids=repr,
+)
+def test_bytes_are_where_the_message_says(places: list[Any]) -> None:
+    """The last one uses the same bytes twice: a short message could ask for gigabytes."""
+    values = [{"t": "numbers", "v": place} for place in places]
+    with pytest.raises(wire.ProtocolError):
+        wire.Codec().unpack({"v": values, "raw": bytes(16)})
+
+
+@pytest.mark.usefixtures("numbers")
+@pytest.mark.parametrize("error", [MemoryError, RuntimeError, AssertionError, OSError])
+def test_any_error_of_a_library_is_an_error_of_the_peer(error: type[Exception], monkeypatch: pytest.MonkeyPatch) -> None:
+    def fail(*_args: Any) -> None:
+        raise error
+
+    ends, row = Ends(), array.array("d", [1])
+    ends.send(row)
+    row.append(2)
+    monkeypatch.setattr(Numbers, "make", fail)
+    with pytest.raises(wire.ProtocolError):
+        ends.send(None)  # a change in what is shared
+    with pytest.raises(wire.ProtocolError):
+        Ends().send(array.array("d", [1]))
+
+
+def test_only_what_was_given_a_name_comes_by_name(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(wire, "NAMED", {})
+    monkeypatch.setattr(wire, "NAMES", {})
+    wire.share_name("math.sqrt", math.sqrt)
+    assert wire.Codec().unpack({"v": {"t": "named", "v": "math.sqrt"}}) is math.sqrt
+    assert wire.NAMES == {id(math.sqrt): "math.sqrt"}
+    for name in ("subprocess.Popen", "math.sin", "", None, ["math.sqrt"]):
+        with pytest.raises(wire.ProtocolError):
+            wire.Codec().unpack({"v": {"t": "named", "v": name}})

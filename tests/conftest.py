@@ -6,8 +6,9 @@ from pathlib import Path
 
 import pytest
 
-# Programs and tests that ``test_sandbox_runtime`` runs inside the judge, not tests of this project.
-collect_ignore = ["sandbox_patterns"]
+# Programs and tests that ``test_sandbox_runtime`` runs inside the judge, and tests that need the
+# libraries: ``test_libraries_integration`` runs them inside the image.
+collect_ignore = ["sandbox_patterns", "in_image"]
 
 
 @pytest.fixture(autouse=True)

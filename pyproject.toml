@@ -37,7 +37,7 @@ where = ["src"]
 pythonpath = ["src", "src/pygrader/sandbox_runtime"]
 testpaths = ["tests"]
 markers = [
-    "integration: tests requiring live Docker daemon and built pygrader-cs1 image",
+    "integration: tests requiring live Docker daemon and both images of ``pygrader build-images``",
 ]
 
 [tool.ruff]

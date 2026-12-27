@@ -809,14 +809,14 @@ def _socket():
     return next(o._sock for o in gc.get_objects() if type(o).__name__ == "StudentSide")
 
 def _send(raw):
-    _socket().sendall(struct.pack(">I", len(raw)) + raw)
+    _socket().sendall(struct.pack(">II", len(raw), 0) + raw)
 
 def _message(**message):
     _send(json.dumps(message).encode())
 
 def _receive():
     sock = _socket()
-    return json.loads(sock.recv(struct.unpack(">I", sock.recv(4))[0]))
+    return json.loads(sock.recv(struct.unpack(">II", sock.recv(8))[0]))
 
 def _args(*args):
     return {"t": "tuple", "v": [{"t": "tuple", "v": list(args)}, {"t": "tuple", "v": []}]}
@@ -825,7 +825,8 @@ def greet(name):
 """
 HIJACKS = {
     "not JSON": ("_send(b'hello')", "protocol"),
-    "huge frame": ("_socket().sendall(b'\\xff' * 4)", "protocol"),
+    "huge frame": ("_socket().sendall(b'\\xff' * 8)", "protocol"),
+    "bytes that nobody sent": ("_message(v={'t': 'nd', 'v': {'s': [9], 'd': '<f8', 'b': [0, 72]}})", "protocol"),
     "deep nesting": ("_send(b'{\"v\":' + b'[' * 100000 + b']' * 100000 + b'}')", "protocol"),
     "millions of lists": ("_send(b'{\"v\":[' + b'[],' * 3000000 + b'[]]}')", "protocol"),
     "class by name": ("_message(v={'t': 'type', 'v': 'eval'})", "protocol"),
@@ -837,7 +838,7 @@ HIJACKS = {
         "_message(v=None, x={'c': {'t': 'exc', 'id': 1, 'm': 'os', 'n': 'system', 'b': []}, 's': '', 'd': {}})",
         "ok",
     ),
-    "endless drip": ("s = _socket(); s.sendall(b'\\0\\1\\0\\0')\n    while True: s.sendall(b' '); time.sleep(0.05)", "timeout"),
+    "endless drip": ("s = _socket(); s.sendall(b'\\0\\1\\0\\0\\0\\0\\0\\0')\n    while True: s.sendall(b' '); time.sleep(0.05)", "timeout"),
     "endless questions": ("while True: _message(q='input', id=0, v=_args('')); _receive()", "timeout"),
     "endless loop": ("while True: pass", "timeout"),
     "leaves": ("import os; os._exit(0)", "lost"),
@@ -889,7 +890,7 @@ def test_a_quick_call_costs_no_time(
         peer = pygrader_judge.StudentPeer(
             here, budget_s=1.0, contract={"modules": {}, "places": []}, modules={}, tests_dir=tmp_path, files="/"
         )
-        there.sendall(pygrader_wire.dump({"v": None}) * 50)
+        there.sendall(b"".join(pygrader_wire.dump({"v": None})) * 50)
         with contextlib.suppress(pygrader_judge.StudentGoneError):
             for _ in range(50):
                 peer.tell("seed", 1)
@@ -915,11 +916,15 @@ def test_a_call_broken_off_by_the_test_ends_the_run(tmp_path: Path) -> None:
 
 
 def test_runtime_uses_only_the_standard_library() -> None:
-    """The files are mounted into the image, where nothing but pytest is installed."""
+    """The files are mounted into the image, where nothing but pytest is installed.
+
+    One more file for each library that has data of its own is loaded only when the task allows it.
+    """
     import ast
 
-    own = {file.stem for file in RUNTIME_DIR.glob("pygrader_*.py")} | {"pytest"}
+    libraries = {"pygrader_arrays.py": {"numpy"}}
     for file in RUNTIME_DIR.glob("pygrader_*.py"):
+        own = {file.stem for file in RUNTIME_DIR.glob("pygrader_*.py")} | {"pytest"} | libraries.get(file.name, set())
         for node in ast.walk(ast.parse(file.read_text(encoding="utf-8"))):
             names = [a.name for a in node.names] if isinstance(node, ast.Import) else []
             names += [node.module or ""] if isinstance(node, ast.ImportFrom) else []

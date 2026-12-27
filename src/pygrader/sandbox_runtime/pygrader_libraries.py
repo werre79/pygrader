@@ -13,6 +13,7 @@ from typing import Any
 
 FONTS = "/opt/matplotlib"  # made with the image: a container would need 1.5 s to look through its fonts
 
+_allowed: frozenset[str] = frozenset()
 _hidden: frozenset[str] = frozenset()
 
 
@@ -22,8 +23,8 @@ def choose(allowed: Sequence[str], hidden: Iterable[str], load: Iterable[str]) -
     The container has empty folders in place of the hidden libraries. Alone they would be packages
     without contents, and ``try: import pandas`` would not go the other way.
     """
-    global _hidden
-    _hidden = frozenset(hidden)
+    global _allowed, _hidden
+    _allowed, _hidden = frozenset(allowed), frozenset(hidden)
     for folder in sys.path:
         finder = pkgutil.get_importer(folder)
         if folder.endswith("site-packages") and type(finder) is importlib.machinery.FileFinder:
@@ -33,6 +34,15 @@ def choose(allowed: Sequence[str], hidden: Iterable[str], load: Iterable[str]) -
         _copy_fonts()
     for name in load:
         importlib.import_module(name)
+    if "numpy" in allowed:
+        import pygrader_arrays
+
+        pygrader_arrays.register()
+
+
+def is_library(module: object) -> bool:
+    """Whether a module of this name belongs to a library of the task, and not to the submission."""
+    return isinstance(module, str) and module.partition(".")[0] in _allowed
 
 
 class _Packages(importlib.machinery.FileFinder):

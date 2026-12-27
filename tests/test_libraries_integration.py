@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import os
+import subprocess
+import uuid
 from pathlib import Path
 
 import pytest
@@ -13,6 +16,8 @@ from pygrader.suite_runner import record_contract, run_sandboxed_pytest
 pytestmark = pytest.mark.integration
 
 LIBS, BASE = "pygrader-libs:latest", "pygrader-cs1:latest"
+ROOT = Path(__file__).resolve().parents[1]
+IN_IMAGE = ROOT / "tests" / "in_image"
 NOT_ALLOWED = "No module named 'pandas': this task does not allow it"
 
 
@@ -146,3 +151,27 @@ def total(n): return float(np.sum(np.arange(float(n))))
     every = ("numpy", "pandas", "scipy", "matplotlib")
     suite = "import solution\ndef test_a(): assert solution.total(5) == 10.0\n"
     _grade(tmp_path, program, suite, libraries=every, limits=TaskLimits(timeout_s=1))
+
+
+@pytest.mark.parametrize("file", sorted(path.stem for path in IN_IMAGE.glob("test_*.py")))
+def test_in_image(file: str) -> None:
+    """The tests that need the libraries run where the libraries are: this computer may have none.
+
+    There the judge and the submission are two plain processes in one container.
+    """
+    name, inside = f"pygrader-test-{uuid.uuid4().hex[:12]}", "/pygrader/tests/in_image"
+    paths = ("/pygrader/src", "/pygrader/src/pygrader/sandbox_runtime", "/pygrader/tests", inside)
+    command = [
+        *("docker", "run", "--rm", "--init", "--pull=never", "--name", name, "--label", "pygrader.managed=1"),
+        *("--network=none", "--read-only", "--user", f"{os.getuid()}:{os.getgid()}", "--memory=1500m", "--cpus=2"),
+        *("--tmpfs", "/tmp:rw,exec,size=400m", "-e", "HOME=/tmp", "-e", f"PYTHONPATH={':'.join(paths)}"),
+        *("-e", "PYTHONDONTWRITEBYTECODE=1", "-e", "OPENBLAS_NUM_THREADS=1", "-e", "MPLBACKEND=Agg"),
+        *("-v", f"{ROOT / 'src'}:/pygrader/src:ro", "-v", f"{ROOT / 'tests'}:/pygrader/tests:ro", LIBS),
+        *("python", "-m", "pytest", "-q", "-p", "no:cacheprovider", "-c", "/dev/null"),
+        *(f"--rootdir={inside}", f"--confcutdir={inside}", f"{inside}/{file}.py"),
+    ]
+    try:
+        done = subprocess.run(command, capture_output=True, text=True, timeout=180, check=False)
+    finally:
+        subprocess.run(["docker", "rm", "-f", name], capture_output=True, check=False)
+    assert done.returncode == 0, done.stdout[-15000:] + done.stderr[-3000:]

@@ -68,7 +68,7 @@ MAX_ROUTE_CHARS = 200
 MAX_RECORDED_ROUTES = 20_000
 
 _NOT_DATA = frozenset(  # tags of ``decode_other``
-    ("ref", "mod", "own", "type", "exc", "err", "ntclass", "inherited")
+    ("ref", "mod", "own", "type", "exc", "err", "ntclass", "inherited", "named")
 )
 
 _STREAM_METHODS = frozenset(
@@ -272,30 +272,31 @@ class StudentPeer(wire.Codec):
 
     # -- values --
 
-    def message(self, value: object = None, *, route: str = "callback", **header: Any) -> bytes:
+    def message(self, value: object = None, *, route: str = "callback", **header: Any) -> list[Any]:
         self._dropped += self.collect()
         if self._dropped:
             header["d"] = self._dropped
         self._places, self._way, self._careful = ("argument",), (None, (f"{route} argument",)), False
         self._busy = threading.get_ident()
         try:
-            raw = super().message(value, **header)
+            parts = super().message(value, **header)
         except wire.NotPlainError as exc:
             self.foul = str(exc)  # ``pytest.raises(Exception)`` must not take it for a refusal
             raise
         finally:
             self._busy = 0
         self._dropped = []
-        return raw
+        return parts
 
     def release(self, numbers: Iterable[int]) -> None:
         for number in (numbers := list(numbers)):
             del self._origins[number]
         super().release(numbers)
 
-    def _share(self, part: Any) -> None:
-        self._origins[self._next] = (self._places, self._way, self._careful)
-        super()._share(part)
+    def _share(self, part: Any, number: int | None = None) -> None:
+        number = self._reserve() if number is None else number
+        self._origins[number] = (self._places, self._way, self._careful)
+        super()._share(part, number)
 
     def _refill(self, number: int, part: Any, data: Any) -> None:
         here = self._places, self._way, self._careful, self._ignored
@@ -410,7 +411,7 @@ class StudentPeer(wire.Codec):
                 return {"t": "type", "v": wire.BUILTIN_CLASS_NAMES[value]}
             if "_pg_id" in vars(value):
                 return {"t": "own", "id": vars(value)["_pg_id"]}
-            if issubclass(value, BaseException):  # a class of the tests
+            if issubclass(value, BaseException) and not libraries.is_library(value.__module__):  # a class of the tests
                 return {"t": "type", "v": wire.nearest_builtin(value).__name__}
         if isinstance(value, BaseException):
             if "_pg_id" in vars(value):
@@ -427,7 +428,7 @@ class StudentPeer(wire.Codec):
         except wire.NotPlainError:
             pass
         module, name = getattr(value, "__module__", None), getattr(value, "__name__", None)
-        if _is_stdlib(module) and isinstance(name, str) and getattr(sys.modules.get(module), name, None) is value:
+        if _is_known(module) and isinstance(name, str) and getattr(sys.modules.get(module), name, None) is value:
             return {"t": "std", "m": module, "n": name}  # math.sin runs locally on the other side
         if isinstance(value, io.TextIOBase):
             return self._export("stream", value)
@@ -560,8 +561,9 @@ class StudentPeer(wire.Codec):
         elif tag == "ntclass":
             defaults = tuple(self.dec_all(data["v"], 0))
             value, what = wire.namedtuple_class(data["n"], tuple(data["f"]), defaults), "a class"
-        elif tag == "inherited":
-            value, what = super().decode_other(tag, data), "a function"
+        elif tag in ("inherited", "named"):
+            value = super().decode_other(tag, data)
+            what = "a class" if isinstance(value, type) else "a function"
         else:
             return super().decode_other(tag, data)
         if tag == "err" and trusted:
@@ -649,7 +651,7 @@ class StudentPeer(wire.Codec):
         known = self._exception_classes.get(ref)
         if known is not None:
             return known
-        cls = getattr(sys.modules.get(module), name, None) if _is_stdlib(module) else None
+        cls = getattr(sys.modules.get(module), name, None) if _is_known(module) else None
         if not (isinstance(cls, type) and issubclass(cls, Exception)) or _steers_the_run(module, name):
             bases = tuple(self._exception_class(base, depth + 1) for base in desc["b"][:8]) or (Exception,)
             cls = error_class(self, ref, str(module), _safe_name(name, "StudentError"), bases)
@@ -665,11 +667,8 @@ class StudentPeer(wire.Codec):
         if not issubclass(cls, Exception | SystemExit) or issubclass(cls, KeyboardInterrupt | GeneratorExit):
             return RuntimeError(f"{cls.__name__}: {text}")  # it would stop pytest itself
         plain = {str(name): wire.Codec().unpack({"v": value}) for name, value in info["d"].items()}
-        # Not ``cls(...)``: the constructor of the submission's class has already run over there.
-        base, args = wire.nearest_builtin(cls), plain.pop("", (text,))
         try:
-            exc = base.__new__(cls, *args)
-            base.__init__(exc, *args)
+            exc = _new_exception(cls, plain.pop("", (text,)))
         except (TypeError, ValueError):
             return RuntimeError(f"{cls.__name__}: {text}")
         for name, value in plain.items():
@@ -895,9 +894,9 @@ class StudentPeer(wire.Codec):
             self._new_test, header["t"] = False, 1
         if query != "base":
             self._copies.clear()
-        raw = self.message(value, route=origin[1][-1], q=query, **header)
+        parts = self.message(value, route=origin[1][-1], q=query, **header)
         try:
-            return self._read(self._talk(raw), *origin)
+            return self._read(self._talk(parts), *origin)
         except wire.DeadlineError:
             self._lose("timeout", f"Execution timed out after {self._budget_s:g}s")
         except wire.PeerClosedError:
@@ -928,12 +927,12 @@ class StudentPeer(wire.Codec):
         self.state, self.detail = state, detail
         raise StudentGoneError(detail) from None
 
-    def _talk(self, raw: bytes) -> dict[str, Any]:
+    def _talk(self, parts: list[Any]) -> dict[str, Any]:
         __tracebackhide__ = True
         while True:
             started = wire.monotonic()
             try:
-                wire.send_frame(self._sock, raw, started + self._left_s)
+                wire.send_frame(self._sock, parts, started + self._left_s)
                 reply = wire.recv_frame(self._sock, started + self._left_s)
             finally:
                 # Only waiting for the student counts, and not the way there and back.
@@ -943,7 +942,7 @@ class StudentPeer(wire.Codec):
                     self._show(name, reply[name])
             if "q" not in reply:
                 return reply
-            raw = self._serve(reply)
+            parts = self._serve(reply)
             self._copies.clear()
 
     def _show(self, name: str, text: str) -> None:
@@ -960,7 +959,7 @@ class StudentPeer(wire.Codec):
         except BaseException as exc:  # noqa: BLE001 - a test that does not want any output
             self._output_error = exc  # the submission is still talking, so later
 
-    def _serve(self, message: dict[str, Any]) -> bytes:
+    def _serve(self, message: dict[str, Any]) -> list[Any]:
         """Answer a question the submission asks while it runs: a callback or ``input()``."""
         try:
             query, ref = message["q"], message["id"]
@@ -990,6 +989,17 @@ class StudentPeer(wire.Codec):
             return self.message(x={"e": self.encode_other(exc, 0), "own": len(self._errors) - 1})
 
 
+def _new_exception(cls: type[BaseException], args: tuple[Any, ...]) -> BaseException:
+    if "_pg_id" not in vars(cls) and libraries.is_library(cls.__module__):
+        with contextlib.suppress(Exception):
+            return cls(*args)  # ``AxisError(2, 1)`` keeps both numbers for its text
+    # Not ``cls(...)``: the constructor of the submission's class has already run over there.
+    base = wire.nearest_builtin(cls)
+    exc = base.__new__(cls, *args)
+    base.__init__(exc, *args)
+    return exc
+
+
 def _current_dir() -> str | None:
     try:
         return os.getcwd()
@@ -1017,6 +1027,11 @@ def _boxed(value: Any, encode: Callable[[Any], Any]) -> list[Any] | None:
 
 def _is_stdlib(module: object) -> bool:
     return isinstance(module, str) and module.partition(".")[0] in sys.stdlib_module_names
+
+
+def _is_known(module: object) -> bool:
+    """A module that both sides have: of Python itself, or of a library that the task allows."""
+    return _is_stdlib(module) or libraries.is_library(module)
 
 
 def _steers_the_run(module: str, name: str) -> bool:

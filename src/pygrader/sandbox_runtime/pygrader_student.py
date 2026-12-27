@@ -240,6 +240,8 @@ class StudentSide(wire.Codec):
             return {"t": "own", "id": self._lent[id(value)]}
         if id(value) in wire.INHERITED_NAMES:
             return {"t": "inherited", "n": wire.INHERITED_NAMES[id(value)]}
+        if id(value) in wire.NAMES:
+            return {"t": "named", "v": wire.NAMES[id(value)]}
         if isinstance(value, types.ModuleType):
             return {"t": "mod", "n": value.__name__}
         if isinstance(value, type):
@@ -470,10 +472,10 @@ class StudentSide(wire.Codec):
             header["x"] = self.describe_exception(exc)
         header |= self._output()
         try:
-            raw = self.message(value, **header)
+            parts = self.message(value, **header)
         except Exception as exc:  # noqa: BLE001 - the result cannot be sent as data
-            raw = wire.dump({**header, "v": None, "x": self.describe_exception(exc)})
-        wire.send_frame(self._sock, raw)
+            parts = wire.dump({**header, "v": None, "x": self.describe_exception(exc)})
+        wire.send_frame(self._sock, parts)
 
     def _dispatch(self, message: dict[str, Any]) -> Any:
         self.release(message.get("d", ()))
