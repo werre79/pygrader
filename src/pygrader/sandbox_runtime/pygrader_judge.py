@@ -149,8 +149,9 @@ class StudentPeer(Places):
         self._output_error: BaseException | None = None
         self._new_test = False
         self._unsent = False  # the submission has something that cannot be written as data
-        # The submission's process gets the same folder and arguments when a test changes them.
+        # The submission gets the same folder, arguments and limit for recursion when a test changes them.
         self._cwd, self._argv = os.getcwd(), list(sys.argv)
+        self._limit = self._usual_limit = wire.getrecursionlimit()
 
     @property
     def student_ms(self) -> int:
@@ -693,12 +694,17 @@ class StudentPeer(Places):
             if self.state != "ok":
                 raise StudentGoneError(self.detail)
             self.calls += 1
-            shown = wire.REPLACED.show(False)
+            limit = wire.getrecursionlimit()
+            if limit != self._limit and not self._callbacks:
+                self._limit = limit
+                header["r"] = 0 if limit == self._usual_limit else limit
             gives = query in _GIVES and (query != "op" or len(value[0]) > 1)
-            try:
-                result, error = self._exchange(query, value, header, gives, *origin)
-            finally:
-                wire.REPLACED.show(shown)
+            with wire.Room(wire.FRAMES + wire.FREE_FRAMES):
+                shown = wire.REPLACED.show(False)
+                try:
+                    result, error = self._exchange(query, value, header, gives, *origin)
+                finally:
+                    wire.REPLACED.show(shown)
             broken, self._output_error = self._output_error, None
         if broken is not None:
             raise broken
@@ -808,20 +814,21 @@ class StudentPeer(Places):
             query, ref = message["q"], message["id"]
             name = getattr(self._exports[ref], "__qualname__", query)
             args, kwargs = self._read_value(message, "callback argument", (f"callback {name}",))
-            wire.REPLACED.show(True)  # the code of the test runs
-            try:
-                if query == "input":
-                    result = replaced.BUILTINS.input(*args)
-                elif query == "stream" and args[0] in _STREAM_METHODS and (ref == 0 or _is_text(self._exports[ref])):
-                    result = getattr(sys.stdin if ref == 0 else self._exports[ref], args[0])(*args[1:])
-                elif query == "next":
-                    result = next(self._exports[ref])
-                elif query == "cb":
-                    result = self._exports[ref](*args, **dict(kwargs))
-                else:
-                    raise wire.ProtocolError("unknown question")
-            finally:
-                wire.REPLACED.show(False)
+            with wire.Room(-wire.FRAMES):
+                wire.REPLACED.show(True)  # the code of the test runs
+                try:
+                    if query == "input":
+                        result = replaced.BUILTINS.input(*args)
+                    elif query == "stream" and args[0] in _STREAM_METHODS and (ref == 0 or _is_text(self._exports[ref])):
+                        result = getattr(sys.stdin if ref == 0 else self._exports[ref], args[0])(*args[1:])
+                    elif query == "next":
+                        result = next(self._exports[ref])
+                    elif query == "cb":
+                        result = self._exports[ref](*args, **dict(kwargs))
+                    else:
+                        raise wire.ProtocolError("unknown question")
+                finally:
+                    wire.REPLACED.show(False)
             return self.message(result)
         except StopIteration:
             return self.message(stop=1)
@@ -1016,6 +1023,10 @@ def main() -> None:
     listener.listen(1)
 
     import pytest  # after the socket exists, so the student process can already connect
+
+    # For a report about endless recursion it compares the locals of every two calls. With objects of a
+    # submission among them that is half a million questions. When it cannot, it shows the ends.
+    importlib.import_module("_pytest._code").Traceback.recursionindex = None
 
     names = config["libraries"]
     libraries.choose(names, config["hidden"], plots=False)

@@ -198,6 +198,7 @@ class StudentSide(wire.Codec):
         self._lent: dict[int, int] = {}
         self._about: dict[type, dict[str, Any]] = {}  # what _object() tells about a class
         self._imported: set[str] = set()
+        self._own_limit = 0  # for recursion, while one of a test is in its place
         self._sinks = {"stdout": _Sink(1), "stderr": _Sink(2)}
         self._outputs = {name: _Output(sink) for name, sink in self._sinks.items()}
         self._open_streams()
@@ -457,7 +458,7 @@ class StudentSide(wire.Codec):
 
     def ask(self, query: str, ref: int, args: tuple[Any, ...] = (), kwargs: dict[str, Any] | None = None) -> Any:
         """Ask the judge something in the middle of its call: a callback, ``input()``, ..."""
-        with self._lock:
+        with self._lock, wire.Room(wire.FRAMES + wire.FREE_FRAMES):
             shown = wire.REPLACED.show(False)
             try:
                 question = self.message((args, tuple((kwargs or {}).items())), q=query, id=ref, **self._output())
@@ -510,11 +511,12 @@ class StudentSide(wire.Codec):
             return wire.REPLACED.put(owner, attribute, _in_class(message["k"], new))
         if query == "set":
             value = _in_class(message["k"], value)
-        shown = wire.REPLACED.show(True)  # from here on the code of the submission runs
-        try:
-            return self._perform(query, name, target, value)
-        finally:
-            wire.REPLACED.show(shown)
+        with wire.Room(-wire.FRAMES):
+            shown = wire.REPLACED.show(True)  # from here on the code of the submission runs
+            try:
+                return self._perform(query, name, target, value)
+            finally:
+                wire.REPLACED.show(shown)
 
     def _perform(self, query: str, name: str, target: Any, value: Any) -> Any:
         if query == "call":
@@ -555,7 +557,17 @@ class StudentSide(wire.Codec):
     def serve(self) -> None:
         wire.REPLACED.show(False)
         while True:
-            self._answer(wire.recv_frame(self._sock))
+            message = wire.recv_frame(self._sock)
+            if "r" in message:
+                self._set_limit(message["r"])
+            with wire.Room(wire.FRAMES):
+                self._answer(message)
+
+    def _set_limit(self, limit: int) -> None:
+        """A test has called ``sys.setrecursionlimit()``; 0 when it has put back what it had found."""
+        own = self._own_limit or wire.getrecursionlimit()
+        wire.setrecursionlimit(limit or own)
+        self._own_limit = own if limit else 0
 
 
 class _Source:

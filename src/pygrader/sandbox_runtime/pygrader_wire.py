@@ -27,7 +27,8 @@ import struct
 import sys
 import types
 from collections.abc import Callable, Iterable
-from time import monotonic  # by name: a test may replace ``time.monotonic``
+from sys import getrecursionlimit, setrecursionlimit  # by name: a test may replace them
+from time import monotonic  # by name as well
 from typing import Any
 
 MAX_FRAME_BYTES = 16 * 1024 * 1024
@@ -36,6 +37,8 @@ MIN_PACKED = 16  # so many numbers of a library in one list go as an array
 MAX_CONTAINERS = 500_000
 MAX_DEPTH = 64
 MAX_NAMEDTUPLE_FIELDS = 64
+FRAMES = 1000  # of the stack, for one exchange: a value of MAX_DEPTH takes about half of them
+FREE_FRAMES = 5  # of an exchange do not count for the code it calls; with more, endless recursion would not end
 
 # Special methods an object of the submission may have: ``__len__``, ``__add__``, ``__radd__``, ...
 UNARY = ("len", "bool", "iter", "next", "reversed", "contains", "getitem", "setitem", "delitem",
@@ -109,6 +112,35 @@ def _place(owner: Any, name: str, value: Any) -> None:
 
 
 REPLACED = Replacements()
+
+
+class Room:
+    """``with Room(frames):`` the stack may grow by so many frames more, or fewer, than before.
+
+    An exchange takes room of its own, however deep the code that asks already is: a ``RecursionError``
+    in the middle of a message would end the whole conversation. When it is too deep even for the way
+    back, the error comes at once, before anything is sent. The code that an exchange calls, a function
+    of the tests or of the submission, goes without that room. If it calls ``sys.setrecursionlimit()``,
+    its limit stays.
+    """
+
+    __slots__ = ("_before", "_frames", "_given")
+
+    def __init__(self, frames: int) -> None:
+        self._frames = frames
+
+    def __enter__(self) -> None:
+        self._before = min(getrecursionlimit(), 2**30)
+        self._given = self._before + self._frames
+        try:
+            setrecursionlimit(self._before)
+            setrecursionlimit(self._given)
+        except RecursionError:
+            raise RecursionError("maximum recursion depth exceeded") from None  # as Python itself says it
+
+    def __exit__(self, *_error: object) -> None:
+        if getrecursionlimit() == self._given:
+            setrecursionlimit(self._before)
 
 
 class ProtocolError(Exception):
