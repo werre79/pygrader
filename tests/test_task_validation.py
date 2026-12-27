@@ -5,6 +5,7 @@ import zipfile
 
 import pytest
 
+from pygrader.libraries import LIBRARIES
 from pygrader.models import RuffRulesConfig
 from pygrader.task_validation import (
     MAX_SUITE_FILES,
@@ -97,6 +98,30 @@ def test_build_spec_reports_each_problem(overrides: dict[str, str], needle: str)
     assert errors and any(needle in e for e in errors), errors
 
 
+@pytest.mark.parametrize(
+    ("ticked", "libraries"),
+    [
+        ((), ()),
+        (("numpy",), ("numpy",)),
+        (("matplotlib",), ("numpy", "matplotlib")),
+        (("scipy", "pandas"), ("numpy", "pandas", "scipy")),
+    ],
+)
+def test_build_spec_reads_libraries(ticked: tuple[str, ...], libraries: tuple[str, ...]) -> None:
+    spec, errors = build_spec(_form(**{f"library_{name}": "on" for name in ticked}), "demo_sum")
+    assert errors == [] and spec is not None and spec.libraries == libraries
+
+
+@pytest.mark.parametrize("limits", [{"memory_mb": "64"}, {"cpus": "0.2"}, {"memory_mb": "64", "cpus": "0.2"}])
+def test_form_says_what_libraries_need(limits: dict[str, str]) -> None:
+    assert build_spec(_form(library_numpy="on", **limits), "demo_sum") == (
+        None,
+        ["Завдання з бібліотеками потребує щонайменше 128 МіБ пам’яті й 0,25 процесора"],
+    )
+    spec, errors = build_spec(_form(**limits), "demo_sum")
+    assert errors == [] and spec is not None
+
+
 @pytest.mark.parametrize("bad_id", ["../x", "a b", "", "-x"])
 def test_build_spec_rejects_bad_task_id(bad_id: str) -> None:
     spec, errors = build_spec(_form(), bad_id)
@@ -168,3 +193,37 @@ def test_validate_suite_accepts_parametrized_tests() -> None:
         b"def test_a(a):\n    assert a\n"
     )
     assert validate_suite({"test_a.py": code}, "Видимі тести") == []
+
+
+@pytest.mark.parametrize(
+    ("line", "problem"),
+    [
+        ("import pandas as pd", "pandas, але цю бібліотеку"),
+        ("import json, pandas.testing", "pandas, але цю бібліотеку"),
+        ("from scipy.stats import norm", "scipy, але цю бібліотеку"),
+        ("def draw():\n    import matplotlib.pyplot as plt", "matplotlib, але цю бібліотеку"),
+        ("from mpl_toolkits import mplot3d", "mpl_toolkits, але бібліотеку matplotlib"),
+        ("import dateutil", "dateutil, але бібліотеку pandas"),
+    ],
+)
+def test_import_of_a_library_that_is_not_ticked(line: str, problem: str) -> None:
+    files = {"test_a.py": OK_TEST, "helpers.py": line.encode() + b"\n"}
+    message = f"Видимі тести: helpers.py імпортує {problem} в завданні не позначено"
+    assert validate_suite(files, "Видимі тести", ("numpy",)) == [message]
+    assert validate_suite(files, "Видимі тести") == [message]
+    assert validate_suite(files, "Видимі тести", LIBRARIES) == []
+
+
+def test_import_that_is_allowed() -> None:
+    code = b"import json\nimport numpy as np\nimport requests\nfrom .pandas import x\nfrom solution import pandas\n" + OK_TEST
+    assert validate_suite({"test_a.py": code}, "Видимі тести", ("numpy",)) == []
+    own = {"test_a.py": b"import cycler\n" + OK_TEST, "cycler.py": b"x = 1\n"}
+    assert validate_suite(own, "Видимі тести") == []
+
+
+def test_one_message_for_one_library_of_a_file() -> None:
+    code = b"import pandas\nimport pandas as pd\nimport scipy\n" + OK_TEST
+    assert validate_suite({"test_a.py": code}, "Приховані тести") == [
+        "Приховані тести: test_a.py імпортує pandas, але цю бібліотеку в завданні не позначено",
+        "Приховані тести: test_a.py імпортує scipy, але цю бібліотеку в завданні не позначено",
+    ]

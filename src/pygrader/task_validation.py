@@ -9,13 +9,21 @@ from __future__ import annotations
 import ast
 import math
 import tempfile
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
 
 from pydantic import ValidationError
 
 from pygrader.ingest import InvalidSubmissionError, ingest_submission
-from pygrader.models import RuffRulesConfig, TaskLimits, TaskSpec, TaskWeights
+from pygrader.libraries import LIBRARIES, complete, hidden_modules, library_of
+from pygrader.models import (
+    MIN_LIBRARY_CPUS,
+    MIN_LIBRARY_MEMORY_MB,
+    RuffRulesConfig,
+    TaskLimits,
+    TaskSpec,
+    TaskWeights,
+)
 from pygrader.suite_discovery import discover_tests
 from pygrader.utils import SAFE_TASK_ID_RE
 
@@ -93,6 +101,11 @@ def _ruff_rules(form: Mapping[str, str], errors: list[str]) -> RuffRulesConfig:
         return RuffRulesConfig()
 
 
+def form_libraries(form: Mapping[str, str]) -> tuple[str, ...]:
+    """The ticked libraries, with ``numpy`` that all the others need."""
+    return complete(name for name in LIBRARIES if form.get(f"library_{name}") == "on")
+
+
 def build_spec(form: Mapping[str, str], task_id: str) -> tuple[TaskSpec | None, list[str]]:
     """Build a ``cs1`` :class:`TaskSpec` from form fields, or return every problem found."""
     errors: list[str] = []
@@ -132,6 +145,16 @@ def build_spec(form: Mapping[str, str], task_id: str) -> tuple[TaskSpec | None, 
             continue
         limits_data[key] = value if key == "cpus" else int(value)
 
+    libraries = form_libraries(form)
+    if libraries and (
+        limits_data.get("memory_mb", math.inf) < MIN_LIBRARY_MEMORY_MB
+        or limits_data.get("cpus", math.inf) < MIN_LIBRARY_CPUS
+    ):
+        cpus = f"{MIN_LIBRARY_CPUS:g}".replace(".", ",")
+        errors.append(
+            f"Завдання з бібліотеками потребує щонайменше {MIN_LIBRARY_MEMORY_MB} МіБ пам’яті й {cpus} процесора"
+        )
+
     ruff_rules = _ruff_rules(form, errors)
     if errors or weights is None or len(limits_data) != len(FORM_BOUNDS):
         return None, errors or ["Невірні дані форми"]
@@ -140,6 +163,7 @@ def build_spec(form: Mapping[str, str], task_id: str) -> tuple[TaskSpec | None, 
             id=task_id,
             title=title,
             description=description,
+            libraries=libraries,
             entry_file=entry_file,
             limits=TaskLimits(**limits_data),  # type: ignore[arg-type]
             weights=weights,
@@ -159,8 +183,20 @@ def _is_test_module(name: str) -> bool:
     return name.endswith(".py") and (name.startswith("test_") or name.endswith("_test.py"))
 
 
-def validate_suite(files: Mapping[str, bytes], label: str) -> list[str]:
-    """Check one test suite (visible or hidden) exactly as the grader will enumerate it."""
+def _imported(tree: ast.AST) -> Iterator[str]:
+    """The first parts of the names: ``matplotlib`` for ``import matplotlib.pyplot``."""
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            yield from (alias.name.partition(".")[0] for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
+            yield node.module.partition(".")[0]
+
+
+def validate_suite(files: Mapping[str, bytes], label: str, libraries: Sequence[str] = ()) -> list[str]:
+    """Check one test suite (visible or hidden) exactly as the grader will enumerate it.
+
+    ``libraries`` are the ones the task allows: the tests may import no others.
+    """
     errors: list[str] = []
     if len(files) > MAX_SUITE_FILES:
         errors.append(f"{label}: забагато файлів ({len(files)}), максимум {MAX_SUITE_FILES}")
@@ -172,11 +208,18 @@ def validate_suite(files: Mapping[str, bytes], label: str) -> list[str]:
         if not name.endswith(".py") or name in bad_names:
             continue
         try:
-            ast.parse(data.decode("utf-8-sig"), filename=name)
+            tree = ast.parse(data.decode("utf-8-sig"), filename=name)
         except UnicodeDecodeError:
             errors.append(f"{label}: {name} має бути у кодуванні UTF-8")
+            continue
         except SyntaxError as exc:
             errors.append(f"{label}: синтаксична помилка у {name}, рядок {exc.lineno}: {exc.msg}")
+            continue
+        for module in dict.fromkeys(_imported(tree)):
+            if module in hidden_modules(libraries) and f"{module}.py" not in files:
+                library = library_of(module)
+                what = "цю бібліотеку" if library == module else f"бібліотеку {library}"
+                errors.append(f"{label}: {name} імпортує {module}, але {what} в завданні не позначено")
     if errors:
         return errors
     with tempfile.TemporaryDirectory(prefix="pygrader_suite_") as tmp:

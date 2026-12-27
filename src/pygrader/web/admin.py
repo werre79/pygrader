@@ -18,6 +18,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import FormData, UploadFile
 
 from pygrader.config import Settings
+from pygrader.libraries import LIBRARIES
 from pygrader.models import TaskSpec
 from pygrader.task_store import (
     ResolvedTask,
@@ -29,6 +30,7 @@ from pygrader.task_validation import (
     FORM_BOUNDS,
     MAX_SUITE_FILES,
     build_spec,
+    form_libraries,
     validate_reference,
     validate_suite,
 )
@@ -180,6 +182,7 @@ def fields_from_spec(spec: TaskSpec) -> dict[str, str]:
         "memory_mb": str(spec.limits.memory_mb),
         "cpus": f"{spec.limits.cpus:g}",
         "pids_limit": str(spec.limits.pids_limit),
+        **{f"library_{name}": "on" for name in spec.libraries},
         "ruff_select": ", ".join(rules.select),
         "ruff_banned_apis": ", ".join(rules.banned_apis),
         "ruff_block_codes": ", ".join(rules.block_codes),
@@ -204,8 +207,9 @@ def _validate_draft(
     reference: tuple[str, bytes] | None,
 ) -> tuple[TaskSpec | None, list[str]]:
     spec, errors = build_spec(submitted.fields, task_id)
-    errors += validate_suite(visible, "Видимі тести")
-    errors += validate_suite(hidden, "Приховані тести")
+    libraries = form_libraries(submitted.fields)
+    errors += validate_suite(visible, "Видимі тести", libraries)
+    errors += validate_suite(hidden, "Приховані тести", libraries)
     if reference is None:
         errors.append("Еталонний розв'язок: завантажте файл (потрібен для пробного запуску)")
     elif spec is not None:
@@ -315,6 +319,7 @@ def build_admin_router(
                 "current_files": current_files,
                 "max_body_mb": MAX_HTTP_BODY_BYTES // (1024 * 1024),
                 "bounds": FORM_BOUNDS,
+                "libraries": LIBRARIES,
             },
             status,
         )

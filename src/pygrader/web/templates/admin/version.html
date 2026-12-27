@@ -23,6 +23,7 @@
 <p class="task-desc">{{ task.description }}</p>
 <table class="rules-table">
   <tr><th scope="row">Файл розв'язку</th><td><code>{{ task.entry_file }}</code> ({% if "/" in task.entry_file %}архів .zip{% else %}один файл .py{% endif %})</td></tr>
+  {% if task.libraries %}<tr><th scope="row">Бібліотеки</th><td>{{ task.libraries | map("with_version") | join(", ") }}</td></tr>{% endif %}
   <tr><th scope="row">Ваги</th><td>видимі {{ "%g"|format(task.weights.visible_tests) }} · приховані {{ "%g"|format(task.weights.hidden_tests) }} · стиль {{ "%g"|format(task.weights.static_analysis) }}</td></tr>
   <tr><th scope="row">Обмеження</th><td>{{ task.limits.timeout_s }} с, {{ task.limits.memory_mb }} МіБ, {{ "%g"|format(task.limits.cpus) }} CPU, {{ task.limits.pids_limit }} процесів</td></tr>
 </table>

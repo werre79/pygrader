@@ -98,6 +98,40 @@ def test_rejects_modules_that_run_what_the_submission_wrote(tmp_path: Path, line
         discover_tests(suite)
 
 
+@pytest.mark.parametrize(
+    "line",
+    [
+        "pd.read_pickle(p)",
+        "all(map(pd.read_pickle, p))",
+        "np.load(p, allow_pickle=True)",
+        "np.load(p, allow_pickle=flag)",
+        "np.load(file=p, allow_pickle=1)",
+        "np.load(p, None, True)",
+        "runpy.run_path(p)",
+    ],
+)
+def test_rejects_files_that_run_when_they_are_read(tmp_path: Path, line: str) -> None:
+    """The submission has written the file, so its code would run beside the tests."""
+    suite = _suite(tmp_path, test_x="def test_a():\n    pass\n", helpers=f"def read(p, flag=False): return {line}\n")
+    with pytest.raises(ValueError, match="would run what the submission writes in helpers.py"):
+        discover_tests(suite)
+
+
+def test_rejects_a_reader_of_pickles_by_name(tmp_path: Path) -> None:
+    code = "from pandas import read_pickle as read\n\ndef test_a(tmp_path):\n    assert read(tmp_path) == 1\n"
+    with pytest.raises(ValueError, match="read_pickle in tests would run what the submission writes in test_x.py"):
+        discover_tests(_suite(tmp_path, test_x=code))
+
+
+@pytest.mark.parametrize(
+    "line",
+    ["np.load(p)", "np.load(p, allow_pickle=False)", "np.load(p, 'r', False)", "runpy.run_module('solution')"],
+)
+def test_accepts_files_with_data_only(tmp_path: Path, line: str) -> None:
+    code = f"def test_a(tmp_path):\n    p = tmp_path\n    assert {line}\n"
+    assert discover_tests(_suite(tmp_path, test_x=code)) == [("test_x.py", "test_a")]
+
+
 def _collected_by_pytest(tests_dir: Path) -> list[tuple[str, str]]:
     listing = subprocess.run(
         [sys.executable, "-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider", "."],

@@ -8,9 +8,11 @@ from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
-from test_web import _DeferredExecutor, _healthy, _make_settings
+from test_web import PROJECT_ROOT, _DeferredExecutor, _healthy, _make_settings
 
+from pygrader.libraries import LIBRARIES, read_lock
 from pygrader.storage import SubmissionStorage
+from pygrader.task_store import TaskStore
 from pygrader.web import admin as admin_mod
 from pygrader.web.app import create_app
 
@@ -201,10 +203,78 @@ def test_new_task_form_explains_formats(admin: SimpleNamespace) -> None:
     login(admin.client)
     page = admin.client.get("/admin/tasks/new").text
     assert ".zip" in page
-    assert "лише стандартну бібліотеку й pytest" in page
+    assert "pd.testing.assert_frame_equal" in page and "ax.get_title()" in page
     assert "сума = 100" in page
     assert "Розширені налаштування Ruff" in page
     assert "3 МіБ" in page
+
+
+def ticked(page: str) -> list[str]:
+    return re.findall(r'name="library_(\w+)" value="on"[^>]*\bchecked', page)
+
+
+def versions_of(*names: str) -> list[str]:
+    lock = read_lock(PROJECT_ROOT)
+    assert lock is not None
+    return [f"{name} {lock.versions[name]}" for name in names]
+
+
+def test_form_with_libraries(admin: SimpleNamespace) -> None:
+    token = login(admin.client)
+    page = admin.client.get("/admin/tasks/new").text
+    assert ticked(page) == [] and all(name in page for name in versions_of(*LIBRARIES))
+
+    form = task_form(token, library_matplotlib="on")
+    resp = admin.client.post("/admin/tasks/new", data=form, files=files(), follow_redirects=False)
+    assert resp.status_code == 303, resp.text
+    store = TaskStore.from_settings(admin.settings)
+    assert store.resolve_version("demo_sum", 1).spec.libraries == ("numpy", "matplotlib")
+    assert ticked(admin.client.get("/admin/tasks/demo_sum/edit").text) == ["numpy", "matplotlib"]
+    assert ticked(admin.client.get("/admin/tasks/new?copy_from=demo_sum").text) == ["numpy", "matplotlib"]
+
+    form = task_form(token, base_version="1")  # nothing is ticked any more
+    resp = admin.client.post("/admin/tasks/demo_sum/edit", data=form, follow_redirects=False)
+    assert resp.status_code == 303, resp.text
+    assert store.resolve_version("demo_sum", 2).spec.libraries == ()
+
+
+def test_form_keeps_libraries_and_says_what_is_wrong_with_them(admin: SimpleNamespace) -> None:
+    token = login(admin.client)
+    resp = admin.client.post(
+        "/admin/tasks/new",
+        data=task_form(token, library_pandas="on", memory_mb="64"),
+        files=files(visible={"test_vis.py": b"import pandas\nimport scipy\n" + VIS_TEST}),
+    )
+    assert resp.status_code == 422 and ticked(resp.text) == ["pandas"]
+    assert "Завдання з бібліотеками потребує щонайменше 128 МіБ пам’яті й 0,25 процесора" in resp.text
+    assert "Видимі тести: test_vis.py імпортує scipy, але цю бібліотеку" in resp.text
+    assert "імпортує pandas" not in resp.text
+
+
+def test_pages_show_libraries_and_versions(admin: SimpleNamespace) -> None:
+    token = login(admin.client)
+    store = TaskStore.from_settings(admin.settings)
+    for version, more in ((1, {}), (2, {"library_matplotlib": "on", "base_version": "1"})):
+        path = "/admin/tasks/new" if version == 1 else "/admin/tasks/demo_sum/edit"
+        form = task_form(token, **more)
+        assert admin.client.post(path, data=form, files=files(), follow_redirects=False).status_code == 303
+        store.publish("demo_sum", version)
+        line = ", ".join(versions_of("numpy", "matplotlib"))
+        for page in ("/tasks/demo_sum", f"/admin/tasks/demo_sum/versions/{version}"):
+            text = admin.client.get(page).text
+            assert (line in text, "ібліотеки" in text) == ((version == 2,) * 2), page
+
+
+def test_pages_without_the_list_of_versions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """PyGrader installed without ``docker/`` knows the names only."""
+    built_in = tmp_path / "tasks"
+    built_in.mkdir()
+    settings = replace(_make_settings(tmp_path), base_dir=tmp_path, tasks_dir=built_in, admin_password=PASSWORD)
+    client, _ = _start(settings, monkeypatch)
+    with client:
+        login(client)
+        page = client.get("/admin/tasks/new").text
+    assert re.findall(r'value="on"\s*> (\w+)</label>', page) == list(LIBRARIES)
 
 
 def test_create_invalid_task_shows_errors_and_keeps_values(admin: SimpleNamespace) -> None:

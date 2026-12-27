@@ -35,12 +35,13 @@ from pygrader.grader import (
     record_invalid_submission,
     validate_student_name,
 )
+from pygrader.libraries import LIBRARIES, read_lock
 from pygrader.models import GradingResult, SubmissionStatus, TaskSpec
 from pygrader.sandbox import (
-    DockerHealth,
     check_docker_health,
     cleanup_orphan_containers,
     cleanup_orphan_run_dirs,
+    sandbox_image,
 )
 from pygrader.storage import SubmissionStorage
 from pygrader.task_store import ResolvedTask, TaskStore
@@ -87,23 +88,30 @@ def _local_time(raw: str) -> str:
     return parsed.astimezone().strftime("%Y-%m-%d %H:%M")
 
 
-class _DockerHealthCache:
-    """Thread-safe TTL cache around ``check_docker_health`` for HTML page rendering."""
+class _Cached[T]:
+    """An answer of Docker, kept for a while; safe to ask from several threads."""
 
-    def __init__(self, settings: Settings, ttl_s: float = DOCKER_HEALTH_TTL_S) -> None:
-        self._settings = settings
+    def __init__(self, ask: Callable[[], T], ttl_s: float = DOCKER_HEALTH_TTL_S) -> None:
+        self._ask = ask
         self._ttl_s = ttl_s
         self._lock = threading.Lock()
-        self._value: DockerHealth | None = None
-        self._expires_at = 0.0
+        self._kept: tuple[T, float] | None = None  # until when
 
-    def get(self) -> DockerHealth:
+    def get(self) -> T:
         with self._lock:
             now = _monotonic()
-            if self._value is None or now >= self._expires_at:
-                self._value = check_docker_health(self._settings.docker_bin, self._settings.cs1_image)
-                self._expires_at = now + self._ttl_s
-            return self._value
+            if self._kept is None or now >= self._kept[1]:
+                self._kept = (self._ask(), now + self._ttl_s)
+            return self._kept[0]
+
+
+def _library_image_problem(settings: Settings) -> str | None:
+    """Why tasks with libraries cannot be graded; the words are those of the grading itself."""
+    try:
+        sandbox_image(LIBRARIES, settings)
+    except InfraConfigError as exc:
+        return str(exc)
+    return None
 
 
 QUEUE_FULL_RETRY_AFTER_S = 30
@@ -247,7 +255,11 @@ def create_app(
     trial_storage = SubmissionStorage(active_settings.data_dir / TRIALS_DB_NAME)
     templates = Jinja2Templates(directory=str(_TEMPLATES_DIR))
     templates.env.filters["local_time"] = _local_time
-    health_cache = _DockerHealthCache(active_settings)
+    lock = read_lock(active_settings.base_dir)
+    versions = lock.versions if lock else {}
+    templates.env.filters["with_version"] = lambda name: " ".join(filter(None, (name, versions.get(name))))
+    health_cache = _Cached(lambda: check_docker_health(active_settings.docker_bin, active_settings.cs1_image))
+    library_problem_cache = _Cached(lambda: _library_image_problem(active_settings))
     grading_slots = _GradingSlots(active_settings.max_queued_submissions)
 
     @asynccontextmanager
@@ -432,12 +444,16 @@ def create_app(
     def index(request: Request) -> HTMLResponse:
         tasks = _published_specs()
         health = health_cache.get()
+        ready = health.available and health.image_present
         return templates.TemplateResponse(
             request=request,
             name="index.html",
             context={
                 "tasks": tasks,
                 "docker_health": health,
+                "library_problem": (
+                    library_problem_cache.get() if ready and any(task.libraries for task in tasks) else None
+                ),
                 "active_nav": "tasks",
             },
         )

@@ -13,6 +13,20 @@ TestId = tuple[str, str]
 # These would run whatever the submission returned or wrote, inside the judge.
 _FORBIDDEN_CALLS = frozenset({"eval", "exec", "compile"})
 _FORBIDDEN_MODULES = frozenset({"pickle", "marshal", "shelve"})
+_FORBIDDEN_READERS = frozenset({"read_pickle", "run_path"})  # of files: ``pandas``, ``runpy``
+
+
+def _reader(node: ast.AST) -> str | None:
+    """What reads a file by running it: ``read_pickle``, or ``np.load`` that may unpickle."""
+    match node:
+        case (
+            ast.keyword(arg="allow_pickle", value=allowed)
+            | ast.Call(func=ast.Attribute(attr="load"), args=[_, _, allowed, *_])  # np.load(file, mmap_mode, …)
+        ):
+            return None if isinstance(allowed, ast.Constant) and allowed.value is False else "allow_pickle"
+        case ast.Attribute(attr=name) | ast.alias(name=name) if name in _FORBIDDEN_READERS:
+            return name
+    return None
 
 
 def _unsafe_construct(tree: ast.AST) -> str | None:
@@ -20,6 +34,8 @@ def _unsafe_construct(tree: ast.AST) -> str | None:
     for node in ast.walk(tree):
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in _FORBIDDEN_CALLS:
             return f"{node.func.id}() in tests would run what the submission returns"
+        if reader := _reader(node):
+            return f"{reader} in tests would run what the submission writes"
         modules: list[str] = []
         if isinstance(node, ast.Import):
             modules = [alias.name for alias in node.names]

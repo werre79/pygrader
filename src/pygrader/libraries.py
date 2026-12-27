@@ -46,6 +46,11 @@ def _hidden(libraries: Sequence[str]) -> list[str]:
     return [part for part in dict.fromkeys(every) if part not in visible]
 
 
+def library_of(module: str) -> str:
+    """The library that brings ``module`` along: ``matplotlib`` for ``mpl_toolkits``."""
+    return next(name for name in LIBRARIES if module in (*MODULES[name], *_NEEDS[name]))
+
+
 def hidden_modules(libraries: Sequence[str]) -> tuple[str, ...]:
     """What cannot be imported in a task that allows ``libraries``."""
     return tuple(part for part in _hidden(libraries) if "." not in part)

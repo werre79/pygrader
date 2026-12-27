@@ -7,6 +7,9 @@
 
 <h1>{{ task.title }}</h1>
 <p class="task-desc">{{ task.description }}</p>
+{% if task.libraries %}
+<p class="task-libraries">Дозволені бібліотеки: <strong>{{ task.libraries | map("with_version") | join(", ") }}</strong></p>
+{% endif %}
 
 <details class="rules">
   <summary>Як оцінюється</summary>

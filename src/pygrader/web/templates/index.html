@@ -13,6 +13,10 @@
     Docker недоступний — перевірка не запуститься, доки його не запущено.
   {% endif %}
 </div>
+{% elif library_problem %}
+<div class="notice notice-bad" role="status">
+  Завдання з бібліотеками поки не перевіряються. {{ library_problem }}
+</div>
 {% endif %}
 
 {% if tasks %}

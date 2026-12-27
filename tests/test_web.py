@@ -18,11 +18,14 @@ from pygrader.config import Settings, resolve_ruff_bin
 from pygrader.models import (
     GradingResult,
     HiddenSuiteResult,
+    TaskSpec,
     VisibleSuiteResult,
 )
 from pygrader.models import TestCaseResult as CaseResult
 from pygrader.sandbox import DockerHealth
 from pygrader.storage import INTERRUPTED_REASON, SubmissionStorage
+from pygrader.task_store import TaskStore
+from pygrader.tasks import InfraConfigError
 from pygrader.web.app import create_app
 from pygrader.web.middleware import MaxBodySizeMiddleware
 
@@ -832,6 +835,47 @@ def test_docker_health_is_cached_for_html_pages_but_fresh_for_api(
         assert client.get("/api/v1/health").status_code == 200
         assert client.get("/api/v1/health").status_code == 200
         assert calls["n"] == 4
+
+
+def test_index_warns_about_the_library_image(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The other image matters only when students see a task that needs it."""
+    import pygrader.web.app as app_mod
+
+    clock, state = {"t": 1000.0}, {"built": False, "asked": 0}
+    hint = "Образ з бібліотеками не зібрано. Виконайте `pygrader build-images`"
+
+    def sandbox_image(libraries: tuple[str, ...], _settings: Settings) -> str:
+        assert libraries
+        state["asked"] += 1
+        if not state["built"]:
+            raise InfraConfigError(hint)
+        return "sha256:1"
+
+    settings = _make_settings(tmp_path)
+    monkeypatch.setattr(app_mod, "cleanup_orphan_containers", lambda *_a, **_kw: 0)
+    monkeypatch.setattr(app_mod, "check_docker_health", _healthy)
+    monkeypatch.setattr(app_mod, "sandbox_image", sandbox_image)
+    monkeypatch.setattr(app_mod, "_monotonic", lambda: clock["t"])
+    store = TaskStore.from_settings(settings)
+    spec = TaskSpec(id="lab", title="Лаба", description="Умова", entry_file="solution.py", libraries=("numpy",))
+    suite = {"test_a.py": b"def test_a(): pass\n"}
+    store.create_version("lab", spec, visible=suite, hidden=suite, reference=("solution.py", b""), base_version=None)
+
+    with TestClient(create_app(settings=settings, executor=_DeferredExecutor())) as client:
+        assert hint not in client.get("/").text and state["asked"] == 0  # a draft only
+        store.publish("lab", 1)
+        assert hint in client.get("/").text
+        state["built"] = True
+        assert hint in client.get("/").text and state["asked"] == 1
+        clock["t"] += app_mod.DOCKER_HEALTH_TTL_S + 0.1
+        assert hint not in client.get("/").text and state["asked"] == 2
+
+        down = DockerHealth(available=False, image_present=False, error="down")
+        monkeypatch.setattr(app_mod, "check_docker_health", lambda *_a: down)
+        state["built"] = False
+        clock["t"] += app_mod.DOCKER_HEALTH_TTL_S + 0.1
+        page = client.get("/").text
+        assert "Docker недоступний" in page and hint not in page and state["asked"] == 2
 
 
 def test_statuses_come_from_model_and_web_does_not_write_reports_itself() -> None:
