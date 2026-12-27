@@ -98,6 +98,9 @@ def results(tmp_path_factory: pytest.TempPathFactory) -> dict[Point, GradingResu
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(grader, "run_sandboxed_pytest", fake_sandbox)
         mp.setattr(grader, "analyze_submission", fake_analyze)
+        # The fixtures of conftest.py that do the same come too late for a module.
+        mp.setattr(grader, "sandbox_image", lambda *_: "no image")
+        mp.setattr(grader, "ensure_contracts", lambda *_, **__: {"tests_visible": {}, "tests_hidden": {}})
         for point in GRID:
             pv, tv, ph, th, issues = point
             current.update(pv=pv, tv=tv, ph=ph, th=th, issues=issues)
