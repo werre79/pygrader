@@ -25,6 +25,7 @@ from collections.abc import Callable
 from itertools import pairwise  # by name: a test may replace ``itertools.pairwise``
 from typing import TYPE_CHECKING, Any, NoReturn
 
+import pygrader_libraries as libraries
 import pygrader_wire as wire
 
 if TYPE_CHECKING:
@@ -408,18 +409,41 @@ for _cls in (StudentFunction, StudentClass, StudentObject):
 del Remote.__slots__, StudentObject.__slots__
 
 
-def object_class(name: str, operators: tuple[str, ...], plain: type) -> type[StudentObject]:
+def _class_of_library(library: tuple[str, str] | None, plain: type) -> type | None:
+    """``CubicSpline`` of this process, when the tests have it: only ``isinstance`` looks at it.
+
+    An object is never plain data, so it cannot say that it is a table: a test would compare the two.
+    """
+    if library is None or not libraries.is_library(library[0]):
+        return None
+    cls = libraries.find(library[0], library[1].split("."))
+    if not isinstance(cls, type) or not issubclass(cls, plain) or wire.is_data_of_library(cls):
+        return None
+    return cls
+
+
+def object_class(
+    name: str,
+    operators: tuple[str, ...],
+    plain: type,
+    library: tuple[str, str] | None = None,
+    priority: float | None = None,
+) -> type[StudentObject]:
     """A class for the stand-ins of one student class: it has the operators that class has.
 
-    ``plain`` is the builtin type which that class extends, or ``object``.
+    ``plain`` is the builtin type which that class extends, or ``object``. ``library`` is the module
+    and the name of its class in a library, ``priority`` is for ``array * x``.
     """
     names = {op: f"__{op}__" for op in operators}
     own = frozenset(name for name in names.values() if name in wire.INHERITED)
     methods: dict[str, Any] = {name: _METHODS[op] for op, name in names.items() if name not in own}
     if "iter" in operators or "getitem" in operators:
         methods.setdefault("__contains__", _search)
-    if plain is not object:
-        methods["__class__"] = property(lambda self: plain)  # ``isinstance(stack, list)`` looks here too
+    if library or plain is not object:  # ``isinstance(stack, list)`` looks here too
+        other = None if plain is object else plain
+        methods["__class__"] = property(lambda self: _class_of_library(library, plain) or other or type(self))
+    if priority is not None:
+        methods["__array_priority__"] = priority
     cls = ObjectClass(name, (StudentObject,), {"__slots__": (), "__doc__": _DOC, "_pg_own": own, **methods})
     del cls.__slots__  # it has done its work
     return cls

@@ -18,7 +18,6 @@ import inspect
 import io
 import operator
 import os
-import random
 import runpy
 import socket
 import sys
@@ -197,7 +196,7 @@ class StudentSide(wire.Codec):
         # What the tests have lent, by its number there, and the number of each by its id() here.
         self._from_judge: dict[int, object] = {}
         self._lent: dict[int, int] = {}
-        self._operators: dict[type, list[str]] = {}
+        self._about: dict[type, dict[str, Any]] = {}  # what _object() tells about a class
         self._imported: set[str] = set()
         self._sinks = {"stdout": _Sink(1), "stderr": _Sink(2)}
         self._outputs = {name: _Output(sink) for name, sink in self._sinks.items()}
@@ -223,16 +222,20 @@ class StudentSide(wire.Codec):
 
     def _object(self, value: object, **extra: Any) -> dict[str, Any]:
         cls = type(value)
-        operators = self._operators.get(cls)
-        if operators is None:
+        about = self._about.get(cls)
+        if about is None:
             members: dict[str, Any] = {}
             for base in reversed(cls.__mro__[:-1]):  # getattr() would also find methods of ``type``
                 members.update(vars(base))
             names = (*wire.OPERATORS, *wire.FROM_OBJECT)
-            operators = self._operators[cls] = [n for n in names if members.get(f"__{n}__") is not None]
+            about = self._about[cls] = {
+                "s": [name for name in names if members.get(f"__{name}__") is not None],
+                "p": wire.nearest_builtin(cls).__name__,
+                **_for_libraries(cls),
+            }
         with contextlib.suppress(Exception):  # it has none, or the student's ``__hash__`` fails
             extra["h"] = hash(value)
-        return self._ref(value, "obj", s=operators, p=wire.nearest_builtin(cls).__name__, **extra)
+        return self._ref(value, "obj", **about, **extra)
 
     def encode_other(self, value: Any, depth: int) -> Any:
         cls = type(value)
@@ -250,19 +253,24 @@ class StudentSide(wire.Codec):
             return {"t": "err", "x": self.describe_exception(value)}
         if _is_plain_namedtuple(cls):
             return wire.encode_namedtuple(self, value, depth)
-        if _is_student_class(cls):
+        of_library = libraries.is_library(cls.__module__)
+        if _is_student_class(cls) or (of_library and issubclass(cls, dict | tuple)):
             # A class built on list, int, ... may be the point of the task or a detail of the
             # solution, so both forms are sent and the judge picks the one the reference has.
+            # ``linregress()`` too gives a tuple with a class of its own.
             return self._object(value, **self._base_form(value, depth))
         try:
             return self.enc_base(value, depth)
         except wire.NotPlainError:
             pass
         # An open file is an iterator, and the result of a ``@contextmanager`` function can be
-        # called, but both are there to be used in ``with``.
-        if hasattr(cls, "__enter__") or not (hasattr(cls, "__next__") or callable(value)):
+        # called, but both are there to be used in ``with``. A spline can be called as well, but it
+        # has a class and parts, and no name as ``np.mean`` has.
+        steps = hasattr(cls, "__next__")
+        function = callable(value) and not (of_library and not hasattr(value, "__name__"))
+        if hasattr(cls, "__enter__") or not (steps or function):
             return self._object(value)
-        return self._ref(value, "iter" if hasattr(cls, "__next__") else "call")
+        return self._ref(value, "iter" if steps else "call")
 
     def _base_form(self, value: object, depth: int) -> dict[str, Any]:
         """The plain data that an object is built on; nothing for an object that has none."""
@@ -292,13 +300,13 @@ class StudentSide(wire.Codec):
         if tag == "type":
             return wire.BUILTIN_CLASSES[data["v"]]
         if tag == "std":
-            return getattr(importlib.import_module(data["m"]), data["n"])
+            return functools.reduce(getattr, data["n"], importlib.import_module(data["m"]))
         if tag == "err":
-            args = wire.Codec().unpack(data)
-            try:
-                return self._dec(data["c"], 0)(*args)
-            except Exception:  # noqa: BLE001 - any constructor may refuse; keep the message
-                return RuntimeError(*args)
+            args, cls = wire.Codec().unpack(data), self._dec(data["c"], 0)
+            for make in (cls, functools.partial(cls.__new__, cls)):  # any constructor may refuse
+                with contextlib.suppress(Exception):
+                    return make(*args)
+            return RuntimeError(*args)
         if tag not in ("cb", "gen", "stream", "object"):
             return super().decode_other(tag, data)
         ref = data["id"]
@@ -309,6 +317,9 @@ class StudentSide(wire.Codec):
             )  # fmt: skip
             self._from_judge[ref] = value
             self._lent[id(value)] = ref
+        for name, box in data.get("a", ()):
+            if box:
+                setattr(self._from_judge[ref], name, wire.Codec()._dec(box[0], 0))
         return self._from_judge[ref]
 
     def _function(self, ref: int, data: dict[str, Any]) -> types.FunctionType:
@@ -489,9 +500,11 @@ class StudentSide(wire.Codec):
         query, name = message["q"], message.get("n", "")
         target: Any = self._objects[message["id"]] if "id" in message else None
         if query == "patch":
-            module, _, attribute = name.rpartition(".")
-            owner = importlib.import_module(module)
+            *path, attribute = message["o"]
+            owner = functools.reduce(getattr, path, importlib.import_module(name))
             new = wire.REPLACED.real(owner, attribute) if value is None else value[0] if value else wire.GONE
+            if message["k"]:  # ``staticmethod``: a ``Mock`` in a class gets no ``self``
+                new = getattr(builtins, message["k"])(new)
             return wire.REPLACED.put(owner, attribute, new)
         shown = wire.REPLACED.show(True)  # from here on the code of the submission runs
         try:
@@ -530,7 +543,7 @@ class StudentSide(wire.Codec):
         if query == "dir":
             return dir(target)
         if query == "seed":
-            return random.seed(value)
+            return sys.modules[name].seed(value)  # ``random`` or ``numpy.random``
         raise wire.ProtocolError(f"unknown request {query!r}")
 
     def serve(self) -> None:
@@ -588,6 +601,19 @@ def _is_student_module(name: object) -> bool:
 
 def _is_student_class(cls: type) -> bool:
     return _is_student_module(cls.__module__)
+
+
+def _for_libraries(cls: type) -> dict[str, Any]:
+    """The class for ``isinstance(x, CubicSpline)``, and which of the two goes first in ``array * x``."""
+    about: dict[str, Any] = {}
+    for base in cls.__mro__:
+        if libraries.is_library(base.__module__):
+            about["l"] = [base.__module__, base.__qualname__]
+            break
+    priority = getattr(cls, "__array_priority__", None)
+    if type(priority) in (int, float):
+        about["a"] = priority
+    return about
 
 
 @functools.cache

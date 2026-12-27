@@ -2,11 +2,12 @@
 
 ``pygrader_judge.py`` runs the tests, ``pygrader_student.py`` runs the submission, and
 ``pygrader_wire.py`` is the format they talk in. ``pygrader_proxies.py`` is what the tests hold in
-place of the submission's objects, ``pygrader_libraries.py`` loads what the task allows,
-``pygrader_arrays.py`` and ``pygrader_tables.py`` add the types of numpy and pandas to the format,
-and ``pygrader_answers.py`` finds arrays that numpy would call equal to anything. They are mounted
-into the containers as plain files and never imported here, so they may use only the standard
-library (the judge also pytest, and the last three what their first lines say).
+place of the submission's objects, ``pygrader_replaced.py`` repeats for the submission what a test
+replaces, ``pygrader_libraries.py`` loads what the task allows, ``pygrader_arrays.py`` and
+``pygrader_tables.py`` add the types of numpy and pandas to the format, and ``pygrader_answers.py``
+finds arrays that numpy would call equal to anything. They are mounted into the containers as plain
+files and never imported here, so they may use only the standard library (the judge also pytest, and
+the last three what their first lines say).
 """
 
 from __future__ import annotations
@@ -26,6 +27,7 @@ RUNTIME_FILES = (
     "pygrader_tables.py",
     "pygrader_answers.py",
     "pygrader_proxies.py",
+    "pygrader_replaced.py",
     "pygrader_judge.py",
     "pygrader_student.py",
 )

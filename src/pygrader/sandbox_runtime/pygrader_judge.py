@@ -16,12 +16,10 @@ import contextlib
 import errno
 import functools
 import importlib
-import importlib.machinery
 import inspect
 import io
 import json
 import os
-import random
 import re
 import shutil
 import socket
@@ -36,6 +34,7 @@ from pathlib import Path, PosixPath
 from typing import Any, NoReturn
 
 import pygrader_libraries as libraries
+import pygrader_replaced as replaced
 import pygrader_wire as wire
 from pygrader_proxies import (
     Kept,
@@ -78,82 +77,7 @@ _STREAM_METHODS = frozenset(
     ("read", "readline", "write", "seek", "tell", "truncate", "flush", "close", "getvalue")
 )
 
-_UNWATCHED = frozenset({"sys", "threading", "warnings"})  # pytest changes them itself, also during a test
-_DOTTED = re.compile(r"\w+(\.\w+)+")
 _INDEX = re.compile(r"\[[^]]*]")
-
-
-class _WatchedModule(types.ModuleType):
-    """``math`` or ``builtins``: what a test replaces here is replaced for the submission too."""
-
-    def __setattr__(self, name: str, value: object) -> None:
-        __tracebackhide__ = True
-        real = wire.REPLACED.real(self, name)
-        if name == "__import__" and value is not real:
-            PEER.refuse("a test cannot replace __import__() for the submission")
-        if name[:2] == "__" or isinstance(value, types.ModuleType) or PEER.is_busy():
-            super().__setattr__(name, value)  # Python has loaded a part of a package
-            return
-        PEER.tell("patch", None if value is real else (value,), n=f"{self.__name__}.{name}")
-        wire.REPLACED.put(self, name, value)
-
-    def __delattr__(self, name: str) -> None:
-        __tracebackhide__ = True
-        PEER.tell("patch", (), n=f"{self.__name__}.{name}")
-        wire.REPLACED.put(self, name, wire.GONE)
-
-
-# The tests have a module ``builtins`` of their own: pytest cannot work without a ``len`` that a test forbids.
-_BUILTINS = _WatchedModule("builtins")
-
-
-def _give_builtins(tests_dir: Path) -> None:
-    vars(_BUILTINS).update(vars(builtins))
-    sys.modules["builtins"] = _BUILTINS
-
-    def create_module(_loader: Any, spec: Any) -> types.ModuleType | None:  # for a helper file of the tests
-        return _module_of_tests(spec) if str(spec.origin).startswith(f"{tests_dir}/") else None
-
-    importlib.machinery.SourceFileLoader.create_module = create_module  # type: ignore[method-assign]
-
-
-def _module_of_tests(spec: Any) -> types.ModuleType:
-    module = types.ModuleType(spec.name)
-    vars(module)["__builtins__"] = vars(_BUILTINS)
-    return module
-
-
-def watch(module: object) -> None:
-    """From now on what a test replaces in this standard module is replaced for the submission too."""
-    if type(module) is not types.ModuleType or module.__name__ in _UNWATCHED or not _is_stdlib(module.__name__):
-        return
-    module.__class__ = _WatchedModule
-    if module is os:
-        watch(os.path)
-
-
-def _watch_modules(tests_dir: Path) -> None:
-    """Those that the tests import, or name in a text: ``mock.patch("calendar.isleap")``."""
-    seed = random.seed
-
-    def forwarding_seed(a: Any = None, version: int = 2) -> None:
-        seed(a, version)
-        PEER.tell("seed", a)
-
-    random.seed = forwarding_seed
-    names: set[str] = set()
-    for node in _syntax(tests_dir):
-        if isinstance(node, ast.Import):
-            names.update(alias.name for alias in node.names)
-        elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
-            names.update(f"{node.module}.{alias.name}" for alias in node.names)
-        elif isinstance(node, ast.Constant) and isinstance(node.value, str) and _DOTTED.fullmatch(node.value):
-            names.add(node.value)
-    for name in sorted(filter(_is_stdlib, names)):
-        parts = name.split(".")
-        with contextlib.suppress(Exception):  # ``math.sqrt`` is not a module
-            for end in range(1, len(parts) + 1):
-                watch(importlib.import_module(".".join(parts[:end])))
 
 
 def _check_opened_files(tests_dir: Path, files: str) -> None:
@@ -474,7 +398,7 @@ class StudentPeer(wire.Codec):
                 return {"t": "type", "v": wire.BUILTIN_CLASS_NAMES[value]}
             if "_pg_id" in vars(value):
                 return {"t": "own", "id": vars(value)["_pg_id"]}
-            if issubclass(value, BaseException) and not libraries.is_library(value.__module__):  # a class of the tests
+            if issubclass(value, BaseException) and not libraries.place_of(value)[0]:  # a class of the tests
                 return {"t": "type", "v": wire.nearest_builtin(value).__name__}
         if isinstance(value, BaseException):
             if "_pg_id" in vars(value):
@@ -490,17 +414,19 @@ class StudentPeer(wire.Codec):
             return self.enc_base(value, depth)
         except wire.NotPlainError:
             pass
-        module, name = getattr(value, "__module__", None), getattr(value, "__name__", None)
-        if _is_known(module) and isinstance(name, str) and getattr(sys.modules.get(module), name, None) is value:
-            return {"t": "std", "m": module, "n": name}  # math.sin runs locally on the other side
+        module, path = libraries.place_of(value)
+        if module:
+            return {"t": "std", "m": module, "n": path}  # ``math.sin`` runs locally on the other side
         if isinstance(value, io.TextIOBase):
             return self._export("stream", value)
         if callable(value):
             data = self._export("cb", value)
             number = data["id"]
             if number not in self._forms:
+                name = getattr(value, "__name__", None)
                 self._forms[number] = self._form(value, name if isinstance(name, str) else "function")
-            return data | self._forms[number]
+            marks = vars(value) if isinstance(value, types.FunctionType) else {}  # ``event.terminal = True``
+            return data | self._forms[number] | {"a": [[name, _boxed(mark, _plain_form)] for name, mark in marks.items()]}
         if hasattr(type(value), "__next__"):
             return self._export("gen", value)
         if type(value) is object:
@@ -539,7 +465,7 @@ class StudentPeer(wire.Codec):
         if type(value) is str:
             return value
         own = isinstance(value, type) and "_pg_id" in vars(value)  # an exception of the submission
-        if own or isinstance(value, Remote) or (isinstance(value, type) and _is_stdlib(value.__module__)):
+        if own or isinstance(value, Remote) or (isinstance(value, type) and libraries.is_stdlib(value.__module__)):
             return self.encode_other(value, 0)
         return {"t": "source", "v": repr(value)}  # ``list[int]``, ``int | None``
 
@@ -667,8 +593,14 @@ class StudentPeer(wire.Codec):
         """One stand-in for one object, so that ``is`` works; another one where it is not trusted."""
         proxy, earlier = self._objects.get((ref, path)), ()
         if proxy is None:
+            library = priority = None
+            if trusted and "l" in data:
+                module, name = map(str, data["l"])
+                library = module, name
+            if "a" in data:
+                priority = float(data["a"])
             plain = wire.BUILTIN_CLASSES[data["p"]]
-            key = (_safe_name(data["c"], "StudentObject"), tuple(data["s"]), plain)
+            key = (_safe_name(data["c"], "StudentObject"), tuple(data["s"]), plain, library, priority)
             cls = self._object_classes.get(key)
             if cls is None:
                 cls = self._object_classes[key] = object_class(*key)
@@ -715,7 +647,7 @@ class StudentPeer(wire.Codec):
         known = self._exception_classes.get(ref)
         if known is not None:
             return known
-        cls = getattr(sys.modules.get(module), name, None) if _is_known(module) else None
+        cls = getattr(sys.modules.get(module), name, None) if libraries.is_known(module) else None
         if not (isinstance(cls, type) and issubclass(cls, Exception)) or _steers_the_run(module, name):
             bases = tuple(self._exception_class(base, depth + 1) for base in desc["b"][:8]) or (Exception,)
             cls = error_class(self, ref, str(module), _safe_name(name, "StudentError"), bases)
@@ -891,10 +823,7 @@ class StudentPeer(wire.Codec):
             if wanted and f"{module.__name__}.{name}" not in self.modules:
                 return Missing(self, ImportError(f"cannot import name {name!r} from {module.__name__!r}"))
             raise
-        if type(value) is not ModuleName:
-            return value
-        watch(found := importlib.import_module(value))
-        return found
+        return value
 
     def _star_names(self, module: StudentModule) -> list[str]:
         """``from solution import *`` takes the names the reference has: never a new ``abs``."""
@@ -948,6 +877,8 @@ class StudentPeer(wire.Codec):
             raise broken
         if error is not None:
             raise error
+        if type(result) is ModuleName:
+            replaced.watch(result := importlib.import_module(result))
         return result
 
     def _exchange(self, query: str, value: Any, header: dict[str, Any], gives: bool, *origin: Any) -> tuple[Any, Any]:
@@ -1044,7 +975,7 @@ class StudentPeer(wire.Codec):
             wire.REPLACED.show(True)  # the code of the test runs
             try:
                 if query == "input":
-                    result = _BUILTINS.input(*args)
+                    result = replaced.BUILTINS.input(*args)
                 elif query == "stream" and args[0] in _STREAM_METHODS and (ref == 0 or _is_text(self._exports[ref])):
                     result = getattr(sys.stdin if ref == 0 else self._exports[ref], args[0])(*args[1:])
                 elif query == "next":
@@ -1105,15 +1036,6 @@ def _boxed(value: Any, encode: Callable[[Any], Any]) -> list[Any] | None:
         return []
 
 
-def _is_stdlib(module: object) -> bool:
-    return isinstance(module, str) and module.partition(".")[0] in sys.stdlib_module_names
-
-
-def _is_known(module: object) -> bool:
-    """A module that both sides have: of Python itself, or of a library that the task allows."""
-    return _is_stdlib(module) or libraries.is_library(module)
-
-
 def _steers_the_run(module: str, name: str) -> bool:
     """Exceptions that tell unittest or pytest to skip a test, or to end it as if all were well."""
     return name.startswith("_") or module.partition(".")[0] in ("unittest", "doctest", "bdb")
@@ -1148,7 +1070,7 @@ class JudgePlugin:
         self._session: Any = None
 
     def pytest_load_initial_conftests(self, early_config: Any) -> None:
-        early_config.pluginmanager.rewrite_hook.create_module = _module_of_tests  # it loads the test files
+        early_config.pluginmanager.rewrite_hook.create_module = replaced.module_of_tests  # it loads the test files
 
     def pytest_sessionstart(self, session: Any) -> None:
         self._session = session
@@ -1234,16 +1156,10 @@ def _test_name(case: str) -> str:
     return case.partition("[")[0]
 
 
-def _syntax(tests_dir: Path) -> Iterator[ast.AST]:
-    for file in sorted(tests_dir.rglob("*.py")):
-        with contextlib.suppress(SyntaxError):  # pytest reports it as a collection error
-            yield from ast.walk(ast.parse(file.read_bytes()))
-
-
 def imported_names(tests_dir: Path) -> set[tuple[str, str]]:
     """Every ``from module import name`` in the test files, and ``(module, "")`` for ``import module``."""
     found: set[tuple[str, str]] = set()
-    for node in _syntax(tests_dir):
+    for node in replaced.syntax(tests_dir):
         if isinstance(node, ast.ImportFrom) and node.module and not node.level:
             found.update((node.module, alias.name) for alias in node.names)
         elif isinstance(node, ast.Import):
@@ -1291,8 +1207,7 @@ def main() -> None:
     )
     sys.meta_path.insert(-1, StudentFinder(PEER))  # before the one that refuses
     _check_opened_files(tests_dir, config["files"])
-    _give_builtins(tests_dir)
-    _watch_modules(tests_dir)
+    replaced.watch_all(PEER, tests_dir)
     plugin = JudgePlugin(PEER, tests_dir, config["files"])
     exit_code = pytest.main(
         [

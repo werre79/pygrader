@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-from local_pair import failures, grade_local
+from local_pair import everywhere, failures, grade_local
 
 DECORATORS_SUITE = """
 import pytest
@@ -106,11 +106,18 @@ class Point:
 def call(f, *args, **kwargs): return f(*args, **kwargs)
 def each(items: list, f, results: list = [], *, seen=[]): results += [f(item) for item in items]; return results
 def rows(n): return [[[i], [i]] for i in range(n)]
+def marks(f): return dict(vars(f))
 """
 AROUND_SUITE = """
 import functools, itertools, threading
-from solution import Point, call, each, rows
+from solution import Point, call, each, marks, rows
 
+def test_attributes():
+    def event(x): return x - 1
+    event.terminal, event.directions = True, [-1, 1]
+    assert marks(event) == {"terminal": True, "directions": [-1, 1]}
+    event.terminal = False
+    assert marks(event)["terminal"] is False and marks(lambda x: x) == {}
 def test_wrapped():
     @functools.wraps(each)
     def doubled(row): row.append(0); return 2 * len(row)
@@ -177,3 +184,39 @@ def test_removed():
 def test_a_test_may_set_an_attribute_of_a_function(tmp_path: Path, reference: str) -> None:
     programs = {"class": COUNTED_BY_CLASS, "function": COUNTED_BY_FUNCTION}
     assert failures(grade_local(tmp_path, reference, COUNTED_SUITE, programs)) == {}
+
+
+ATTEMPT = """
+class Refused(Exception):
+    def __init__(self, who, why): super().__init__(f"{who}: {why}")
+def attempt(f, *errors):
+    try: return f()
+    except errors as error: return type(error).__name__, str(error)
+    except Exception: return "another"
+"""
+ATTEMPT_SUITE = """
+import decimal
+import json
+import subprocess
+import zlib
+import solution
+def fail(error): raise error
+def test_class():
+    assert solution.attempt(lambda: 1 / 0, decimal.InvalidOperation) == "another"
+    assert solution.attempt(lambda: 1 / 0, ArithmeticError)[0] == "ZeroDivisionError"
+def test_error():
+    assert solution.attempt(lambda: json.loads("{"), json.JSONDecodeError)[0] == "JSONDecodeError"
+    assert solution.attempt(lambda: json.loads("{"), ValueError)[1].startswith("Expecting property name")
+    assert solution.attempt(lambda: fail(subprocess.TimeoutExpired("ls", 5)), subprocess.TimeoutExpired) == (
+        "TimeoutExpired", "Command 'ls' timed out after 5 seconds")
+    assert solution.attempt(lambda: fail(zlib.error("bad")), zlib.error) == ("error", "bad")
+def test_error_of_the_submission():
+    assert solution.attempt(lambda: fail(solution.Refused("Ann", "late")), solution.Refused) == ("Refused", "Ann: late")
+def test_error_of_the_tests():
+    class Own(KeyError): pass
+    assert solution.attempt(lambda: fail(Own(1)), KeyError)[1] == "1"
+"""
+
+
+def test_errors_keep_their_class_on_the_way_to_the_submission(tmp_path: Path) -> None:
+    everywhere(tmp_path, ATTEMPT, ATTEMPT_SUITE)

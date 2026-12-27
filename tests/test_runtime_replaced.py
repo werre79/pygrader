@@ -265,6 +265,93 @@ def test_ways_to_replace(tmp_path: Path) -> None:
     assert outcomes(report) == plain_pytest(tmp_path / "program0", tmp_path / "suite")
 
 
+METHODS = """
+import collections, pathlib, sys, threading, warnings
+from pathlib import Path
+def text(path): return Path(path).read_text()
+def exists(path): return Path(path).exists()
+def here(): return Path.cwd().name
+def name(path): return Path(path).name
+def home(): return str(Path.home())
+def often(text): return collections.Counter(text).most_common(1)[0][0]
+def deep(): sys.setrecursionlimit(sys.getrecursionlimit()); return 5
+def end(): sys.exit(3)
+def system(): return sys.platform
+def old(): warnings.warn("old"); return 5
+def parallel():
+    thread = threading.Thread(target=int)
+    thread.start()
+    thread.join()
+    return 5
+"""
+IN_CLASSES = """
+import collections, functools, pathlib, sys, threading, warnings
+from pathlib import Path
+from unittest import mock
+import pytest
+import solution
+FORBIDDEN
+def test_function(monkeypatch):
+    monkeypatch.setattr(Path, "read_text", lambda self, encoding=None: f"{self.name}!")
+    assert solution.text("a/x.txt") == "x.txt!"
+def test_class_method(monkeypatch):
+    monkeypatch.setattr(Path, "cwd", classmethod(lambda cls: cls("/home/ann")))
+    assert solution.here() == "ann"
+def test_static_method(monkeypatch):
+    monkeypatch.setattr(Path, "home", staticmethod(lambda: "/home/ann"))
+    assert solution.home() == "/home/ann"
+def test_property(monkeypatch):
+    monkeypatch.setattr(Path, "name", property(lambda self: "?"))
+    assert solution.name("a/b") == "?"
+def test_part_of_a_function(monkeypatch):
+    monkeypatch.setattr(Path, "read_text", functools.partial(lambda end, *args: end, "!"))
+    assert solution.text("x") == "!"
+def test_mock():
+    with mock.patch.object(Path, "exists", return_value=True) as exists: assert solution.exists("nothing")
+    exists.assert_called_once_with()
+def test_mock_that_takes_self():
+    with mock.patch("pathlib.Path.exists", autospec=True, return_value=True) as exists: assert solution.exists("nothing")
+    exists.assert_called_once_with(Path("nothing"))
+def test_undone():
+    assert not solution.exists("nothing") and solution.name("a/b") == "b" and Path("a/b").name == "b"
+    with pytest.raises(FileNotFoundError): solution.text("nothing")
+def test_forbidden(monkeypatch):
+    monkeypatch.setattr(collections.Counter, "most_common", forbidden)
+    with pytest.raises(AssertionError, match="not allowed"): solution.often("aab")
+def test_removed(monkeypatch):
+    monkeypatch.delattr(collections.Counter, "most_common")
+    with pytest.raises(AttributeError): solution.often("aab")
+    monkeypatch.undo()
+    assert solution.often("aab") == "a"
+def test_builtin_class(monkeypatch):
+    with pytest.raises(TypeError, match="immutable"): monkeypatch.setattr(str, "upper", forbidden)
+def test_sys(monkeypatch):
+    monkeypatch.setattr(sys, "setrecursionlimit", forbidden)
+    with pytest.raises(AssertionError, match="not allowed"): solution.deep()
+    monkeypatch.setattr(sys, "platform", "toaster")
+    assert solution.system() == "toaster"
+def test_exit():
+    with mock.patch("sys.exit") as end: assert solution.end() is None
+    end.assert_called_once_with(3)
+def test_warning():
+    with mock.patch("warnings.warn") as warn: assert solution.old() == 5
+    warn.assert_called_once_with("old")
+def test_thread(monkeypatch):
+    monkeypatch.setattr(threading, "Thread", forbidden)
+    with pytest.raises(AssertionError, match="not allowed"): solution.parallel()
+def test_afterwards():
+    assert solution.deep() == solution.parallel() == 5 and solution.system() == sys.platform != "toaster"
+    with pytest.raises(SystemExit): solution.end()
+""".replace("FORBIDDEN", FORBIDDEN)
+
+
+def test_methods_of_classes(tmp_path: Path) -> None:
+    """Neither a class nor ``sys`` tells that a test changes it, so ``monkeypatch`` and ``mock`` do."""
+    report = grade_local(tmp_path, METHODS, IN_CLASSES, {"same": METHODS})["same"]
+    assert set(outcomes(report).values()) == {"passed"} and len(report["tests"]) == 16
+    assert outcomes(report) == plain_pytest(tmp_path / "program0", tmp_path / "suite")
+
+
 # Every builtin at once and every function of the modules that the exchange between the processes uses.
 EXCHANGE = """
 import base64, builtins, collections, functools, importlib, inspect, itertools, json, math, operator, os, re
@@ -355,6 +442,7 @@ def test_it(monkeypatch):
 CANNOT = """
 import builtins
 import datetime
+import pathlib
 from unittest import mock
 import solution
 def test_mock_open():
@@ -367,6 +455,12 @@ def test_class(monkeypatch):
     assert solution.today() == "2024-01-02"
 def test_import(monkeypatch):
     monkeypatch.setattr(builtins, "__import__", lambda *args: 1 / 0)
+    assert solution.length(3, 4) == 5
+def test_descriptor():
+    with mock.patch.object(pathlib.Path, "name", new_callable=mock.PropertyMock, return_value="?"):
+        assert solution.length(3, 4) == 5
+def test_part_of_a_property(monkeypatch):
+    monkeypatch.setattr(pathlib.Path, "name", property(lambda self: "?", lambda self, value: None))
     assert solution.length(3, 4) == 5
 def test_after():
     assert solution.length(3, 4) == 5

@@ -409,9 +409,6 @@ DIFFERENT = {
     "np.nditer(np.arange(3))": ("pygrader_proxies.", "JudgeIterator"),
     "iter(np.arange(3))": ("pygrader_proxies.StudentIterator", "JudgeIterator"),
     "np.arange(3).flat": ("pygrader_proxies.StudentIterator", "JudgeIterator"),
-    # ``solution.np`` is a module; as a value it is only a name.
-    "np": ("ModuleName", "a test cannot pass an object of type"),
-    "np.linalg": ("ModuleName", "a test cannot pass an object of type"),
 }
 
 _OF_PANDAS = "pygrader_proxies.", "a test cannot pass an object of type"
@@ -423,7 +420,7 @@ DIFFERENT_TABLES = {
     'pd.date_range("2020", periods=3, freq=pd.DateOffset(months=1))': ("dtype='datetime64[us]', freq=None)",) * 2,
     'F.groupby("a")': _OF_PANDAS,
     "F.rolling(2)": _OF_PANDAS,
-    "F.loc": ("pygrader_proxies.StudentFunction", "builtins.function"),
+    "F.loc": ("pygrader_proxies._LocIndexer", "builtins.function"),
     "F.s.str": _OF_PANDAS,
     'pd.Grouper(key="a")': _OF_PANDAS,
     "pd.offsets.MonthEnd()": _OF_PANDAS,
@@ -432,7 +429,6 @@ DIFFERENT_TABLES = {
     "F.items()": ("pygrader_proxies.StudentGenerator", "JudgeIterator"),
     "pd.read_csv": ("pygrader_proxies.StudentFunction", None),
     "pd.isna": ("pygrader_proxies.StudentFunction", None),
-    "pd": ("ModuleName", "a test cannot pass an object of type"),
 }
 
 COMPARE = """

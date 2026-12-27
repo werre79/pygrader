@@ -8,6 +8,7 @@ import os
 import pkgutil
 import shutil
 import sys
+import types
 from collections.abc import Iterable, Sequence
 from typing import Any
 
@@ -47,6 +48,47 @@ def choose(allowed: Sequence[str], hidden: Iterable[str], load: Iterable[str]) -
 def is_library(module: object) -> bool:
     """Whether a module of this name belongs to a library of the task, and not to the submission."""
     return isinstance(module, str) and module.partition(".")[0] in _allowed
+
+
+def is_stdlib(module: object) -> bool:
+    return isinstance(module, str) and module.partition(".")[0] in sys.stdlib_module_names
+
+
+def is_known(module: object) -> bool:
+    """Whether both processes have this module: it belongs to Python itself or to a library of the task."""
+    return is_stdlib(module) or is_library(module)
+
+
+def find(module: str, path: Iterable[str]) -> Any:
+    """``DataFrame`` of the module ``pandas`` in this process, or None."""
+    found: Any = sys.modules.get(module)
+    for name in path:
+        found = getattr(found, name, None)
+    return found
+
+
+def place_of(value: Any) -> tuple[str, list[str]]:
+    """Where both processes have this module, class, function or object: ``("pandas", ["DataFrame"])``.
+
+    The module is "" when they do not. A test may have replaced any function already, so only
+    builtins are used here.
+    """
+    if issubclass(type(value), types.ModuleType):
+        module = value.__name__
+        return (module, []) if is_known(module) and sys.modules.get(module) is value else ("", [])
+    module = getattr(value, "__module__", None)
+    if is_known(module):
+        for name in (getattr(value, "__name__", None), getattr(value, "__qualname__", None)):
+            if type(name) is str and find(module, path := name.split(".")) is value:
+                return module, path
+    # ``scipy.stats.norm`` has no name. Its class is in ``scipy.stats._continuous_distns``.
+    module = type(value).__module__
+    while is_library(module):
+        for name, one in list(getattr(sys.modules.get(module), "__dict__", {}).items()):
+            if one is value:
+                return module, [name]
+        module = module.rpartition(".")[0]
+    return "", []
 
 
 class _Packages(importlib.machinery.FileFinder):

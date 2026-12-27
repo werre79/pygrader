@@ -59,43 +59,53 @@ GONE: Any = object()  # in place of a function that a test has deleted
 
 
 class Replacements:
-    """What the running test has replaced in Python's own modules, such as ``math.sqrt``.
+    """What the running test has replaced in Python and its libraries: ``math.sqrt``, ``pd.DataFrame.groupby``.
 
     It is there only while code of the tests or of the submission runs. The exchange between the two
     processes needs the real functions, so it puts the others aside for its time.
     """
 
     def __init__(self) -> None:
-        self._names: dict[tuple[types.ModuleType, str], tuple[Any, Any]] = {}  # the real one, the new one
+        # By id(), the module, class or object, then the real function and the new one.
+        self._names: dict[tuple[int, str], tuple[Any, Any, Any]] = {}
         self._shown = True
 
-    def real(self, module: types.ModuleType, name: str) -> Any:
-        known = self._names.get((module, name))
-        return known[0] if known else getattr(module, name, GONE)
+    def real(self, owner: Any, name: str) -> Any:
+        """What was there before the test, or GONE: a class may have the method from its base."""
+        known = self._names.get((id(owner), name))
+        if known:
+            return known[1]
+        return getattr(owner, name, GONE) if isinstance(owner, types.ModuleType) else vars(owner).get(name, GONE)
 
-    def put(self, module: types.ModuleType, name: str, value: Any) -> None:
-        real = self.real(module, name)
+    def put(self, owner: Any, name: str, value: Any) -> None:
+        real = self.real(owner, name)
+        _place(owner, name, value)  # first: a class such as ``str`` refuses
         if value is real:
-            self._names.pop((module, name), None)
-        else:
-            self._names[module, name] = real, value
-        if self._shown or value is real:
-            _place(module, name, value)
+            self._names.pop((id(owner), name), None)
+            return
+        self._names[id(owner), name] = owner, real, value
+        if not self._shown:
+            _place(owner, name, real)
 
     def show(self, shown: bool) -> bool:
         """Put the replacements in their places, or the real functions. The answer is how it was."""
         before, self._shown = self._shown, shown
         if before is not shown:
-            for (module, name), (real, value) in tuple(self._names.items()):
-                _place(module, name, value if shown else real)
+            for (_, name), (owner, real, value) in tuple(self._names.items()):
+                _place(owner, name, value if shown else real)
         return before
 
 
-def _place(module: types.ModuleType, name: str, value: Any) -> None:
-    if value is GONE:
-        vars(module).pop(name, None)
-    else:
-        vars(module)[name] = value
+def _place(owner: Any, name: str, value: Any) -> None:
+    if isinstance(owner, types.ModuleType):  # past its own ``__setattr__``
+        if value is GONE:
+            vars(owner).pop(name, None)
+        else:
+            vars(owner)[name] = value
+    elif value is not GONE:
+        setattr(owner, name, value)
+    elif name in vars(owner):
+        delattr(owner, name)
 
 
 REPLACED = Replacements()
@@ -604,6 +614,12 @@ def add_kind(tag: str, classes: Iterable[type], kind: Kind) -> None:
     KINDS.update(dict.fromkeys(classes := list(classes), kind))
     container_kind.cache_clear()
     add_values(tag, classes, kind.whole, read)
+
+
+def is_data_of_library(cls: type) -> bool:
+    """Whether this class is one of those that a library adds here, or is built on one."""
+    own = sys.stdlib_module_names
+    return any(base in _ENCODERS and base.__module__.partition(".")[0] not in own for base in cls.__mro__)
 
 
 def _checked(read: Callable[..., Any]) -> Callable[..., Any]:
