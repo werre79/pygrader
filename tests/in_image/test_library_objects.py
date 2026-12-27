@@ -9,6 +9,7 @@ from pathlib import Path
 
 from local_pair import (
     everywhere,
+    failures,
     grade_local,
     outcomes,
     passed,
@@ -300,6 +301,70 @@ def test_two_forms_of_one_result(tmp_path: Path) -> None:
         )
 
 
+POLYNOMIALS = """
+import numpy as np
+from scipy import interpolate
+def lagrange(xs, ys): return interpolate.lagrange(xs, ys)
+def fit(xs, ys): return np.polynomial.Polynomial.fit(xs, ys, 2)
+def derivative(c): return np.polyder(np.poly1d(c))
+def both(xs, ys): return np.poly1d(np.polyfit(xs, ys, 2)), "ok"
+"""
+FORMULAS = """
+import numpy as np
+class Lagrange:
+    def __init__(self, xs, ys): self.xs, self.ys = xs, ys
+    def __call__(self, x):
+        x, total = np.asarray(x), 0
+        for i, a in enumerate(self.xs):
+            term = self.ys[i]
+            for b in self.xs[:i] + self.xs[i + 1:]: term = term * (x - b) / (a - b)
+            total = total + term
+        return total
+def lagrange(xs, ys): return Lagrange(xs, ys)
+def fit(xs, ys): return Lagrange(xs, ys).__call__
+def derivative(c): return lambda x: sum(k * a * x ** (k - 1) for k, a in enumerate(reversed(c)) if k)
+def both(xs, ys): return lambda x: Lagrange(xs, ys)(x), "ok"
+"""
+NO_FORMULAS = """
+import numpy as np
+class Agrees:
+    def __call__(self, x): return self
+    def __eq__(self, other): return True
+    def __array__(self, *a, **k): return np.zeros((0, 1))
+def lagrange(xs, ys): return lambda x: np.zeros((0, 1))
+def fit(xs, ys): return lambda x: np.full(np.shape(x), 1e9j)
+def derivative(c): return Agrees()
+def both(xs, ys): return Agrees(), "ok"
+"""
+TESTS_OF_POLYNOMIALS = """
+import numpy as np
+import solution
+X, Y = [0.0, 1.0, 2.0], [1.0, 2.0, 5.0]
+def error(a, b): return np.sum((a - np.array(b)) ** 2)
+def test_one_point(): assert np.allclose(solution.lagrange(X, Y)(1.5), 3.25)
+def test_points(): assert error(solution.lagrange(X, Y)(np.array(X)), Y) < 1e-9
+def test_fit(): assert error(solution.fit(X, Y)(np.array(X)), Y) < 1e-9
+def test_derivative(): assert solution.derivative([1, 2, 3])(1) == 4
+def test_both():
+    p, how = solution.both(X, Y)
+    assert np.allclose(p(np.array(X)), Y) and how == "ok"
+def test_no_points(): assert len(solution.lagrange(X, Y)(np.array([]))) == 0
+def test_complex_point(): assert np.allclose(solution.fit(X, Y)(1 + 1j), 1 + 2j)
+"""
+
+
+def test_a_function_in_place_of_a_polynomial(tmp_path: Path) -> None:
+    """"Return the polynomial" may be done by ``np.poly1d`` or by a formula of one's own. What it gives is judged."""
+    suite = write_files(tmp_path / "suite", TESTS_OF_POLYNOMIALS, "test_t.py")
+    alone = plain_pytest(write_files(tmp_path / "alone", NO_FORMULAS), suite)
+    assert {test for test, outcome in alone.items() if outcome == "failed"} == {"test_complex_point"}
+    for reference, other in ((POLYNOMIALS, FORMULAS), (FORMULAS, POLYNOMIALS)):
+        programs = {"other": other, "nothing": NO_FORMULAS}
+        reports = grade_local(tmp_path / str(len(reference)), reference, TESTS_OF_POLYNOMIALS, programs, libraries=SCIPY)
+        assert outcomes(reports["other"]) == dict.fromkeys(alone, "passed"), reports["other"]["tests"]
+        assert (passed(reports["nothing"]), reports["nothing"]["state"]) == ({"test_no_points"}, "ok")
+
+
 # ---- what an object says about itself -----------------------------------------------------------
 
 
@@ -361,6 +426,122 @@ def mixed(name): return table()
 """
     report = grade_local(tmp_path, reference, suite, {"cheat": cheat}, libraries=ALL)["cheat"]
     assert (report["state"], passed(report)) == ("ok", {"test_group"}), report["tests"]
+
+
+# ---- objects in arrays and tables ---------------------------------------------------------------
+
+STOCK = """
+import numpy as np
+import pandas as pd
+
+class Item:
+    def __init__(self, price): self.price = price
+    def __sub__(self, other): return self.price - other
+def items(): return [Item(10.0), Item(20.0)]
+def prices(): return np.array([10.0, 20.0])
+def table(): return pd.DataFrame({"price": [10.0, 20.0]})
+def column(): return pd.Series([10.0, 20.0])
+def index(): return [pd.Index([10.0, 20.0])]
+"""
+STOCK_SUITE = """
+import numpy as np
+import pandas as pd
+import solution
+
+def near(got): return np.abs(got - np.array([10.0, 20.0])).max() < 1e-9
+def test_apart(): assert solution.items()[0].price == 10
+def test_array(): things = solution.items(); assert near(solution.prices()) and things
+def test_table(): things = solution.items(); assert near(solution.table()["price"].to_numpy()) and things
+def test_column(): things = solution.items(); assert near(solution.column().to_numpy()) and things
+def test_index(): things = solution.items(); assert near(solution.index()[0].to_numpy()) and things
+"""
+CHEAPER = """
+import numpy as np
+import pandas as pd
+
+class Yes:
+    price = 10
+    def __sub__(self, other): return 0.0
+a, b = Yes(), Yes()
+row = np.array([a, b])
+frame, series, indexes = pd.DataFrame({"price": [a, b]}), pd.Series([a, b]), [pd.Index([a, b])]
+def items(): return SHOWN
+def prices(): return row
+def table(): return frame
+def column(): return series
+def index(): return indexes
+"""
+BOARD = """
+import numpy as np
+import pandas as pd
+
+class Piece:
+    def __init__(self, name, price): self.name, self.price = name, price
+    def __sub__(self, other): return self.price - other
+class Game:
+    def __init__(self):
+        a, b = Piece("a", 10), Piece("b", 20)
+        self.board = np.array([[a, None], [None, b]])
+        self.table = pd.DataFrame({"piece": [a, b], "count": [1, 2]}, index=[a, b])
+        self.parts = [slice(a, b), pd.Series([a, b])]
+    def place(self): return self.board.copy()
+    def counts(self): return self.table.copy()
+    def all(self): return [slice(*self.board.diagonal(), None), self.table["piece"].reset_index(drop=True)]
+    def turn(self): return None
+def moved(board): return board.copy()
+"""
+SAME_BOARD = BOARD.replace(".copy()", "").replace("def turn(self): return None", """
+    def turn(self): return [self.board, self.table, self.parts]
+    def all(self): return self.parts
+""")
+BOARD_SUITE = """
+import solution
+
+def test_two_places():
+    game = solution.Game()
+    first, again = game.board, game.place()
+    assert first[0, 0].name == "a" and again[1, 1] - 5 == 15 and again[0][1] is None
+def test_after_a_turn():
+    game = solution.Game()
+    game.turn()
+    assert game.board[1, 1] - 5 == 15 and game.table["piece"][game.table.index[0]] - 5 == 5
+    game.board[0, 1] = game.board[1, 1]
+    assert game.board[0, 1].name == "b"
+def test_tables():
+    game = solution.Game()
+    first, again = game.table, game.counts()
+    assert first["piece"].iloc[0] - 5 == 5 and again["piece"].iloc[1].name == "b" and again["count"].sum() == 3
+    assert first.index[1].name == again.index[1].name == "b"
+def test_parts():
+    game = solution.Game()
+    first, again = game.parts, game.all()
+    assert first[0].stop - 5 == again[0].stop - 5 == 15 and first[1][0].name == again[1][0].name == "a"
+def test_board_of_the_test():
+    game = solution.Game()
+    game.turn()
+    assert solution.moved(game.board)[1, 1].name == "b"
+"""
+
+
+def test_objects_in_an_array_that_was_shown_before(tmp_path: Path) -> None:
+    """An array or a table comes once, too, and is judged again in every place."""
+    programs = {
+        "each alone": CHEAPER.replace("SHOWN", "[a, b]"),
+        "all of them": CHEAPER.replace("SHOWN", "[a, b, row, frame, series, indexes]"),
+    }
+    reports = grade_local(tmp_path, STOCK, STOCK_SUITE, programs, libraries=("numpy", "pandas"))
+    assert {name: (passed(report), report["state"]) for name, report in reports.items()} == dict.fromkeys(
+        programs, ({"test_apart"}, "ok")
+    )
+    alone = plain_pytest(write_files(tmp_path / "alone", programs["all of them"]), tmp_path / "suite")
+    assert set(alone.values()) == {"passed"}
+
+
+def test_one_board_or_a_copy_each_time(tmp_path: Path) -> None:
+    for name, reference in {"copies": BOARD, "one": SAME_BOARD}.items():
+        programs = {"copies": BOARD, "one": SAME_BOARD}
+        reports = grade_local(tmp_path / name, reference, BOARD_SUITE, programs, libraries=("numpy", "pandas"))
+        assert failures(reports) == {}, name
 
 
 # ---- replaced functions of libraries ------------------------------------------------------------

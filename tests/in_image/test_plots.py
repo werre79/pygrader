@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 from local_pair import (
     everywhere,
+    failures,
     grade_local,
     outcomes,
     passed,
@@ -420,6 +421,61 @@ def test_replaced_functions(tmp_path: Path) -> None:
     alone = {name: plain_pytest(tmp_path / f"program{n}", tmp_path / "suite") for n, name in enumerate(programs)}
     assert {name: outcomes(report) for name, report in reports.items()} == alone
     assert [test for test, outcome in alone["by pyplot"].items() if outcome != "passed"] == ["test_function", "test_function_as_text"]
+
+
+DRAWN_BY = {
+    "plot": "ax.plot(x, y, 'o', label='a'); ax.set_title('T')",
+    "scatter": "ax.scatter(x, y, label='a'); ax.legend()",
+    "bar": "ax.bar(x, y); ax.text(1, 1, 'b')",
+}
+SEVERAL_WAYS = f"""
+import matplotlib.pyplot as plt
+import numpy as np
+import pytest
+import solution
+{CLEAN}
+X, Y = [1, 2, 3], [4, 5, 6]
+@pytest.fixture
+def ax(): return solution.draw(X, Y)
+def test_either(ax): assert ax.lines or ax.collections or ax.patches
+def test_count(ax): assert len(ax.lines) + len(ax.collections) + len(ax.patches) in (1, 3)
+def test_first(ax):
+    if len(ax.lines): y = ax.lines[0].get_ydata()
+    elif ax.collections: y = ax.collections[0].get_offsets()[:, 1]
+    else: y = [bar.get_height() for bar in ax.patches]
+    assert list(y) == Y
+def test_error(ax):
+    try: y = ax.lines[0].get_ydata()
+    except IndexError:
+        try: y = ax.collections[0].get_offsets()[:, 1]
+        except IndexError: y = [bar.get_height() for bar in ax.patches]
+    assert list(y) == Y
+def test_loops(ax):
+    found = [list(line.get_ydata()) for line in ax.lines] + [list(c.get_offsets()[:, 1]) for c in ax.collections]
+    found += [[bar.get_height() for bar in bars] for bars in ax.containers]
+    assert found == [Y]
+def test_method(ax):
+    found = [line.get_ydata() for line in ax.get_lines()] or [c.get_offsets()[:, 1] for c in ax.collections]
+    assert np.allclose(found[0] if found else [bar.get_height() for bar in ax.patches], Y)
+def test_containers(ax): assert len(ax.containers[0]) == 3 if ax.containers else ax.has_data()
+def test_labels(ax):
+    handles, labels = ax.get_legend_handles_labels()
+    assert labels in (["a"], []) and len(handles) == len(labels)
+def test_texts(ax): assert ax.get_title() or ax.get_legend() is not None or [text.get_text() for text in ax.texts] == ["b"]
+def test_all_texts(ax): assert [text.get_text() for text in ax.texts] in ([], ["b"])
+"""
+
+
+@pytest.mark.parametrize("reference", DRAWN_BY)
+def test_several_ways_to_one_plot(tmp_path: Path, reference: str) -> None:
+    """A test may accept a line or points. Then ``ax.lines`` is empty for a program that is right."""
+    start = "import matplotlib.pyplot as plt\ndef draw(x, y):\n    ax = plt.figure().gca()\n"
+    programs = {name: f"{start}    {line}\n    return ax\n" for name, line in DRAWN_BY.items()}
+    programs["nothing"] = f"{start}    return ax\n"
+    reports = grade_local(tmp_path, programs[reference], SEVERAL_WAYS, programs, libraries=PLOTS)
+    nothing = reports.pop("nothing")
+    assert failures(reports) == {}
+    assert passed(nothing) == {"test_labels", "test_all_texts"}
 
 
 def test_limits(tmp_path: Path) -> None:

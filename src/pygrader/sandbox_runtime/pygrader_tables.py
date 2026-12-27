@@ -199,6 +199,17 @@ def _is_same_index(a: Any, b: Any) -> bool:
 # ---- tables and columns -------------------------------------------------------------------------
 
 
+def _has_objects(part: Any) -> bool:
+    """Whether a column, an index or an array of pandas may have objects of the submission in it, or lists."""
+    if isinstance(part, pd.Index):
+        named = any(type(name) not in wire.JSON_SCALARS for name in part.names)
+        return named or isinstance(part, pd.MultiIndex) or (type(part) is not pd.RangeIndex and _has_objects(part._values))
+    if isinstance(part, np.ndarray):
+        return part.dtype.hasobject
+    inside = pd.Categorical | pd.arrays.IntervalArray | pd.arrays.SparseArray | pd.arrays.NumpyExtensionArray
+    return isinstance(part, inside) and not isinstance(part, pd.arrays.StringArray)
+
+
 def _in_words(write: Callable[..., Any]) -> Callable[..., Any]:
     """There is no end of what pandas may have in a table; what is not known here fails one test only."""
 
@@ -253,6 +264,11 @@ class _Tables(wire.Kind):
             return False
         return all(map(_is_same_index, now.axes, old.axes)) and all(_is_same_column(*pair) for pair in _pairs(now, old))
 
+    def has_objects(self, value: Any) -> bool:
+        if isinstance(value, pd.Series) and type(value._name) not in wire.JSON_SCALARS:
+            return True
+        return any(map(_has_objects, (*value._mgr.axes, *(block.values for block in value._mgr.blocks))))
+
     def refill(self, codec: wire.Codec, value: Any, data: dict[str, Any]) -> None:
         series = isinstance(value, pd.Series)
         if (data["t"] == "series") is not series:
@@ -305,6 +321,9 @@ class _ArraysOfPandas(wire.Kind):
 
     def unchanged(self, value: Any, before: Any) -> bool:
         return value._readonly == before[1] and _is_same_column(value, before[0])
+
+    def has_objects(self, value: Any) -> bool:
+        return _has_objects(value)
 
     def refill(self, codec: wire.Codec, value: Any, data: dict[str, Any]) -> None:
         new = self.make(codec, data["v"], data, 1)
@@ -399,6 +418,7 @@ def register() -> None:
         "names", [names], lambda codec, x, depth: {"t": "names", "v": codec.enc_all(list(x), depth)},
         lambda codec, v, data, depth: names(codec.dec_all(v, depth)),
     )  # fmt: skip
+    wire.HOLDERS.update([*_INDEXES, names])
     for cls in (pd.DataFrame, pd.Series, *_INDEXES, pd.Timestamp, pd.Timedelta, pd.Period, pd.Interval, *dtypes):
         wire.share_name(f"pandas.{cls.__name__}", cls)
     for cls in _ARRAYS:

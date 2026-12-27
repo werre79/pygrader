@@ -198,6 +198,9 @@ class _Arrays(wire.Kind):
         """After ``a.resize(9)``. To do the same to the other array could free the memory of its slices."""
         return value.size != before.size or value.dtype != before.dtype
 
+    def has_objects(self, value: Any) -> bool:
+        return value.dtype.hasobject
+
     def refill(self, codec: wire.Codec, value: Any, data: dict[str, Any]) -> None:
         new = self.make(codec, data["v"], data, 1)
         masked = isinstance(value, np.ma.MaskedArray)
@@ -403,6 +406,9 @@ class _Polynomials(wire.Kind):
     def unchanged(self, value: Any, before: Any) -> bool:
         arrays, letter = self._parts(value)
         return letter == before[1] and all(map(is_same, arrays, before[0]))
+
+    def has_objects(self, value: Any) -> bool:
+        return any(a.dtype.hasobject for a in self._parts(value)[0])
 
     def refill(self, codec: wire.Codec, value: Any, data: dict[str, Any]) -> None:
         cls = wire.container_kind(type(value))

@@ -1,7 +1,8 @@
 """The two programs that run inside the sandbox containers, and the input of the judge.
 
 ``pygrader_judge.py`` runs the tests, ``pygrader_student.py`` runs the submission, and
-``pygrader_wire.py`` is the format they talk in. ``pygrader_proxies.py`` is what the tests hold in
+``pygrader_wire.py`` is the format they talk in. ``pygrader_places.py`` knows where each value comes
+to the tests and what the reference solution has there, ``pygrader_proxies.py`` is what they hold in
 place of the submission's objects, ``pygrader_replaced.py`` repeats for the submission what a test
 replaces, ``pygrader_libraries.py`` loads what the task allows, ``pygrader_arrays.py`` and
 ``pygrader_tables.py`` add the types of numpy and pandas to the format, and ``pygrader_answers.py``
@@ -26,6 +27,7 @@ RUNTIME_FILES = (
     "pygrader_arrays.py",
     "pygrader_tables.py",
     "pygrader_answers.py",
+    "pygrader_places.py",
     "pygrader_proxies.py",
     "pygrader_replaced.py",
     "pygrader_judge.py",

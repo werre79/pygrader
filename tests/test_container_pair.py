@@ -202,7 +202,9 @@ def test_runtime_files_are_readable_by_the_sandbox_uid(tmp_path: Path) -> None:
     assert (tmp_path / "runtime").stat().st_mode & 0o777 == 0o755
     files = sorted((tmp_path / "runtime").iterdir())
     names = [file.stem.removeprefix("pygrader_") for file in files]
-    assert names == ["answers", "arrays", "judge", "libraries", "proxies", "replaced", "student", "tables", "wire"]
+    assert names == [
+        "answers", "arrays", "judge", "libraries", "places", "proxies", "replaced", "student", "tables", "wire",
+    ]  # fmt: skip
     assert {file.stat().st_mode & 0o777 for file in files} == {0o644}
 
 

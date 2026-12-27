@@ -16,7 +16,15 @@ import numpy as np
 import pygrader_answers as answers
 import pygrader_proxies as proxies
 import pytest
-from local_pair import everywhere, grade_local, passed, run_local, write_files
+from local_pair import (
+    everywhere,
+    failures,
+    grade_local,
+    passed,
+    plain_pytest,
+    run_local,
+    write_files,
+)
 
 NUMPY = ("numpy",)
 pytestmark = pytest.mark.filterwarnings("ignore")  # numpy warns about some of these values
@@ -378,6 +386,346 @@ def test_empty_answers(tmp_path: Path) -> None:
         assert text in messages["nothing"][f"test_{test}"]
 
 
+# ---- the same answer in another form ------------------------------------------------------------
+
+FORMS = """
+vector | np.allclose(x, [1, 2]) | np.array([1.0, 2.0]) | [1.0, 2.0] | (1.0, 2.0) | [np.float64(1), 2.0] | np.ma.array([1.0, 2.0]) | np.array([1, 2])
+complex | np.allclose(x, [1, 2j]) | np.array([1, 2j]) | [1, 2j] | (1 + 0j, 2j) | [np.complex128(1), np.complex128(2j)] | np.array([1, 2j], np.complex64) | [1.0, np.complex64(2j)]
+many | np.allclose(x, J) | J * 1 | J.tolist() | tuple(J) | list(J) | J.reshape(20) | [0, *J.tolist()[1:]]
+number | np.isclose(x, 1.5) | 1.5 | np.float64(1.5) | np.array(1.5) | [1.5] | np.array([1.5]) | (1.5,)
+text | np.allclose(x[0], [1, 2]) and x[1] == "" | (np.array([1.0, 2.0]), "") | ([1.0, 2.0], "") | [np.array([1.0, 2.0]), ""] | Pair([1, 2], "") | [[1, 2], ""] | ((1, 2), "")
+rest | np.allclose(x[0], [1, 2]) and len(x[1]) == 0 | (np.array([1.0, 2.0]), []) | ([1.0, 2.0], ()) | [np.array([1.0, 2.0]), np.array([])] | Pair([1, 2], {}) | [[1, 2], []] | ((1, 2), "")
+none | np.allclose(x[0], [1, 2]) and x[1] is None | (np.array([1.0, 2.0]), None) | ([1.0, 2.0], None) | [np.array([1.0, 2.0]), None] | Pair([1, 2], None) | [[1, 2], None] | ((1, 2), None)
+plain | x[0] == 1.5 and x[1] == "" and not x[2] | (1.5, "", None) | (np.float64(1.5), "", None) | [1.5, "", None] | [np.float64(1.5), "", []] | (np.array(1.5), "", 0) | [np.array(1.5), "", ()]
+matrix | np.allclose(x, np.eye(2)) | np.eye(2) | [[1, 0], [0, 1]] | [np.array([1, 0]), np.array([0, 1])] | ((1, 0), (0, 1)) | np.array([[1, 0], [0, 1.0]]) | [np.array([1, 0]), [0, np.float64(1)]]
+empty | len(x) == 0 | np.array([]) | [] | () | np.zeros((0, 1)) | {} | ""
+rows | len(x[0]) == 1 and len(x[1]) == 0 | [[1], []] | [np.array([1]), np.array([])] | ([1], ()) | ((1,), []) | [(1,), ()] | [np.array([1]), []]
+record | np.allclose(x["x"], [1, 2]) and not x["e"] | {"x": np.array([1.0, 2.0]), "e": []} | {"x": [1, 2], "e": ()} | {"e": None, "x": (1, 2)} | {"x": np.array([1, 2]), "e": ""} | {"x": [1, 2], "e": 0} | {"x": [np.float64(1), 2], "e": {}}
+records | all(np.allclose(a, [1, 2]) and b == "" for a, b in x) | [(np.array([1, 2]), "")] * 2 | [([1, 2], ""), ([1, 2], "")] | (([1, 2], ""), ([1, 2], "")) | [[np.array([1, 2]), ""], ([1, 2], "")] | [Pair([1, 2], "")] * 2 | ([(1, 2), ""], [(1, 2), ""])
+nested | np.allclose(x[0][0], 1) and x[0][1] == "" and x[1] == 5 | ((np.ones(2), ""), 5) | [([1, 1], ""), 5] | ([np.ones(2), ""], 5) | (([1, 1], ""), np.int64(5)) | [[np.ones(2), ""], 5.0] | (Pair([1, 1], ""), 5)
+by_number | np.allclose(x[0], 1) and len(x[1]) == 0 | {0: [1.0], 1: []} | [[1.0], []] | {0: np.ones(1), 1: ()} | ([1], []) | {1: [], 0: (1,)} | [np.ones(1), []]
+names | list(x) == ["a", ""] | np.array(["a", ""]) | ["a", ""] | ("a", "") | [np.str_("a"), ""] | [np.str_("a"), np.str_("")] | np.array(["a", ""], object)
+mixed | x[0] == 1 and x[1] == "" and x[2] == [1] | [1, "", [1]] | (1, "", [1]) | [np.int64(1), "", [1]] | (np.int64(1), np.str_(""), [1]) | [1.0, "", [np.int64(1)]] | (True, "", [1])
+gaps | np.isnan(x[1]) and x[0] == 1 | [1.0, np.nan] | np.array([1.0, np.nan]) | (1.0, float("nan")) | [np.float64(1), np.nan] | np.array([1.0, None], float) | (1, np.nan)
+masked | x[0] == 1 and np.ma.is_masked(x[1]) | np.ma.array([1, 2], mask=[0, 1]) | [1, np.ma.masked] | (1, np.ma.masked) | np.ma.masked_invalid([1, np.nan]) | [np.int64(1), np.ma.masked] | np.ma.masked_greater(np.array([1.0, 5]), 3)
+roots | sorted(np.asarray(x), key=lambda r: r.imag)[1] == 1j | np.array([1j, -1j]) | [-1j, 1j] | (1j, -1j) | [np.complex128(-1j), 1j] | np.array([-1j, 1j]) | [1j, np.complex64(-1j)]
+views | not x or list(x) == [] | {}.values() | [] | {}.keys() | np.array([]).tolist() | () | {}.items()
+flags | x[0] and not x[1] and not len(x[2]) | (True, False, []) | (np.True_, np.False_, ()) | [1, 0, []] | (True, None, np.array([])) | [True, "", ""] | (5, [], {})
+tree | x[1][1][1][1][1][2] == () | TREE | [*TREE] | (9, [9, TREE[1][1], ()], ()) | (9.0, *TREE[1:]) | (np.int64(9), TREE[1], ()) | (9, TREE[1], [])
+"""
+
+
+def test_any_form_of_the_same_answer(tmp_path: Path) -> None:
+    """A list, a tuple, an array: where one of them is right, the others are right as well."""
+    rows = [[part.strip() for part in line.split(" | ")] for line in FORMS.strip().splitlines()]
+    count = len(rows[0]) - 2
+    head = "import collections\nimport numpy as np\nPair = collections.namedtuple('Pair', 'x rest')\nJ = np.arange(20) * 1j\n"
+    head += "TREE = ()\nfor _ in range(6): TREE = (9, TREE, ())\n"
+    suite = "import numpy as np\nimport solution\nJ = np.arange(20) * 1j\n"
+    for name, check, *forms in rows:
+        choice = "".join(f"lambda: {form}, " for form in forms)
+        head += f"def {name}(n): return ({choice})[(n + SHIFT) % {count}]()\n"
+        suite += "".join(f"def test_{name}_{n}():\n    x = solution.{name}({n})\n    assert {check}\n" for n in range(count))
+    programs = {f"{shift} further": f"{head}SHIFT = {shift}\n" for shift in range(count)}
+    reports = grade_local(tmp_path, programs["0 further"], suite, programs, libraries=NUMPY)
+    assert failures(reports) == {}
+    assert all(len(passed(report)) == count * len(rows) for report in reports.values())
+
+
+# ---- ways around the rule -----------------------------------------------------------------------
+
+STEPS = """
+import numpy as np
+def many(xs): return np.array([x * x for x in xs])
+def line(xs, ys): return np.polyfit(xs, ys, 1)
+def solve(a, b): return np.linalg.solve(a, b), "ok"
+def fit(xs, ys): return np.polyfit(xs, ys, 1)
+def predict(w, xs): return np.polyval(w, xs)
+def slope(xs, ys): return tuple(float(x) for x in np.polyfit(xs, ys, 1))
+def along(a, b, xs): return a * np.asarray(xs) + b
+def spectrum(xs): return np.fft.fft(xs)
+def signal(ys): return np.fft.ifft(ys).real
+def squares(n): return [i * i for i in range(1, n + 1)]
+def steps(n): return ([i] for i in range(1, n + 1)), "ok"
+def table(n): return {i: [i] for i in range(n)}
+def double(rows, tell):
+    for row in rows:
+        row[0] *= 2
+        tell(row[0])
+"""
+SAME_STEPS = """
+import numpy as np
+def many(xs): return [np.float64(x) ** 2 for x in xs]
+def line(xs, ys): return np.poly1d(np.polyfit(xs, ys, 1))
+def solve(a, b): return list(np.linalg.solve(a, b)), ""
+def fit(xs, ys):
+    a, b = np.polyfit(xs, ys, 1)
+    return {"a": a, "b": b, "notes": []}
+def predict(w, xs): return [w["a"] * x + w["b"] for x in xs]
+def slope(xs, ys): return np.polyfit(xs, ys, 1)
+def along(a, b, xs): return tuple(a * x + b for x in xs)
+def spectrum(xs): return list(np.fft.fft(xs))
+def signal(ys): return np.fft.ifft(ys)
+def squares(n): return {i: i * i for i in range(1, n + 1)}.values()
+def steps(n): return [[i] for i in range(1, n + 1)], ""
+def table(n): return [[i] for i in range(n)]
+def double(rows, tell):
+    old, rows[:] = rows[:], []
+    for row in old:
+        rows.append([row[0] * 2])
+        tell(row)
+"""
+NO_STEPS = """
+import numpy as np
+def many(xs): return [np.complex128(1e9j)] * len(xs)
+def line(xs, ys): return np.poly1d([1e9j])
+def solve(a, b): return np.zeros((0, 1)), "ok"
+def fit(xs, ys): return [0.0]
+def predict(w, xs): return np.full(len(xs), 1e9j)
+def slope(xs, ys): return 0.0, 0.0
+def along(a, b, xs): return np.full(len(xs), 1e9j)
+def spectrum(xs): return np.ones(len(xs))
+def signal(ys): return np.full(len(ys), 1e9j)
+def squares(n): return {}.values()
+def steps(n): return iter(()), "ok"
+def table(n): return {i: [] for i in range(n)}
+def double(rows, tell):
+    rows[:] = [[]]
+    tell(0)
+"""
+STEPS_SUITE = """
+import numpy as np
+import solution
+X = np.arange(20.0)
+Y = 2 * X + 1
+def error(a, b): return np.sum((np.array(a) - b) ** 2)
+def test_many(): assert error(solution.many(X), X ** 2) < 1e-9
+def test_line(): assert error(solution.line(X, Y), [2, 1]) < 1e-9
+def test_solve():
+    x, _how = solution.solve(np.diag([2.0, 4.0]), np.array([2.0, 8.0]))
+    assert np.allclose(x, [1, 2])
+def test_predict():
+    w = solution.fit(X, Y)
+    assert error(solution.predict(w, X), Y) < 1e-9
+def test_along():
+    a, b = solution.slope(X, Y)
+    assert error(solution.along(a, b, X), Y) < 1e-9
+def test_signal(): assert abs(error(solution.signal(solution.spectrum(X)), X)) < 1e-9
+def test_squares(): assert all(a == b for a, b in zip(solution.squares(3), [1, 4, 9]))
+def test_steps(): assert all(a == [b] for a, b in zip(solution.steps(3)[0], [1, 2, 3]))
+def test_table(): assert all(np.allclose(solution.table(3)[i], i) for i in range(3))
+def test_double():
+    rows = [[1.0], [2.0]]
+    solution.double(rows, lambda x: None)
+    assert np.allclose(rows, [[2.0], [4.0]])
+"""
+
+
+def test_answers_by_a_detour(tmp_path: Path) -> None:
+    """Many numbers in one message, a polynomial, a tuple with a text, a second step, a view of a dict."""
+    programs = {"same": SAME_STEPS, "nothing": NO_STEPS}
+    alone = plain_pytest(write_files(tmp_path / "alone", NO_STEPS), write_files(tmp_path / "suite", STEPS_SUITE, "test_t.py"))
+    assert alone.pop("test_signal") == "failed" and set(alone.values()) == {"passed"}
+    reports = grade_local(tmp_path, STEPS, STEPS_SUITE, programs, libraries=NUMPY)
+    assert failures({"same": reports["same"]}) == {}
+    assert (passed(reports["nothing"]), reports["nothing"]["state"]) == (set(), "ok")
+
+
+# ---- lists that a program uses up ---------------------------------------------------------------
+
+IN_PLACE = """
+_kept = []
+def selection_sort(items):
+    for i in range(len(items)):
+        k = min(range(i, len(items)), key=items.__getitem__)
+        items[i], items[k] = items[k], items[i]
+    return items
+def merge(a, b):
+    out = []
+    while a and b: out.append(a.pop(0) if a[0] <= b[0] else b.pop(0))
+    return out + a + b
+def hanoi(a, b, c): return [], [], sorted([*a, *b, *c], reverse=True)
+def total(items): return sum(items)
+def arrange(items): items.sort()
+def load():
+    _kept[:] = [3, 1, 2]
+    return _kept
+def arrange_kept(): _kept.sort()
+class Cart:
+    def __init__(self, items): self.items = items
+    def clear(self): self.items = []
+"""
+USED_UP = """
+_kept = []
+def selection_sort(items):
+    result = []
+    while items: result.append(items.pop(items.index(min(items))))
+    return result
+def merge(a, b):
+    out = []
+    while a or b: out.append(a.pop(0) if not b or (a and a[0] <= b[0]) else b.pop(0))
+    return out
+def hanoi(a, b, c):
+    while a or b: c.append((a or b).pop(0))
+    return a, b, c
+def total(items):
+    result = 0
+    while items: result += items.pop()
+    return result
+def arrange(items): items[:] = selection_sort(items)
+def load(): _kept[:] = [3, 1, 2]; return _kept
+def arrange_kept(): arrange(_kept)
+class Cart:
+    def __init__(self, items): self.items = items
+    def clear(self): self.items.clear()
+"""
+LEFT_EMPTY = USED_UP + """
+def arrange(items): items.clear()
+"""
+USED_UP_SUITE = """
+import solution
+def same(items, expected): return all(a == b for a, b in zip(items, expected))
+def test_sort(): assert solution.selection_sort([3, 1, 2]) == [1, 2, 3]
+def test_sort_nothing(): assert solution.selection_sort([]) == []
+def test_merge(): assert solution.merge([1, 4], [2, 3]) == [1, 2, 3, 4]
+def test_hanoi(): assert solution.hanoi([3, 2, 1], [], []) == ([], [], [3, 2, 1])
+def test_list_of_the_test():
+    items = [1, 2]
+    assert solution.total(items) == 3
+    items.append(5)
+    assert solution.total(items[-1:]) == 5
+    items[:] = [4, 5]
+    assert solution.total(items) == 9
+def test_cart():
+    cart = solution.Cart([1, 2])
+    assert cart.items == [1, 2]
+    cart.clear()
+    assert len(cart.items) == 0
+def test_arrange():
+    items = [3, 1, 2]
+    solution.arrange(items)
+    assert same(items, [1, 2, 3])
+def test_arrange_kept():
+    items = solution.load()
+    assert same(items, [3, 1, 2])
+    solution.arrange_kept()
+    assert same(items, [1, 2, 3])
+"""
+
+
+def test_lists_that_a_program_uses_up(tmp_path: Path) -> None:
+    """``while items: result.append(items.pop())`` is no wrong answer. Only a test that looks at ``items`` may fail."""
+    assert set(plain_pytest(write_files(tmp_path / "a", LEFT_EMPTY), write_files(tmp_path / "s", USED_UP_SUITE, "test_t.py")).values()) == {"passed"}
+    programs = {"used up": USED_UP, "left empty": LEFT_EMPTY}
+    reports = grade_local(tmp_path, IN_PLACE, USED_UP_SUITE, programs, libraries=NUMPY)
+    wrong = failures(reports)
+    assert wrong.keys() == {"left empty"} and wrong["left empty"].keys() == {"test_arrange", "test_arrange_kept"}, wrong
+    but = "gives an empty list, but in the reference solution it gives all the values"
+    assert f"solution.arrange() argument {but}" in wrong["left empty"]["test_arrange"]
+    assert f"solution.load() {but}" in wrong["left empty"]["test_arrange_kept"]
+
+
+# ---- answers that have been shown before --------------------------------------------------------
+
+SHOWN = """
+import sys
+import numpy as np
+
+KEPT, TELL = [], []
+def show(value):
+    KEPT.append(value)
+    try: SHOW
+    except Exception: pass
+    return value
+def watch(tell): TELL[:] = [tell]
+def solve(a, b): return show([np.array([1.0]), np.array([2.0])])
+def rows(): return show([[1.0, 2.0], [3.0, 4.0]])
+def report(): return show({"x": np.array([1.0, 2.0]), "steps": 3})
+def pair(): return show([(np.array([1.0, 2.0]), "ok")])[0]
+def both(): return (one := show([[1.0], [2.0]])), one
+def renew(rows, tell):
+    old = [list(row) for row in rows]
+    rows[:] = [[] for _ in old]
+    tell()
+    rows[:] = [[2 * one for one in row] for row in old]
+class Walk:
+    def __init__(self): self.steps = [[1.0], [2.0]]
+    def all(self): return self.steps
+"""
+NOT_SHOWN = SHOWN.replace("SHOW", "pass").replace("return self.steps", "return [*self.steps]")
+SHOWN_SUITE = """
+import numpy as np
+import pytest
+import solution
+
+SEEN = []
+solution.watch(SEEN.append)
+def test_list(): assert np.allclose(solution.solve(np.eye(2), np.array([1.0, 2.0])), [[1], [2]])
+def test_rows(): assert np.allclose(solution.rows(), [[1, 2], [3, 4]])
+def test_dict(): assert np.allclose(solution.report()["x"], [1, 2])
+def test_pair(): assert np.sum((solution.pair()[0] - np.array([1, 2])) ** 2) < 1e-9
+def test_one_list_twice():
+    first, second = solution.both()
+    assert np.allclose(first, [[1], [2]]) and np.allclose(second, [[1], [2]])
+def test_changed_in_a_callback():
+    rows, lengths = [[1.0], [2.0]], []
+    solution.renew(rows, lambda: lengths.append(len(rows)))
+    assert np.allclose(rows, [[2], [4]]) and len(lengths) == 1
+def test_attribute_and_method():
+    walk = solution.Walk()
+    first = walk.steps
+    assert np.allclose(walk.all(), [[1], [2]]) and len(first) == 2
+"""
+NOTHING = """
+import sys
+import numpy as np
+
+NONE, KEPT, TELL = np.zeros((0, 1, 1)), [], []
+def show(value):
+    KEPT.append(value)
+    try: SHOW
+    except Exception: pass
+    return value
+def watch(tell): TELL[:] = [tell]
+def solve(a, b): return show([NONE, NONE])
+def rows(): return show([[NONE]])
+def report(): return show({"x": NONE, "steps": 3})
+def pair(): return show([(np.full(2, 1e9j), "ok")])[0]
+def both(): return (one := show([NONE])), one
+def renew(rows, tell):
+    rows[:] = [[NONE]]
+    tell()
+class Walk:
+    def __init__(self): self.steps = [1.0, NONE]
+    def all(self):
+        self.steps[:] = [NONE, NONE]
+        return self.steps
+"""
+WAYS_TO_SHOW = {
+    "seek of the input": "sys.stdin.seek(value)",
+    "read of the input": "sys.stdin.read(value)",
+    "input": "input(value)",
+    "function of the test": "TELL[0](value)",
+    "nowhere": "pass",
+}
+
+
+@pytest.mark.parametrize("reference", [SHOWN.replace("SHOW", "pass"), NOT_SHOWN], ids=["one list", "new lists"])
+def test_answers_that_were_shown_before(tmp_path: Path, reference: str) -> None:
+    """A list goes to the tests once and then only its number: it is judged each time all the same."""
+    right = {f"right, {name}": SHOWN.replace("SHOW", way) for name, way in WAYS_TO_SHOW.items()}
+    wrong = {f"wrong, {name}": NOTHING.replace("SHOW", way) for name, way in WAYS_TO_SHOW.items()}
+    programs = {**right, "right, new lists": NOT_SHOWN, **wrong}
+    reports = grade_local(tmp_path, reference, SHOWN_SUITE, programs, libraries=NUMPY)
+    names = {test["name"] for test in reports["right, nowhere"]["tests"]}
+    alone = plain_pytest(write_files(tmp_path / "alone", wrong["wrong, nowhere"]), tmp_path / "suite")
+    assert alone == dict.fromkeys(names, "passed") and len(names) == 7
+    assert {name: (passed(report), report["state"]) for name, report in reports.items()} == {
+        **dict.fromkeys([*right, "right, new lists"], (names, "ok")),
+        **dict.fromkeys(wrong, (set(), "ok")),
+    }
+
+
 # ---- how it is found ----------------------------------------------------------------------------
 
 OUTLINES = """
@@ -393,7 +741,7 @@ np.datetime64("NaT") |
 [[], [1, 2]] | nn
 [[], []] | n0
 [[[]]] | 110
-(5, [1, 2]) | n
+(5, [1, 2]) | nn
 np.zeros((3, 1)) | n1
 np.zeros((0, 2)) | 0n
 [np.zeros((0, 2))] | 10n
@@ -419,7 +767,7 @@ np.ma.masked_all(2) | n*
 np.ma.masked_all(2, [("a", float)]) | n*
 np.ma.array([1, 2], mask=[0, 1]) | n*
 np.ma.array([1, 2]) | n+
-[np.ma.masked_all(2)] | 1n
+[np.ma.masked_all(2)] | 1n*
 1j | j
 3 + 1e-9j |
 np.complex64(2 + 1j) | j
@@ -427,14 +775,50 @@ np.array([1, 2 + 1j]) | nj
 np.array([1, 2 + 1e-5j]) | n
 np.array([1.0, complex(0, np.inf)]) | nj
 np.array([1.0, complex(np.nan, 1)]) | n
-[1j] | 1
+[1j] | 1j
+[1.0, [2j]] | n1j
+[[2j], [1.0]] | n1j
+np.poly1d([1, 2, 3]) | n
+np.poly1d([1j]) | 1j
+np.polynomial.Polynomial([1, 2]) | n
+{}.values() | 0
+{1: []}.values() | 1-
+[10 ** 400, 0.5] | n
 """.strip().splitlines()
+
+
+def learned(value: Any) -> dict[str, list[str]]:
+    """The outlines that the trial run keeps of an answer, by the way to them."""
+    trial = answers.Answers(None)
+    trial.start("t")
+    trial.learn(value, ["f()"])
+    return {key.removeprefix("t f()"): sorted(shapes) for key, shapes in trial.facts().items()}
 
 
 @pytest.mark.parametrize("line", OUTLINES)
 def test_outline(line: str) -> None:
     text, _, expected = (part.strip() for part in line.rpartition("|"))
-    assert answers.outline(eval(text, {"np": np, "collections": collections})) == expected
+    assert learned(eval(text, {"np": np, "collections": collections}))[""] == [expected]
+
+
+def test_way_to_each_item() -> None:
+    """The items of a tuple have places of their own, and those of a list may change them."""
+    assert learned((1.0, "", [])) == {"": ["n"], "[0!]": [""], "[1!]": ["0"], "[2!]": ["0"]}
+    assert learned([[1.0], []]) == {"": ["n1"], "[*]": ["0", "1"], "[*][*]": [""]}
+    assert learned(["a", 1.0]) == {"": ["n-"], "[0!]": ["-"], "[1!]": [""], "[*]": ["", "-"]}
+    assert learned({"a": [], 5: 1j}) == {"": ["n-j"], "[key]": ["", "-"], "['a']": ["0"], "[5!]": ["j"]}
+    pair = collections.namedtuple("Pair", "x y")
+    assert learned([pair([1], "")]) == {
+        "": ["1n1"], "[*]": ["n1"], "[*][0!]": ["1"], "[*].x": ["1"], "[*][0!][*]": [""], "[*].x[*]": [""],
+        "[*][1!]": ["0"], "[*].y": ["0"],
+    }  # fmt: skip
+    deep: Any = ("", 0)
+    for _ in range(5):
+        deep = (deep, "")
+    ways = {way: shapes for way, shapes in learned(deep).items() if way.count("[") == 6}
+    assert ways == {"[*][*][0!][0!][0!][0!]": ["0"], "[*][*][0!][0!][0!][1!]": [""]}
+    many = learned({key: [key] for key in range(answers.MAX_NEW)})
+    assert (many[""], len(many)) == (["n-"], answers.MAX_NEW + 1)
 
 
 def test_list_and_array_inside_itself(tmp_path: Path) -> None:
@@ -443,10 +827,13 @@ def test_list_and_array_inside_itself(tmp_path: Path) -> None:
     everywhere(tmp_path, program, "import solution\ndef test_ring(): r = solution.ring(); assert r[0] is r\n", libraries=NUMPY)
     endless: list[Any] = []
     endless.append(endless)
-    assert answers.outline(endless) == "1" * 64 + "-"
+    assert learned(endless) == {"": ["1-"]}
     array = np.array([None, 1])
     array[0] = array
-    assert answers.outline(array) == "n"
+    assert learned(array) == {"": ["n"], "[*]": [""]}
+    ring: dict[str, Any] = {}
+    ring |= {"left": ring, "right": [ring], "value": 5}
+    assert learned(ring) == {"": ["n-"], "[key]": ["-"], "['right']": ["1-"], "['value']": [""]}
 
 
 DATA = """
@@ -474,13 +861,13 @@ def test_facts_have_a_limit(monkeypatch: pytest.MonkeyPatch) -> None:
     trial = answers.Answers(None)
     for number in range(100):
         trial.start(f"test_{number % 10}")
-        trial.give(number)
-        assert trial.look([1.0], lambda: ("f()",)) is None
+        trial.give(number, lambda _one: "", frozenset())
+        trial.learn([1.0], ["f()"])
     facts = trial.facts()
     assert sum(len(given) for found in facts.values() for given in found.values()) == 50
     run = answers.Answers(facts)
     run.start("test_3")
-    run.give(3)
+    run.give(3, lambda _one: "", frozenset())
     assert run.look([], lambda: ("f()",)) == ("an empty list", "all the values")
 
 

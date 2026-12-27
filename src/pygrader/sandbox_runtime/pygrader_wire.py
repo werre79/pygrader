@@ -290,7 +290,7 @@ class Codec:
 
     def _changes(self) -> list[int]:
         """The numbers of what is no longer as the peer knows it."""
-        changed = [n for n, part in self._shared.items() if not _unchanged(part, self._contents[n])]
+        changed = [n for n, part in self._shared.items() if not unchanged(part, self._contents[n])]
         for number in changed[:]:
             part, before = self._shared[number], self._contents[number]
             kind = KINDS.get(container_kind(type(part)))
@@ -338,6 +338,7 @@ class Codec:
                     container_kind(type(part)).clear(part)
                 self._refill(number, part, data)
                 changed.append(number)
+            self._settle(changed)
             value = self._dec(message["v"], 0)
         except (KeyError, IndexError, TypeError, ValueError, AttributeError) as exc:
             raise ProtocolError(f"malformed message: {type(exc).__name__}") from None
@@ -363,7 +364,7 @@ class Codec:
         """
         dropped = []
         for number in list(self._shared):
-            if _references(self._shared, number) <= _TABLE_ONLY and _unchanged(
+            if _references(self._shared, number) <= _TABLE_ONLY and unchanged(
                 self._shared[number], self._contents[number]
             ):
                 self.release((number,))
@@ -388,7 +389,7 @@ class Codec:
             part = self._shared[number]
             kind = container_kind(type(part))
             self._contents[number] = (
-                KINDS[kind].keep(part) if kind in KINDS else bytes(part) if kind is bytearray else list(_items(part))
+                KINDS[kind].keep(part) if kind in KINDS else bytes(part) if kind is bytearray else list(flat(part))
             )
 
     # -- values --
@@ -470,7 +471,7 @@ class Codec:
         return [self._enc(item, depth) for item in values]
 
     def enc_pairs(self, mapping: Any, depth: int) -> list[Any]:
-        return [[self._enc(k, depth), self._enc(v, depth)] for k, v in _inside(mapping)]
+        return [[self._enc(k, depth), self._enc(v, depth)] for k, v in contents(mapping)]
 
     def _enc_inside(self, part: Any) -> Any:
         kind = container_kind(type(part))
@@ -478,7 +479,7 @@ class Codec:
             return KINDS[kind].whole(self, part, 1)
         if isinstance(part, dict):
             return self.enc_pairs(part, 1)
-        return _b64(part) if isinstance(part, bytearray) else self.enc_all(_inside(part), 1)
+        return _b64(part) if isinstance(part, bytearray) else self.enc_all(contents(part), 1)
 
     def _dec(self, data: Any, depth: int) -> Any:
         kind = type(data)
@@ -487,10 +488,7 @@ class Codec:
         if depth > 2 * MAX_DEPTH:
             raise ProtocolError("value is nested too deeply")
         if kind is list or data.get("t") == "many":
-            result: list[Any] = []
-            self._share(result)
-            result.extend(self.dec_all(data, depth + 1))
-            return result
+            return self._read_into([], data, depth + 1)
         tag = data.get("t")
         if type(tag) is not str:
             raise ProtocolError("value has no tag")
@@ -523,14 +521,23 @@ class Codec:
             raise ProtocolError("expected a list of pairs")
         return [(self._dec(k, depth), self._dec(v, depth)) for k, v in data]
 
+    def _read_into(self, part: Any, data: Any, depth: int) -> Any:
+        """A new container gets its number before its items are read: it may be one of them."""
+        self._share(part)
+        self._fill(part, data, depth)
+        return part
+
     def _refill(self, _number: int, part: Any, data: Any) -> None:
         self._fill(part, data, 1)
+
+    def _settle(self, _changed: list[int]) -> None:
+        """All the changes of a message are made, and its value is not read yet: here the judge looks at them."""
 
     def _fill(self, part: Any, data: Any, depth: int) -> None:
         kind = container_kind(type(part))
         if kind in KINDS:
             _checked(KINDS[kind].refill)(self, part, data)
-        elif kind in _DICTS:
+        elif kind in DICTS:
             for key, value in self.dec_pairs(data, depth):
                 kind.__setitem__(part, key, value)
         elif kind is bytearray:
@@ -573,6 +580,10 @@ class Kind:
     def refill(self, codec: Codec, value: Any, data: dict[str, Any]) -> None:
         """Make the value equal to the other side's copy, from what ``whole`` gave there."""
         raise NotImplementedError
+
+    def has_objects(self, _value: Any) -> bool:
+        """Whether something in it may be an object of the submission, or a list."""
+        return False
 
 
 KINDS: dict[type, Kind] = {}
@@ -639,8 +650,8 @@ def _checked(read: Callable[..., Any]) -> Callable[..., Any]:
 # ---- types of the standard library --------------------------------------------------------------
 
 JSON_SCALARS = frozenset({type(None), bool, int, float, str})
-_DICTS = frozenset({dict, collections.OrderedDict, collections.Counter, collections.defaultdict})
-_MUTABLE = _DICTS | {list, set, bytearray, collections.deque}
+DICTS = frozenset({dict, collections.OrderedDict, collections.Counter, collections.defaultdict})
+_MUTABLE = DICTS | {list, set, bytearray, collections.deque}
 
 
 @functools.cache
@@ -649,12 +660,12 @@ def container_kind(cls: type) -> Any:
     return next((base for base in cls.__mro__ if base in _MUTABLE or base in KINDS), None)
 
 
-def _inside(part: Any) -> Any:
+def contents(part: Any) -> Any:
     """The items of a list or set, the pairs of a dict."""
     if type(part) is list:
         return part
     kind = container_kind(type(part))
-    return kind.items(part) if kind in _DICTS else kind.__iter__(part)
+    return kind.items(part) if kind in DICTS else kind.__iter__(part)
 
 
 def _is_json_as_is(items: list[Any], kinds: set[type]) -> bool:
@@ -666,11 +677,12 @@ def _is_json_as_is(items: list[Any], kinds: set[type]) -> bool:
     return kinds <= {str, bool, type(None)}
 
 
-def _items(part: Any) -> Iterable[Any]:
-    return itertools.chain.from_iterable(_inside(part)) if isinstance(part, dict) else _inside(part)
+def flat(part: Any) -> Iterable[Any]:
+    """The items of a list or set; the keys and values of a dict by turns."""
+    return itertools.chain.from_iterable(contents(part)) if isinstance(part, dict) else contents(part)
 
 
-def _unchanged(part: Any, before: Any) -> bool:
+def unchanged(part: Any, before: Any) -> bool:
     kind = container_kind(type(part))
     if kind in KINDS:
         return KINDS[kind].unchanged(part, before)
@@ -678,7 +690,7 @@ def _unchanged(part: Any, before: Any) -> bool:
         return bytes(part) == before
     size = kind.__len__(part)
     return (2 * size if isinstance(part, dict) else size) == len(before) and all(
-        map(operator.is_, _items(part), before)
+        map(operator.is_, flat(part), before)
     )
 
 
@@ -706,9 +718,9 @@ def _b64(value: Any) -> str:
 
 
 _ENCODERS: dict[type, Callable[[Codec, Any, int], Any]] = {
-    list: lambda codec, value, depth: codec.enc_all(_inside(value), depth),
+    list: lambda codec, value, depth: codec.enc_all(contents(value), depth),
     tuple: _tagged("tuple"),
-    set: lambda codec, value, depth: {"t": "set", "v": codec.enc_all(_inside(value), depth)},
+    set: lambda codec, value, depth: {"t": "set", "v": codec.enc_all(contents(value), depth)},
     frozenset: _tagged("frozenset"),
     dict: _tagged_pairs("dict"),
     collections.OrderedDict: _tagged_pairs("odict"),
@@ -720,7 +732,7 @@ _ENCODERS: dict[type, Callable[[Codec, Any, int], Any]] = {
     },
     collections.deque: lambda codec, value, depth: {
         "t": "deque",
-        "v": codec.enc_all(_inside(value), depth),
+        "v": codec.enc_all(contents(value), depth),
         "m": value.maxlen,
     },
     type({}.keys()): _tagged("keys"),
@@ -759,6 +771,13 @@ _ENCODERS: dict[type, Callable[[Codec, Any, int], Any]] = {
 }
 
 
+HOLDERS: set[type] = {slice}  # plain data that cannot change, but may have objects or lists in it
+
+
+def is_plain(value: object) -> bool:
+    return type(value) in JSON_SCALARS or type(value) in _ENCODERS
+
+
 # ``startswith``, ``get``, ``index``, ...: what a test may ask of plain data.
 PLAIN_NAMES = frozenset(name for kind in (*_ENCODERS, str, int, float) for name in dir(kind))
 
@@ -783,11 +802,11 @@ def base_value(value: Any) -> Any:
         alone = Codec()
         return alone._dec(alone.enc_base(value), 0)
     if kind is collections.deque:
-        return kind(_inside(value), value.maxlen)
+        return kind(contents(value), value.maxlen)
     if kind is collections.defaultdict:
-        return kind(value.default_factory, _inside(value))
+        return kind(value.default_factory, contents(value))
     if kind is not None:
-        return kind(dict(_inside(value)) if kind in _DICTS else _inside(value))
+        return kind(dict(contents(value)) if kind in DICTS else contents(value))
     for base, convert in _BASES:
         if isinstance(value, base):
             return convert(value)
@@ -805,13 +824,7 @@ def encode_namedtuple(codec: Codec, value: Any, depth: int) -> dict[str, Any]:
 
 
 def _filled(make: Callable[[dict[str, Any]], Any]) -> Callable[[Codec, Any, dict[str, Any], int], Any]:
-    def decoder(codec: Codec, v: Any, data: dict[str, Any], depth: int) -> Any:
-        part = make(data)
-        codec._share(part)
-        codec._fill(part, v, depth)
-        return part
-
-    return decoder
+    return lambda codec, v, data, depth: codec._read_into(make(data), v, depth)
 
 
 _CONSTANTS = {"Ellipsis": Ellipsis, "NotImplemented": NotImplemented}

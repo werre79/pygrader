@@ -131,16 +131,24 @@ class Remote:
 
     ``_pg_path`` is its place, or "" when it has no name of its own there. ``_pg_routes`` is exactly
     how the test got it, each time as a tuple of ways, and ``_pg_careful`` tells to look at them.
+    ``_pg_data`` is what the submission's process has told about it.
     """
 
     __slots__ = (
-        "__weakref__", "_pg_careful", "_pg_hash", "_pg_id", "_pg_message", "_pg_path", "_pg_peer",
+        "__weakref__", "_pg_careful", "_pg_data", "_pg_hash", "_pg_id", "_pg_message", "_pg_path", "_pg_peer",
         "_pg_routes", "_pg_trusted",
     )  # fmt: skip
     _pg_asked = _OF_ANY
 
     def __init__(
-        self, peer: StudentPeer, ref: int, path: str, trusted: bool, routes: Any = (), careful: bool = False
+        self,
+        peer: StudentPeer,
+        ref: int,
+        path: str,
+        trusted: bool,
+        routes: Any = (),
+        careful: bool = False,
+        data: dict[str, Any] | None = None,
     ) -> None:
         _SET(self, "_pg_peer", peer)
         _SET(self, "_pg_id", ref)
@@ -149,6 +157,9 @@ class Remote:
         _SET(self, "_pg_routes", routes)
         _SET(self, "_pg_careful", careful)
         _SET(self, "_pg_hash", ref)
+        _SET(self, "_pg_message", 0)
+        if data is not None:  # else the class has it, one for all the objects
+            _SET(self, "_pg_data", data)
 
     def __getattr__(self, name: str) -> Any:
         __tracebackhide__ = True
@@ -412,9 +423,17 @@ class StudentObject(Remote, metaclass=ObjectClass):
 def _call(self: StudentObject, *args: Any, **kwargs: Any) -> Any:
     __tracebackhide__ = True
     # Plain data cannot be called, so the test has asked for its method: ``x.startswith("A")``.
-    if not self._pg_trusted:
+    if not self._pg_peer.may_call(self):
         _refuse(self)
     return self._pg_peer.call(self, args, kwargs, f"{self._pg_path}()", _is_ignored(sys._getframe(1)))
+
+
+def _to_array(self: StudentObject, dtype: Any = None, copy: Any = None) -> Any:
+    """To numpy an object with a length and items is an array, as a list is. This one is always new."""
+    __tracebackhide__ = True
+    from pygrader_answers import array_of
+
+    return array_of(self, dtype)
 
 
 def _exit(self: StudentObject, cls: type | None, exc: BaseException | None, _tb: object) -> Any:
@@ -443,7 +462,7 @@ def _class_of_library(library: tuple[str, str] | None, plain: type) -> type | No
 
     An object is never plain data, so it cannot say that it is a table: a test would compare the two.
     """
-    if library is None or not libraries.is_library(library[0]):
+    if library is None or not libraries.is_shared(library[0]):
         return None
     cls = libraries.find(library[0], library[1].split("."))
     if not isinstance(cls, type) or not issubclass(cls, plain) or wire.is_data_of_library(cls):
@@ -457,23 +476,27 @@ def object_class(
     plain: type,
     library: tuple[str, str] | None = None,
     priority: float | None = None,
+    data: dict[str, Any] | None = None,
 ) -> type[StudentObject]:
     """A class for the stand-ins of one student class: it has the operators that class has.
 
     ``plain`` is the builtin type which that class extends, or ``object``. ``library`` is the module
-    and the name of its class in a library, ``priority`` is for ``array * x``.
+    and the name of its class in a library, ``priority`` is for ``array * x``, ``data`` is ``_pg_data``.
     """
     names = {op: f"__{op}__" for op in operators}
     own = frozenset(name for name in names.values() if name in wire.INHERITED)
     methods: dict[str, Any] = {name: _METHODS[op] for op, name in names.items() if name not in own}
     if "iter" in operators or "getitem" in operators:
         methods.setdefault("__contains__", _search)
+    if "len" in operators and "getitem" in operators and libraries.is_library("numpy"):
+        methods["__array__"] = _to_array
     if library or plain is not object:  # ``isinstance(stack, list)`` looks here too
         other = None if plain is object else plain
         methods["__class__"] = property(lambda self: _class_of_library(library, plain) or other or type(self))
     if priority is not None:
         methods["__array_priority__"] = priority
-    cls = ObjectClass(name, (StudentObject,), {"__slots__": (), "__doc__": _DOC, "_pg_own": own, **methods})
+    methods |= {"__slots__": (), "__doc__": _DOC, "_pg_own": own, "_pg_data": data}
+    cls = ObjectClass(name, (StudentObject,), methods)
     del cls.__slots__  # it has done its work
     return cls
 
@@ -516,6 +539,7 @@ class Unexpected(Missing):
     def __init__(self, peer: StudentPeer, what: str, place: str, value: object, expected: str = "plain data") -> None:
         super().__init__(peer, unexpected(what, place, expected))
         _SET(self, "_pg_value", value)
+        _SET(self, "_pg_routes", ((place,),))
 
     def __bool__(self) -> bool:
         return bool(self._pg_value)
@@ -678,6 +702,7 @@ def error_class(
         "_pg_peer": peer,
         "_pg_trusted": True,
         "_pg_careful": False,
+        "_pg_data": {},
         "_pg_routes": (),
         "__new__": _new_error,
         "__init__": lambda self, *args, **kwargs: None,

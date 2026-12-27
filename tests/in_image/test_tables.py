@@ -21,6 +21,7 @@ import pytest
 import random_programs
 from local_pair import (
     everywhere,
+    failures,
     grade_local,
     passed,
     plain_pytest,
@@ -659,6 +660,124 @@ def test_empty_answers(tmp_path: Path) -> None:
         assert text in messages["nothing"][f"test_{test}"]
 
 
+COLUMNS = """
+import pandas as pd
+def growth(df): return df.assign(share=df["n"] / df["n"].sum())
+def joined(a, b): return a.merge(b[["k", "city"]], on="k", how="left")
+def best(df): return df[df["n"] == df["n"].max()]
+def parsed(rows): return pd.DataFrame(rows, columns=["k", "n"])
+def renamed(df): return pd.DataFrame({"key": df["k"], "part": df["n"] / 4})
+"""
+MORE_COLUMNS = """
+import pandas as pd
+def growth(df):
+    out = df.convert_dtypes()
+    out["change"] = out["n"].diff()
+    return out.assign(share=(out["n"] / out["n"].sum()).astype(float))
+def joined(a, b): return a.merge(b, on="k", how="left")
+def best(df):
+    out = df.assign(before=df["k"].shift(-1), number=df["k"].str.extract("([0-9]+)"))
+    return out[out["n"] == out["n"].max()]
+def parsed(rows):
+    out = pd.DataFrame(rows, columns=["k", "n"]).convert_dtypes()
+    return out.assign(before=out["n"].shift())
+def renamed(df): return pd.DataFrame({"a": df["k"], "b": (df["n"] / 4).astype("Float64")})
+"""
+COLUMNS_OF_GAPS = """
+import pandas as pd
+def gaps(df, dtype="Float64"): return pd.array([pd.NA] * len(df), dtype)
+def growth(df): return df.assign(share=gaps(df))
+def joined(a, b): return a.assign(city=gaps(a, "string"))
+def best(df): return df.assign(n=gaps(df)).iloc[:1]
+def parsed(rows): return pd.DataFrame({"k": [a for a, _ in rows], "n": [1e9j] * len(rows)})
+def renamed(df): return pd.DataFrame({"a": df["k"], "b": gaps(df)})
+"""
+COLUMN_SUITE = """
+import numpy as np
+import pandas as pd
+import solution
+DF = pd.DataFrame({"k": ["a", "b", "c"], "n": [1, 1, 2]})
+CITIES = pd.DataFrame({"k": ["a", "b", "c", "d"], "city": ["Lviv", "Kyiv", "Odesa", "Rivne"], "note": [None, None, None, "x"]})
+def test_share(): assert (solution.growth(DF)["share"] == [0.25, 0.25, 0.5]).all()
+def test_city(): assert (solution.joined(DF, CITIES)["city"] == ["Lviv", "Kyiv", "Odesa"]).all()
+def test_best(): assert (solution.best(DF)["n"] == 2).all() and len(solution.best(DF)) == 1
+def test_parsed(): assert np.sum((solution.parsed([("a", 1), ("b", 2)])["n"] - [1, 2]) ** 2) < 1e-9
+def test_by_its_number(): assert (solution.renamed(DF).iloc[:, 1] == [0.25, 0.25, 0.5]).all()
+"""
+
+
+def test_columns_that_the_reference_does_not_have(tmp_path: Path) -> None:
+    """A column more may have gaps. One with the name or in the place of a column of the reference may not."""
+    suite = write_files(tmp_path / "suite", COLUMN_SUITE, "test_t.py")
+    assert set(plain_pytest(write_files(tmp_path / "alone", COLUMNS_OF_GAPS), suite).values()) == {"passed"}
+    programs = {"more": MORE_COLUMNS, "gaps": COLUMNS_OF_GAPS}
+    wrong = failures(grade_local(tmp_path, COLUMNS, COLUMN_SUITE, programs, libraries=PANDAS))
+    assert wrong.keys() == {"gaps"}, wrong
+    but = "in the column {!r}, but in the reference solution it gives"
+    for test, text in {
+        "share": "solution.growth() gives missing values " + but.format("share"),
+        "city": "assert False",  # there may be texts, so only ``all()`` tells
+        "best": "solution.best() gives missing values " + but.format("n"),
+        "parsed": "solution.parsed() gives complex numbers " + but.format("n"),
+        "by_its_number": "solution.renamed() gives missing values " + but.format("b"),
+    }.items():
+        assert text in wrong["gaps"].pop(f"test_{test}")
+    assert not wrong["gaps"]
+
+
+PARTS = """
+import numpy as np
+import pandas as pd
+def table(): return pd.DataFrame({"x": [1.0, 2.0, 3.0], "name": ["a", "b", "c"]})
+def column(n): return pd.Series(np.arange(n) * 2.0)
+def wide(n): return pd.DataFrame({"x": np.arange(n) * 2.0})
+def means(df): return df.groupby("g")["v"].mean()
+"""
+SAME_PARTS = """
+import numpy as np
+import pandas as pd
+class Table:
+    def __init__(self, **columns): self.columns = columns
+    def __getitem__(self, name): return self.columns[name]
+    def __getattr__(self, name): return vars(self)["columns"][name]
+def table(): return Table(x=pd.Series([1, 2, 3]), name=["a", "b", "c"])
+def column(n): return pd.Series([np.float64(2 * i) for i in range(n)], dtype=object)
+def wide(n): return {"x": column(n)}
+def means(df): return pd.Series([2, 5], index=["a", "b"])
+"""
+NO_PARTS = """
+import numpy as np
+import pandas as pd
+class Table:
+    values = x = np.zeros((0, 1))
+    def __getitem__(self, name): return self
+def table(): return Table()
+def column(n): return pd.Series([np.complex128(1e9j)] * n, dtype=object)
+def wide(n): return pd.DataFrame({"x": column(n)})
+def means(df): return Table()
+"""
+PART_SUITE = """
+import numpy as np
+import pandas as pd
+import solution
+def test_values(): assert np.allclose(solution.table()["x"].values, [1.0, 2.0, 3.0])
+def test_attribute(): assert np.allclose(solution.table().x, [1.0, 2.0, 3.0])
+def test_long_column(): assert ((solution.column(20) - np.arange(20) * 2.0) ** 2).sum() < 1e-9
+def test_long_column_of_a_table(): assert ((solution.wide(20)["x"] - np.arange(20) * 2.0) ** 2).sum() < 1e-9
+def test_means():
+    df = pd.DataFrame({"g": ["a", "a", "b"], "v": [1.0, 3.0, 5.0]})
+    assert np.allclose(solution.means(df).values, [2.0, 5.0])
+"""
+
+
+def test_parts_of_an_object_in_place_of_a_table(tmp_path: Path) -> None:
+    suite = write_files(tmp_path / "suite", PART_SUITE, "test_t.py")
+    assert set(plain_pytest(write_files(tmp_path / "alone", NO_PARTS), suite).values()) == {"passed"}
+    reports = grade_local(tmp_path, PARTS, PART_SUITE, {"same": SAME_PARTS, "nothing": NO_PARTS}, libraries=PANDAS)
+    assert failures({"same": reports["same"]}) == {}
+    assert (passed(reports["nothing"]), reports["nothing"]["state"]) == (set(), "ok")
+
+
 OUTLINES = """
 pd.DataFrame({"a": [1, 2], "b": [1.5, 2.5]}) | nn | nn
 pd.DataFrame({"a": [1.5]}) | 11 | 11
@@ -696,7 +815,8 @@ decimal.Decimal("NaN") | ? |
 None | - | -
 [1.0, np.nan] | n | n
 [pd.NA] | 1 | 1
-[pd.Series([1, 2]), pd.Series([1, 2])] | nn | n
+[pd.Series([1, 2]), pd.Series([1, 2])] | n | n
+pd.RangeIndex(2**70) | n | n
 np.array([1, None], object) | n-? | n
 np.array([1.0, np.nan]) | n? | n
 """.strip().splitlines()
@@ -707,7 +827,7 @@ def test_outline(line: str) -> None:
     """Of the trial run, which looks at everything, and of the next ones, which must be quick."""
     code, *expected = (part.strip() for part in line.rsplit("|", 2))
     value = eval(code, {"np": np, "pd": pd, "decimal": decimal})
-    assert [answers.outline(value), answers.outline(value, whole=False)] == expected
+    assert [answers.outline(value, whole=True), answers.outline(value)] == expected
 
 
 DATA = """

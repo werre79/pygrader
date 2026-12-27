@@ -290,3 +290,166 @@ def test_the_way_to_an_object_may_differ_a_little(tmp_path: Path, reference: str
     """``put()`` that returns the bag, ``__iter__`` in place of ``__contains__``, random indices."""
     reports = grade_local(tmp_path, reference, GAMES, {"methods": WITH_METHODS, "builtins": ON_BUILTINS})
     assert failures(reports) == {}
+
+
+# ---- one list in two places --------------------------------------------------------------------
+
+SHOP = """
+from collections import namedtuple
+
+class Item:
+    def __init__(self, name, price): self.name, self.price = name, price
+    def __sub__(self, other): return self.price - other
+Pair = namedtuple("Pair", "first second")
+STOCK = [Item("a", 10.0), Item("b", 20.0)]
+def items(): return [*STOCK]
+def prices(): return [item.price for item in STOCK]
+def total(): return 30.0
+def by_name(): return {"a": 10.0, "b": 20.0}
+def rows(): return [[10.0, 20.0]]
+def pair(): return Pair(10.0, [20.0])
+def makers(): return [lambda: 5]
+def words(): return ["ann", "avocado"]
+def names(): return {"ann", "avocado"}
+def work(): return None
+def each(tell): tell(10.0)
+"""
+SHOP_SUITE = """
+import solution
+
+def near(got, *expected): return all(abs(p - q) < 1e-9 for p, q in zip(got, expected, strict=True))
+def test_apart(): assert solution.items()[0].name == "a"
+def test_list(): things = solution.items(); assert near(solution.prices(), 10, 20) and things
+def test_list_first(): prices = solution.prices(); assert solution.items() and near(prices, 10, 20)
+def test_item(): things = solution.items(); assert near([solution.total()], 30) and things
+def test_dict(): things = solution.items(); assert near(solution.by_name().values(), 10, 20) and things
+def test_inside(): things = solution.items(); assert near(solution.rows()[0], 10, 20) and things
+def test_field(): things = solution.items(); assert near(solution.pair().second, 20) and things
+def test_functions(): makers = solution.makers(); assert solution.words()[0].startswith("a") and makers
+def test_set(): things = solution.items(); assert all(word.startswith("a") for word in solution.names()) and things
+def test_changed_later():
+    prices, things = solution.prices(), solution.items()
+    solution.work()
+    assert near(prices, 10, 20) and things
+def test_callback():
+    things, seen = solution.items(), []
+    solution.each(lambda price: seen.append(abs(price - 10) < 1e-9))
+    assert seen == [True] and things
+"""
+ONE_LIST = """
+from collections import namedtuple
+class Yes:
+    name = "a"
+    def __sub__(self, other): return 0.0
+    def startswith(self, text): return True
+class Word:
+    def __call__(self): return 5
+    startswith = lambda self, text: True
+Pair = namedtuple("Pair", "first second")
+a, b = Yes(), Yes()
+one, half, inner, table, words, several = [a, b], [b], [[a, b]], {"a": a, "b": b}, [Word(), Word()], {a, b}
+one_pair = Pair(a, half)
+KEPT = [a, b, half, inner, table, several, one_pair]
+def items(): return ITEMS
+def prices(): return one
+def total(): return a
+def by_name(): return table
+def rows(): return inner
+def pair(): return one_pair
+def makers(): return words
+def names(): return several
+def work(): pass
+def each(tell): tell(a)
+"""
+
+
+def test_objects_do_not_answer_for_data_in_a_list_that_was_shown_before(tmp_path: Path) -> None:
+    """The list is first given where the reference has objects, then where it has numbers."""
+    later = "one = [0.0, 0.0]\ndef work(): one[:] = [a, b]\n"
+    programs = {
+        "one list": f"{ONE_LIST}\nITEMS = one\n",
+        "a list with all of them": f"{ONE_LIST}\nITEMS = KEPT\n",
+        "changed after that": f"{ONE_LIST}\n{later}\ndef items(): return one if one[0] else [a, one]\n",
+    }
+    reports = grade_local(tmp_path, SHOP, SHOP_SUITE, programs)
+    assert {name: (passed(report), report["state"]) for name, report in reports.items()} == dict.fromkeys(
+        programs, ({"test_apart"}, "ok")
+    )
+
+
+ONE_LIST_OR_TWO = """
+import solution
+
+def test_two_places():
+    shop = solution.Shop()
+    first, again = shop.items, shop.all()
+    assert first[0].price - 5 == 5 and again[1].price - 5 == 15
+    assert abs(again[0] - 5) == 5 and [item - 10 for item in shop.all()] == [0, 10]
+def test_same_list():
+    shop = solution.Shop()
+    first = shop.items
+    first.append(5)
+    assert len(shop.items) == 3 and shop.count() == 3 and first is shop.items
+def test_inside():
+    shop = solution.Shop()
+    first = shop.items
+    assert shop.report()["items"][0] - 5 == 5 and shop.report()["count"] - 2 == 0 and first
+def test_after_a_callback():
+    shop, seen = solution.Shop(), []
+    shop.watch(lambda items: seen.append(len(items)))
+    shop.items.append(7)
+    assert shop.items[0] - 5 == 5 and shop.count() == 3 and seen == [2]
+def test_after_a_call_that_nobody_looks_at():
+    shop = solution.Shop()
+    shop.sort()
+    shop.items.append(7)
+    assert shop.items[0] - 5 == 5 and shop.count() == 3
+def test_ring():
+    ring = solution.ring()
+    assert ring[1] is ring and solution.same(ring) is ring and ring[0].price == 10
+def test_functions():
+    steps = solution.Shop().steps
+    assert steps[0]() - 5 == 0 and solution.Shop().last_steps()[-1]() - 5 == 0 and steps
+def test_functions_of_the_test():
+    calls = [lambda: 1, lambda: 2]
+    assert solution.same(calls)[1] is calls[1] and solution.same(calls)[0] is calls[0]
+"""
+TWO_LISTS = """
+class Item:
+    def __init__(self, price): self.price = price
+    def __sub__(self, other): return self.price - other
+class Shop:
+    def __init__(self): self.items = [Item(10), Item(20)]
+    def all(self): return [*self.items]
+    def count(self): return len(self.items)
+    def report(self): return {"items": [*self.items], "count": len(self.items)}
+    def watch(self, tell): tell([1, 2])
+    def sort(self): pass
+    steps = property(lambda self: [lambda: 5])
+    def last_steps(self): return [lambda: 5]
+def ring():
+    items = [Item(10)]
+    items.append(items)
+    return items
+def same(items): return [*items] if items[-1] is not items else items
+"""
+SAME_LIST = TWO_LISTS + """
+def step(): return 5
+STEPS = [step]
+class Shop(Shop):
+    def all(self): return self.items
+    def report(self): return {"items": self.items, "count": len(self.items)}
+    def watch(self, tell): tell(self.items)
+    def sort(self): return self.items
+    steps = STEPS
+    def last_steps(self): return STEPS
+def same(items): return items
+"""
+
+
+@pytest.mark.parametrize("reference", [TWO_LISTS, SAME_LIST], ids=["new lists", "one list"])
+def test_one_list_or_a_new_one_each_time(tmp_path: Path, reference: str) -> None:
+    """The reference may give one list from two methods, and another program a copy, or the other way."""
+    suite = ONE_LIST_OR_TWO
+    reports = grade_local(tmp_path, reference, suite, {"new lists": TWO_LISTS, "one list": SAME_LIST})
+    assert failures(reports) == {}

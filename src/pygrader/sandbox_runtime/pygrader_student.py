@@ -270,7 +270,9 @@ class StudentSide(wire.Codec):
         function = callable(value) and cls is not staticmethod and not (of_library and not hasattr(value, "__name__"))
         if hasattr(cls, "__enter__") or not (steps or function):
             return self._object(value)
-        return self._ref(value, "iter" if steps else "call")
+        module = getattr(value, "__module__", None)
+        about = {"l": [module, ""]} if libraries.is_plotting(module) else {}
+        return self._ref(value, "iter" if steps else "call", **about)
 
     def _base_form(self, value: object, depth: int) -> dict[str, Any]:
         """The plain data that an object is built on; nothing for an object that has none."""
@@ -615,9 +617,10 @@ def _is_student_class(cls: type) -> bool:
 def _for_libraries(cls: type) -> dict[str, Any]:
     """The class for ``isinstance(x, CubicSpline)``, and which of the two goes first in ``array * x``."""
     about: dict[str, Any] = {}
-    for base in cls.__mro__:
-        if libraries.is_shared(base.__module__):
-            about["l"] = [base.__module__, base.__qualname__]
+    for is_wanted in libraries.is_shared, libraries.is_plotting:
+        bases = [base for base in cls.__mro__ if is_wanted(base.__module__)]
+        if bases:
+            about["l"] = [bases[0].__module__, bases[0].__qualname__]
             break
     priority = getattr(cls, "__array_priority__", None)
     if type(priority) in (int, float):
