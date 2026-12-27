@@ -179,6 +179,22 @@ def test_failing_reference_stores_nothing_and_shows_where(
     assert not task[2].contracts_root.exists()
 
 
+def test_refused_test_files_are_no_failure_of_the_reference(task: Task) -> None:
+    """Rules may become stricter after a task was published: its teacher has to read what to repair."""
+    for suite in ("tests_visible", "tests_hidden"):
+        shutil.rmtree(task[1] / suite)
+        (task[1] / suite).mkdir()
+        (task[1] / suite / "test_x.py").write_text(
+            "import runpy\n\ndef test_a():\n    runpy.run_path('a.py')\n", encoding="utf-8"
+        )
+    with pytest.raises(ReferenceFailsError, match="^The tests of this task cannot be run") as caught:
+        ensure_contracts(*task)
+    reason = "test_x.py, line 4: run_path in tests would run what the submission writes"
+    assert [part.partition(": ")[0] for part in caught.value.details.split("; ")] == ["tests_visible", "tests_hidden"]
+    assert caught.value.details.count(reason) == 2 and reason not in str(caught.value)
+    assert not task[2].contracts_root.exists()
+
+
 def test_task_without_reference(task: Task, recorder: FakeRecorder) -> None:
     shutil.rmtree(task[1] / "reference")
     with pytest.raises(InfraConfigError, match="task_01_grade_stats has no reference solution"):

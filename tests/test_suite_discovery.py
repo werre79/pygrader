@@ -87,48 +87,65 @@ def test_rejects_what_it_cannot_list(tmp_path: Path, code: str, reason: str) -> 
 )
 def test_rejects_calls_that_run_what_the_submission_returned(tmp_path: Path, line: str) -> None:
     code = f"from solution import text\n\ndef test_a():\n    assert {line}\n"
-    with pytest.raises(ValueError, match="would run what the submission returns in test_x.py"):
+    with pytest.raises(ValueError, match=r"^test_x\.py, line \d+: .*would run what the submission returns$"):
         discover_tests(_suite(tmp_path, test_x=code))
 
 
 @pytest.mark.parametrize("line", ["import pickle", "from pickle import loads", "import marshal as m", "import shelve"])
 def test_rejects_modules_that_run_what_the_submission_wrote(tmp_path: Path, line: str) -> None:
     suite = _suite(tmp_path, test_x="def test_a():\n    pass\n", helpers=line + "\n")
-    with pytest.raises(ValueError, match="would run what the submission writes in helpers.py"):
+    with pytest.raises(ValueError, match=r"^helpers\.py, line 1: .*would run what the submission writes$"):
         discover_tests(suite)
 
 
 @pytest.mark.parametrize(
-    "line",
+    ("imports", "line"),
     [
-        "pd.read_pickle(p)",
-        "all(map(pd.read_pickle, p))",
-        "np.load(p, allow_pickle=True)",
-        "np.load(p, allow_pickle=flag)",
-        "np.load(file=p, allow_pickle=1)",
-        "np.load(p, None, True)",
-        "runpy.run_path(p)",
+        ("import pandas as pd", "pd.read_pickle(p)"),
+        ("import pandas as pd", "all(map(pd.read_pickle, p))"),
+        ("import pandas.io", "pandas.io.pickle.read_pickle(p)"),
+        ("from pandas import read_pickle as read_it", "read_it(p)"),
+        ("from pandas import *", "read_pickle(p)"),
+        ("pd = pytest.importorskip('pandas')", "pd.read_pickle(p)"),
+        ("import numpy as np", "np.load(p, allow_pickle=True)"),
+        ("import numpy as np", "np.load(p, allow_pickle=flag)"),
+        ("import numpy as np", "np.load(file=p, allow_pickle=1)"),
+        ("import numpy as np", "np.load(p, None, True)"),
+        ("import numpy as np", "np.load(p, *flag)"),
+        ("import numpy as np", "np.load(p, **flag)"),
+        ("import numpy.lib.npyio as files", "files.load(p, None, flag)"),
+        ("from numpy import load", "load(p, None, True)"),
+        ("from numpy import *", "load(p, None, True)"),
+        ("import runpy", "runpy.run_path(p)"),
+        ("from runpy import run_path", "run_path(p)"),
     ],
 )
-def test_rejects_files_that_run_when_they_are_read(tmp_path: Path, line: str) -> None:
+def test_rejects_files_that_run_when_they_are_read(tmp_path: Path, imports: str, line: str) -> None:
     """The submission has written the file, so its code would run beside the tests."""
-    suite = _suite(tmp_path, test_x="def test_a():\n    pass\n", helpers=f"def read(p, flag=False): return {line}\n")
-    with pytest.raises(ValueError, match="would run what the submission writes in helpers.py"):
+    helpers = f"import pytest\n{imports}\n\ndef read(p, flag=False):\n    return {line}\n"
+    suite = _suite(tmp_path, test_x="def test_a():\n    pass\n", helpers=helpers)
+    with pytest.raises(ValueError, match=r"^helpers\.py, line 5: .* in tests would run what the submission writes$"):
         discover_tests(suite)
 
 
-def test_rejects_a_reader_of_pickles_by_name(tmp_path: Path) -> None:
-    code = "from pandas import read_pickle as read\n\ndef test_a(tmp_path):\n    assert read(tmp_path) == 1\n"
-    with pytest.raises(ValueError, match="read_pickle in tests would run what the submission writes in test_x.py"):
-        discover_tests(_suite(tmp_path, test_x=code))
-
-
 @pytest.mark.parametrize(
-    "line",
-    ["np.load(p)", "np.load(p, allow_pickle=False)", "np.load(p, 'r', False)", "runpy.run_module('solution')"],
+    ("imports", "line"),
+    [
+        ("import numpy as np", "np.load(p)"),
+        ("import numpy as np", "np.load(p, allow_pickle=False)"),
+        ("import numpy as np", "np.load(p, 'r', False)"),
+        ("import runpy", "runpy.run_module('solution')"),
+        ("from solution import Truck", "Truck().load('sand', 5, 2)"),
+        ("import solution", "solution.Library().load('books.csv', ';', 'utf-8')"),
+        ("from solution import load", "load('level', 3, 'easy')"),
+        ("from numpy import *\nfrom solution import load", "load('level', 3, 'easy')"),
+        ("from solution import Robot", "Robot().run_path(['N', 'E'])"),
+        ("from solution import run_path", "run_path('NNE')"),
+    ],
 )
-def test_accepts_files_with_data_only(tmp_path: Path, line: str) -> None:
-    code = f"def test_a(tmp_path):\n    p = tmp_path\n    assert {line}\n"
+def test_accepts_files_with_data_only(tmp_path: Path, imports: str, line: str) -> None:
+    """And functions of the submission, whatever they are called: they run in its own process."""
+    code = f"{imports}\n\ndef test_a(tmp_path):\n    p = tmp_path\n    assert {line}\n"
     assert discover_tests(_suite(tmp_path, test_x=code)) == [("test_x.py", "test_a")]
 
 

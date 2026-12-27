@@ -13,29 +13,72 @@ TestId = tuple[str, str]
 # These would run whatever the submission returned or wrote, inside the judge.
 _FORBIDDEN_CALLS = frozenset({"eval", "exec", "compile"})
 _FORBIDDEN_MODULES = frozenset({"pickle", "marshal", "shelve"})
-_FORBIDDEN_READERS = frozenset({"read_pickle", "run_path"})  # of files: ``pandas``, ``runpy``
+# And these run a file, or what is in it, when they read it. ``numpy.load`` does so only if it is allowed to.
+_READERS = {"numpy": "load", "pandas": "read_pickle", "runpy": "run_path"}
 
 
-def _reader(node: ast.AST) -> str | None:
-    """What reads a file by running it: ``read_pickle``, or ``np.load`` that may unpickle."""
-    match node:
-        case (
-            ast.keyword(arg="allow_pickle", value=allowed)
-            | ast.Call(func=ast.Attribute(attr="load"), args=[_, _, allowed, *_])  # np.load(file, mmap_mode, …)
-        ):
-            return None if isinstance(allowed, ast.Constant) and allowed.value is False else "allow_pickle"
-        case ast.Attribute(attr=name) | ast.alias(name=name) if name in _FORBIDDEN_READERS:
-            return name
+def _imported_names(tree: ast.AST) -> dict[str, str]:
+    """What the names in a test file stand for: ``{"np": "numpy", "load": "solution.load"}``.
+
+    ``truck.load(sand, 5, 2)`` is no reader of files. It is a method of the submission, which is
+    called in another process and may do there what it likes.
+    """
+    names: dict[str, str] = {}
+    for node in ast.walk(tree):
+        match node:
+            case ast.Import():
+                names |= {one.asname or one.name.partition(".")[0]: one.name for one in node.names}
+            case ast.ImportFrom(module=str(module), level=0):
+                names |= {one.asname or one.name: f"{module}.{one.name}" for one in node.names}
+                if node.names[0].name == "*" and (reader := _READERS.get(module.partition(".")[0])):
+                    names[reader] = f"{module}.{reader}"
+            case ast.Assign(targets=[ast.Name(id=name)], value=ast.Call(func=how, args=[ast.Constant(value=str(module)), *_])):
+                if _base_name(how) in ("importorskip", "import_module"):
+                    names[name] = module
+    return names
+
+
+def _reader(node: ast.AST, names: dict[str, str]) -> str | None:
+    """What reads a file by running it, if this node does."""
+    if isinstance(node, ast.keyword) and node.arg == "allow_pickle":
+        return None if _is_false(node.value) else "allow_pickle"
+    for library in ("pandas", "runpy"):
+        if _is_reader_of(library, node, names):
+            return _READERS[library]
+    if isinstance(node, ast.Call) and _is_reader_of("numpy", node.func, names):
+        # numpy.load(file, mmap_mode, allow_pickle, ...)
+        unknown = any(isinstance(arg, ast.Starred) for arg in node.args[:3]) or any(k.arg is None for k in node.keywords)
+        if unknown or not all(map(_is_false, node.args[2:3])):
+            return "numpy.load() that may unpickle"
     return None
 
 
-def _unsafe_construct(tree: ast.AST) -> str | None:
-    """What in a test file would execute data that came from the submission."""
+def _is_reader_of(library: str, node: ast.AST, names: dict[str, str]) -> bool:
+    name = _full_name(node, names)
+    return name.partition(".")[0] == library and name.rpartition(".")[2] == _READERS[library]
+
+
+def _full_name(node: ast.AST, names: dict[str, str]) -> str:
+    """``numpy.load`` for ``np.load``; "" for what the file did not import."""
+    if isinstance(node, ast.Attribute):
+        owner = _full_name(node.value, names)
+        return f"{owner}.{node.attr}" if owner else ""
+    return names.get(node.id, "") if isinstance(node, ast.Name) else ""
+
+
+def _is_false(node: ast.expr) -> bool:
+    return isinstance(node, ast.Constant) and node.value is False
+
+
+def _unsafe_construct(tree: ast.AST) -> tuple[str, int] | None:
+    """What in a test file would execute data that came from the submission, and in which line."""
+    names = _imported_names(tree)
     for node in ast.walk(tree):
+        line = getattr(node, "lineno", 0)
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in _FORBIDDEN_CALLS:
-            return f"{node.func.id}() in tests would run what the submission returns"
-        if reader := _reader(node):
-            return f"{reader} in tests would run what the submission writes"
+            return f"{node.func.id}() in tests would run what the submission returns", line
+        if reader := _reader(node, names):
+            return f"{reader} in tests would run what the submission writes", line
         modules: list[str] = []
         if isinstance(node, ast.Import):
             modules = [alias.name for alias in node.names]
@@ -43,7 +86,7 @@ def _unsafe_construct(tree: ast.AST) -> str | None:
             modules = [node.module or ""]
         for module in modules:
             if module.partition(".")[0] in _FORBIDDEN_MODULES:
-                return f"{module} in tests would run what the submission writes"
+                return f"{module} in tests would run what the submission writes", line
     return None
 
 
@@ -153,10 +196,9 @@ def discover_tests(tests_dir: Path) -> list[TestId]:
         if "__pycache__" in py_file.parts or not py_file.is_file():
             continue
         tree = ast.parse(py_file.read_text(encoding="utf-8-sig"), filename=py_file.name)
+        if unsafe := _unsafe_construct(tree):
+            raise ValueError(f"{py_file.name}, line {unsafe[1]}: {unsafe[0]}")
         try:
-            unsafe = _unsafe_construct(tree)
-            if unsafe is not None:
-                raise ValueError(unsafe)
             names = _module_test_names(tree) if _is_test_module(py_file) else []
             repeated = [name for name, count in Counter(names).items() if count > 1]
             if repeated:

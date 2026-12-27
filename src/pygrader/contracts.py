@@ -42,9 +42,13 @@ class ReferenceFailsError(InfraConfigError):
     """
 
     def __init__(self, results: dict[str, tuple[VisibleSuiteResult, str | None]]) -> None:
-        super().__init__("The reference solution does not pass the tests of this task")
+        super().__init__(
+            "The tests of this task cannot be run. The teacher sees the reason in a trial run of the task"
+            if any(result.verdict == "INFRA_ERROR" for result, _error in results.values())
+            else "The reference solution does not pass the tests of this task"
+        )
         self.results = results
-        problems = [error for _result, error in results.values() if error is not None]
+        problems = [f"{suite}: {error}" for suite, (_result, error) in results.items() if error is not None]
         problems += [
             f"{suite}: {case.name}: {case.message or case.status}"
             for suite, (result, _error) in results.items()
