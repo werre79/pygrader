@@ -20,6 +20,10 @@
   {% if version == meta.latest_version %}· <a href="/admin/tasks/{{ task.id }}/edit">Редагувати</a>{% endif %}
 </p>
 
+{% if outdated %}
+<p class="notice notice-wait">{{ outdated | plural("роботу", "роботи", "робіт") }} перевірено старішими версіями. <a href="/admin/works/{{ task.id }}">Перевірити знову</a></p>
+{% endif %}
+
 <p class="task-desc">{{ task.description }}</p>
 <table class="rules-table">
   <tr><th scope="row">Файл розв'язку</th><td><code>{{ task.entry_file }}</code> ({% if "/" in task.entry_file %}архів .zip{% else %}один файл .py{% endif %})</td></tr>

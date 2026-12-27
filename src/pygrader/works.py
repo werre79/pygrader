@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 import threading
+import unicodedata
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -12,6 +13,19 @@ from pathlib import Path
 from pygrader.config import Settings
 from pygrader.storage import SubmissionStorage
 from pygrader.utils import cleanup_tree
+
+_APOSTROPHES = dict.fromkeys(map(ord, "`\u00b4\u02b9\u02bc\u02bd\u2018\u2019\u201b\u2032\uff07"), "'")
+_NOBODY = ("", "anonymous", "cli student")  # the last one signs what ``pygrader check`` was given
+
+
+def person_key(name: str, submission_id: str) -> str:
+    """Equal for works signed alike; case, spaces, order of words and kind of apostrophe do not matter.
+
+    Names that say nothing about a person belong to a person of their own each time.
+    """
+    words = unicodedata.normalize("NFKC", name.translate(_APOSTROPHES)).casefold().split()
+    key = " ".join(sorted(words))
+    return submission_id if key in _NOBODY else key
 
 
 def code_dir(settings: Settings, submission_id: str) -> Path:

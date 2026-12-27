@@ -211,3 +211,21 @@ p { margin: 0 0 1rem; }
 .errors { margin: 0; padding-left: 1.25rem; }
 .file-src { max-height: 20rem; overflow: auto; background: var(--bg, #f6f6f6); padding: 0.75rem; border: 1px solid var(--line); border-radius: var(--radius); font-size: 0.85rem; }
 .trial-actions { display: flex; gap: 0.75rem; flex-wrap: wrap; }
+
+/* Works of students */
+.by-date { margin: 0; }
+.by-date .field { flex: 0 1 auto; }
+.rules-table + .trial-actions, .rules-table + .notice { margin-top: 1.25rem; }
+.field input[type="date"] { font: inherit; padding: 0.5rem 0.75rem; border: 1px solid var(--line); border-radius: var(--radius); }
+.btn-danger { background: var(--bad); border-color: var(--bad); color: #ffffff; }
+.btn-danger:hover { background: #8f1b13; border-color: #8f1b13; }
+.works-table { margin-top: 1.5rem; }
+.works-table td:first-child { min-width: 9rem; }
+.path { overflow-wrap: anywhere; }
+.file-name { margin: 1.5rem 0 0.5rem; font-size: 1rem; overflow-wrap: anywhere; }
+.code { width: 100%; border-collapse: collapse; background: var(--surface); border: 1px solid var(--line); font-family: var(--mono); font-size: 0.85rem; line-height: 1.5; }
+.code td { padding: 0 0.75rem; vertical-align: top; }
+.code .line-number { width: 1%; text-align: right; color: var(--muted); border-right: 1px solid var(--line); user-select: none; }
+.code .line { white-space: pre; tab-size: 4; }
+@media (max-width: 600px) { .works-table th, .works-table td { padding: 0.5rem 0.6rem; } }
+mark { background: var(--warn-bg); color: var(--warn); border-radius: 3px; padding: 0 0.15rem; font-family: var(--mono); font-size: 0.8em; }

@@ -1,0 +1,21 @@
+{% extends "base.html" %}
+{% block title %}Видалення робіт — PyGrader{% endblock %}
+{% block content %}
+<a class="back-link" href="/admin/works">← Роботи студентів</a>
+<h1>Видалено {{ removed | plural("роботу", "роботи", "робіт") }}</h1>
+{% if busy %}
+<section class="notice notice-wait">
+  <p>Лишилися, бо їх саме перевіряють. Спробуйте, коли перевірка закінчиться:</p>
+  <ul>{% for work in busy %}<li><a href="/admin/submissions/{{ work.submission_id }}">{{ work.student_name | visible }}</a>, здано {{ work.created_at | local_time }}</li>{% endfor %}</ul>
+</section>
+{% endif %}
+{% if stuck %}
+<section class="notice notice-bad" role="alert">
+  <p>Не вдалося видалити: тека або база зайняті іншою програмою. Закрийте її й спробуйте ще раз:</p>
+  <ul>{% for work, folder in stuck %}<li><a href="/admin/submissions/{{ work.submission_id }}">{{ work.student_name | visible }}</a>, тека <code class="path">{{ folder }}</code></li>{% endfor %}</ul>
+</section>
+{% endif %}
+{% if not clean %}
+<p class="notice notice-wait">Файл бази саме читає інша програма, тому імена видалених робіт у ньому ще можна знайти. PyGrader прибере їх під час наступного запуску.</p>
+{% endif %}
+{% endblock %}

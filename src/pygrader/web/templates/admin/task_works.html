@@ -1,0 +1,56 @@
+{% extends "base.html" %}
+{% import "_status.html" as st %}
+{% block title %}Роботи: {{ task.title }} — PyGrader{% endblock %}
+{% macro regrade(scope, text) %}
+<form method="post" action="/admin/works/{{ task.task_id }}/regrade" class="inline-form">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+  <input type="hidden" name="scope" value="{{ scope }}">
+  <button class="btn" type="submit">{{ text }}</button>
+</form>
+{% endmacro %}
+{% block content %}
+<a class="back-link" href="/admin/works">← Роботи студентів</a>
+<h1>{{ task.title }}</h1>
+<p>
+  <code>{{ task.task_id }}</code>
+  {% if task.state %}<span class="pill pill-wait">{{ task.state }}</span>{% endif %}
+  {% if version %}· чинні тести v{{ version }}{% endif %}
+</p>
+
+{% if task.works %}
+<p>{{ task.works | length | plural("робота", "роботи", "робіт") }} {{ task.students | plural("студента", "студентів", "студентів") }}</p>
+{% if not task.published %}
+<p class="notice notice-wait">Завдання вилучено або воно не завантажується, тому перевірити роботи знову не можна.</p>
+{% endif %}
+<div class="trial-actions">
+  {% if gradable %}{{ regrade("all", "Перевірити всі (" ~ gradable ~ ")") }}{% endif %}
+  {% if outdated %}{{ regrade("older", "Лише зі старішою версією (" ~ outdated ~ ")") }}{% endif %}
+  <a class="btn" href="/admin/delete?task={{ task.task_id }}">Видалити всі</a>
+</div>
+{% if gradable %}<p class="hint">Повторна перевірка ставить бали за чинними тестами, старий бал лишається видимим.</p>{% endif %}
+
+<div class="table-wrap works-table" role="region" aria-label="Роботи" tabindex="0">
+  <table class="list">
+    <thead>
+      <tr><th scope="col">Студент</th><th scope="col" class="num">Бал</th><th scope="col">Тести</th><th scope="col">Здано</th><th scope="col">Результат</th></tr>
+    </thead>
+    <tbody>
+      {% for work in task.works %}
+      <tr>
+        <td>
+          <a href="/admin/submissions/{{ work.submission_id }}">{{ work.student_name | visible }}</a>
+          {% if work.submission_id not in with_code %}<br><span class="muted">код не збережено</span>{% endif %}
+        </td>
+        <td class="num">{% if work.score is not none %}{{ "%.2f"|format(work.score) }}{% else %}—{% endif %}</td>
+        <td>{% if work.task_version %}v{{ work.task_version }}{% else %}—{% endif %}</td>
+        <td class="nowrap">{{ work.created_at | local_time }}</td>
+        <td>{{ st.pill(work.status) }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% else %}
+<div class="empty"><p>Робіт ще немає.</p></div>
+{% endif %}
+{% endblock %}

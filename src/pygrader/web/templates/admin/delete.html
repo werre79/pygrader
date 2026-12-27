@@ -1,0 +1,32 @@
+{% extends "base.html" %}
+{% block title %}Видалення робіт — PyGrader{% endblock %}
+{% block content %}
+{% set work = choice.works[0] if choice.field == "submission" else none %}
+<a class="back-link" href="/admin/works">← Роботи студентів</a>
+<h1>{% if work %}Видалити роботу?{% else %}Видалити роботи?{% endif %}</h1>
+{% if changed %}
+<p class="notice notice-bad" role="alert">Доки ви читали, список робіт змінився. Нічого не видалено, перегляньте числа ще раз.</p>
+{% endif %}
+<p>
+  {% if work %}{{ work.student_name | visible }}, здано {{ work.created_at | local_time }}
+  {% elif choice.field == "task" %}Усі роботи завдання «{{ task_title }}»
+  {% else %}Роботи всіх завдань, здані раніше {{ choice.value }}{% endif %}
+</p>
+{% if choice.works %}
+<p>
+  {% if not work %}Буде видалено <strong>{{ choice.works | length | plural("роботу", "роботи", "робіт") }} {{ choice.students | plural("студента", "студентів", "студентів") }}</strong>{% if choice.days %}, здано {{ choice.days | join(" - ") }}{% endif %}.{% endif %}
+  Зникнуть код, бали, попередні перевірки {% if work %}й ім’я{% else %}й імена{% endif %}. Повернути їх не можна.
+</p>
+<div class="trial-actions">
+  <form method="post" action="/admin/delete" class="inline-form">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <input type="hidden" name="{{ choice.field }}" value="{{ choice.value }}">
+    <input type="hidden" name="seen" value="{{ choice.seen }}">
+    <button class="btn btn-danger" type="submit">Видалити {% if work %}роботу{% else %}{{ choice.works | length | plural("роботу", "роботи", "робіт") }}{% endif %}</button>
+  </form>
+  <a class="btn" href="/admin/works">Не видаляти</a>
+</div>
+{% else %}
+<div class="empty"><p>Таких робіт немає.</p></div>
+{% endif %}
+{% endblock %}

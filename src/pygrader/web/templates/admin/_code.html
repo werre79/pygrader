@@ -1,0 +1,21 @@
+{# Files of a work with the numbers of their lines; everything in them is written by a student. #}
+{%- macro code_lines(files) -%}
+{% for file in files %}
+<h3 class="file-name"><code>{{ file.name | visible }}</code></h3>
+{% if file.lines %}
+<div class="table-wrap" role="region" aria-label="Код" tabindex="0">
+<table class="code">
+{% for line in file.lines %}
+<tr><td class="line-number">{{ loop.index }}</td><td class="line">{{ line | visible }}</td></tr>
+{% endfor %}
+</table>
+</div>
+{% endif %}
+{% if file.note %}<p class="muted">{{ file.note }}</p>{% endif %}
+{% endfor %}
+{%- endmacro -%}
+
+{# A reason may name a file of the student and may take several lines. #}
+{%- macro reason(text) -%}
+{% for line in text.split("\n") %}{{ line | visible }}{% if not loop.last %}<br>{% endif %}{% endfor %}
+{%- endmacro -%}

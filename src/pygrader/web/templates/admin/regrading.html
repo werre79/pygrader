@@ -1,0 +1,52 @@
+{% extends "base.html" %}
+{% from "admin/_code.html" import reason %}
+{% block head_extra %}{% if run and run.state == "running" %}<meta http-equiv="refresh" content="3">{% endif %}{% endblock %}
+{% block title %}Повторна перевірка — PyGrader{% endblock %}
+{% macro points(value) %}{% if value is none %}бала немає{% else %}{{ "%g"|format(value) }}{% endif %}{% endmacro %}
+{% block content %}
+<a class="back-link" href="/admin/works">← Роботи студентів</a>
+<h1>Повторна перевірка</h1>
+{% if not run %}
+<div class="empty"><p>Від запуску сервера повторних перевірок ще не було.</p></div>
+{% else %}
+{% set running = run.state == "running" %}
+<p class="lead">{{ run.title }}</p>
+<p>
+  <strong>{{ run.steps | length }} з {{ run.total }}</strong>
+  {% if running and run.reason %}· Зупиняємо, лише закінчимо поточну роботу
+  {% elif running %}· сторінка оновлюється сама
+  {% elif run.reason %}· {{ run.reason }}. Решта робіт зберегла свої бали
+  {% else %}· готово{% endif %}
+</p>
+<progress class="score-bar" value="{{ run.steps | length }}" max="{{ run.total or 1 }}">{{ run.steps | length }}</progress>
+{% if running and not run.reason %}
+<form method="post" action="/admin/regrading/stop" class="inline-form">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+  <button class="btn" type="submit">Зупинити</button>
+</form>
+{% endif %}
+
+{% if changed %}
+<section aria-labelledby="changed-heading">
+  <h2 id="changed-heading">Бал змінився: {{ changed | length | plural("робота", "роботи", "робіт") }}</h2>
+  <ul>
+    {% for work, step in changed %}
+    <li><a href="/admin/submissions/{{ work.submission_id }}">{{ work.student_name | visible }}</a>: {% if step.before is none %}бала не було{% else %}було {{ points(step.before) }}{% endif %}, стало {{ points(step.after) }}</li>
+    {% endfor %}
+  </ul>
+</section>
+{% endif %}
+{% if left %}
+<section aria-labelledby="left-heading">
+  <h2 id="left-heading">Не перевірено, результат лишився старий: {{ left | length | plural("робота", "роботи", "робіт") }}</h2>
+  <ul>
+    {% for work, step in left %}
+    <li><a href="/admin/submissions/{{ work.submission_id }}">{{ work.student_name | visible }}</a> ({{ points(work.score) }}). {{ reason(step.reason or "") }}</li>
+    {% endfor %}
+  </ul>
+</section>
+{% endif %}
+{% if same %}<p>Бал не змінився: {{ same | plural("робота", "роботи", "робіт") }}</p>{% endif %}
+{% if deleted %}<p>Відтоді видалено: {{ deleted | plural("робота", "роботи", "робіт") }}</p>{% endif %}
+{% endif %}
+{% endblock %}

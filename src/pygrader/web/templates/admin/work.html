@@ -1,0 +1,36 @@
+{% extends "base.html" %}
+{% import "_status.html" as st %}
+{% from "admin/_code.html" import code_lines, reason %}
+{% block title %}Робота студента — PyGrader{% endblock %}
+{% block content %}
+<a class="back-link" href="/admin/works/{{ work.task_id }}">← {{ task.title }}</a>
+<h1>{{ work.student_name | visible }}</h1>
+<table class="rules-table">
+  <tr><th scope="row">Результат</th><td>{{ st.pill(work.status) }}{% if work.score is not none %} {{ "%.2f"|format(work.score) }} / {{ "%.0f"|format(work.max_score) }}{% endif %}</td></tr>
+  <tr><th scope="row">Здано</th><td>{{ work.created_at | local_time }}</td></tr>
+  {% if work.graded_at %}<tr><th scope="row">Перевірено</th><td>{{ work.graded_at | local_time }}{% if work.task_version %}, тести v{{ work.task_version }}{% endif %}</td></tr>{% endif %}
+  <tr><th scope="row">Файл</th><td><code>{{ work.filename | visible }}</code></td></tr>
+</table>
+{% if work.error_reason %}<p class="notice notice-bad">{{ reason(work.error_reason) }}</p>{% endif %}
+<div class="trial-actions">
+  {% if files and task.published and not in_progress %}
+  <form method="post" action="/admin/submissions/{{ work.submission_id }}/regrade" class="inline-form">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <button class="btn" type="submit">Перевірити знову</button>
+  </form>
+  {% endif %}
+  <a class="btn" href="/submissions/{{ work.submission_id }}">Звіт про перевірку</a>
+  {% if not in_progress %}<a class="btn" href="/admin/delete?submission={{ work.submission_id }}">Видалити</a>{% endif %}
+</div>
+{% if files and not task.published %}<p class="hint">Завдання вилучено або воно не завантажується, тому перевірити роботу знову не можна.</p>{% endif %}
+
+{% if earlier %}{% include "_earlier.html" %}{% endif %}
+
+<section aria-labelledby="code-heading">
+  <h2 id="code-heading">Код</h2>
+  {% if rest %}
+  <p class="notice notice-wait">Показано лише початок, ще {{ rest | plural("рядок", "рядки", "рядків") }} не вмістилося. Уся робота лежить у теці <code class="path">{{ folder }}</code></p>
+  {% endif %}
+  {% if files %}{{ code_lines(files) }}{% else %}<p class="empty">Код не збережено.</p>{% endif %}
+</section>
+{% endblock %}

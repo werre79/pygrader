@@ -37,6 +37,7 @@ from pygrader.grader import (
 )
 from pygrader.libraries import LIBRARIES, read_lock
 from pygrader.models import GradingResult, SubmissionStatus, TaskSpec
+from pygrader.regrading import Regrader
 from pygrader.sandbox import (
     check_docker_health,
     cleanup_orphan_containers,
@@ -58,6 +59,7 @@ from pygrader.web.admin import (
     require_admin,
 )
 from pygrader.web.middleware import MAX_HTTP_BODY_BYTES, MaxBodySizeMiddleware
+from pygrader.web.works import build_works_router, outdated
 from pygrader.works import Works
 
 MAX_CODE_TEXT_BYTES = 512 * 1024
@@ -255,6 +257,9 @@ def create_app(
     close_data_dir(active_settings.data_dir)
     storage = SubmissionStorage(active_settings.db_path)
     works = Works(active_settings, storage)
+    regrader = Regrader(
+        active_settings, storage, works, lambda job: fastapi_app.state.executor.submit(job)
+    )
     # Teacher trial runs live in their own DB so they never show up in student history.
     trial_storage = SubmissionStorage(active_settings.data_dir / TRIALS_DB_NAME)
     templates = Jinja2Templates(directory=str(_TEMPLATES_DIR))
@@ -320,7 +325,17 @@ def create_app(
             "can_publish": _trial_passed(trial),
         }
 
-    fastapi_app.include_router(build_admin_router(templates, version_context=_trial_context))
+    def _version_context(request: Request, task_id: str, version: int) -> dict[str, object]:
+        """The trial and, on the page of the published version, how many works wait for its tests."""
+        published = TaskStore.from_settings(active_settings).read_meta(task_id).published_version
+        works_of_task = storage.all_submissions(task_id) if version == published else []
+        return {
+            **_trial_context(request, task_id, version),
+            "outdated": len(outdated(active_settings, works_of_task, published)),
+        }
+
+    fastapi_app.include_router(build_admin_router(templates, version_context=_version_context))
+    fastapi_app.include_router(build_works_router(templates, works, regrader))
 
     def _resolve_version_or_404(task_id: str, version: int) -> ResolvedTask:
         try:
@@ -601,6 +616,7 @@ def create_app(
             context={
                 "result": result,
                 "task": task,
+                "earlier": storage.earlier_results(sub_id),
                 "is_in_progress": result.status in ("PENDING", "RUNNING"),
                 "active_nav": "history",
             },

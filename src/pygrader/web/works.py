@@ -1,0 +1,449 @@
+"""Pages where the teacher reads, grades again and deletes the works of students.
+
+Students write the code, the names and the file names that these pages show. All of them go through
+:func:`visible`, and the headers forbid the browser to run anything or to keep a copy.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import re
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import date, datetime
+from typing import cast
+
+from fastapi import APIRouter, Depends, Request
+from fastapi.responses import HTMLResponse, RedirectResponse, Response
+from fastapi.templating import Jinja2Templates
+from markupsafe import Markup, escape
+from starlette.concurrency import run_in_threadpool
+
+from pygrader.config import Settings
+from pygrader.models import GradingResult
+from pygrader.regrading import Regrader, Run, Step
+from pygrader.storage import SubmissionStorage
+from pygrader.task_store import ResolvedTask
+from pygrader.tasks import InfraConfigError, TaskNotFoundError
+from pygrader.utils import SAFE_TASK_ID_RE
+from pygrader.web.admin import check_csrf, csrf_token, require_admin, store_for
+from pygrader.works import Deleted, Works, code_dir, person_key, read_code
+
+MAX_SHOWN_LINES = 5000
+MAX_SHOWN_CHARS = 300_000
+_HEADERS = {
+    "Content-Security-Policy": (
+        "default-src 'none'; style-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+    ),
+    "Cache-Control": "no-store",
+}
+_UNFINISHED = ("PENDING", "RUNNING")
+_BLANKS = "\u115f\u1160\u2800\u3164\uffa0"  # letters and signs that are drawn as nothing
+_LINE_END = re.compile(r"\r\n|\r|\n")
+
+
+# --- foreign text -----------------------------------------------------------------------------
+
+
+def visible(text: str) -> Markup:
+    """Text of a student for a page: escaped, and what cannot be seen stands as its code."""
+    if text.isprintable() and not any(blank in text for blank in _BLANKS):
+        return escape(text)
+    return Markup("").join(
+        char
+        if char == "\t" or (char.isprintable() and char not in _BLANKS)
+        else Markup("<mark>U+{:04X}</mark>").format(ord(char))
+        for char in text
+    )
+
+
+def plural(number: int, one: str, few: str, many: str) -> str:
+    """The number with the right form of the word: 1 робота, 2 роботи, 5 робіт, 21 робота."""
+    ones, tens = number % 10, number % 100
+    if ones == 1 and tens != 11:
+        word = one
+    elif ones in (2, 3, 4) and tens not in (12, 13, 14):
+        word = few
+    else:
+        word = many
+    return f"{number:,} {word}".replace(",", "\u00a0")
+
+
+def split_lines(text: str) -> list[str]:
+    """Lines as Python counts them: ``splitlines()`` would also cut at a form feed or at U+2028."""
+    lines = _LINE_END.split(text)
+    return lines if lines[-1] else lines[:-1]
+
+
+@dataclass(frozen=True, slots=True)
+class ShownFile:
+    """The beginning of a file, or a note that says why there are no lines."""
+
+    name: str
+    lines: list[str]
+    note: str | None = None
+
+
+def shown_files(files: Mapping[str, bytes]) -> tuple[list[ShownFile], int]:
+    """Files for a page, programs first, and how many lines did not fit."""
+    shown: list[ShownFile] = []
+    lines_left, chars_left, rest = MAX_SHOWN_LINES, MAX_SHOWN_CHARS, 0
+    for name in sorted(files, key=lambda name: (not name.endswith(".py"), name)):
+        data = files[name]
+        try:
+            text = data.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            text = "\0"
+        if "\0" in text:
+            size = plural(len(data), "байт", "байти", "байтів")
+            shown.append(ShownFile(name, [], f"двійковий файл, {size}"))
+            continue
+        lines = split_lines(text)
+        taken = 0
+        while taken < len(lines) and lines_left and len(lines[taken]) <= chars_left:
+            chars_left -= len(lines[taken])
+            lines_left -= 1
+            taken += 1
+        note = None
+        if taken < len(lines):
+            rest += len(lines) - taken
+            lines_left = 0  # nothing after the first gap: a reader would take it for the whole
+            note = f"далі ще {plural(len(lines) - taken, 'рядок', 'рядки', 'рядків')}"
+        elif not lines:
+            note = "порожній файл"
+        shown.append(ShownFile(name, lines[:taken], note))
+    return shown, rest
+
+
+# --- what the pages are about -----------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class TaskWorks:
+    """A task with its works; it may be hidden, broken or gone."""
+
+    task_id: str
+    title: str
+    state: str  # empty if there is nothing special about it
+    published: ResolvedTask | None  # ``None``: its works cannot be graded again
+    works: list[GradingResult]  # newest first
+
+    @property
+    def students(self) -> int:
+        return _students(self.works)
+
+    @property
+    def oldest(self) -> date | None:
+        return min(_days(self.works), default=None)
+
+
+@dataclass(frozen=True, slots=True)
+class Choice:
+    """The works that a deletion is about. The form carries the way they were chosen, not their ids."""
+
+    field: str
+    value: str
+    works: list[GradingResult]
+
+    @property
+    def seen(self) -> str:
+        """Another value if a work has come or gone while the teacher was reading the question."""
+        ids = sorted(work.submission_id for work in self.works)
+        return hashlib.sha256("\n".join(ids).encode()).hexdigest()
+
+    @property
+    def students(self) -> int:
+        return _students(self.works)
+
+    @property
+    def days(self) -> list[date]:
+        """The first and the last day of handing in; one if they are the same."""
+        days = _days(self.works)
+        return sorted({min(days), max(days)}) if days else []
+
+
+def _students(works: Iterable[GradingResult]) -> int:
+    return len({person_key(work.student_name, work.submission_id) for work in works})
+
+
+def _day(work: GradingResult) -> date | None:
+    """The local day of handing in, ``None`` if the report does not say it."""
+    try:
+        return datetime.fromisoformat(work.created_at).astimezone().date()
+    except (ValueError, OverflowError):
+        return None
+
+
+def _days(works: Iterable[GradingResult]) -> list[date]:
+    return [day for work in works if (day := _day(work)) is not None]
+
+
+def _gradable(settings: Settings, works: Iterable[GradingResult]) -> list[GradingResult]:
+    return [
+        work
+        for work in works
+        if work.status not in _UNFINISHED and code_dir(settings, work.submission_id).is_dir()
+    ]
+
+
+def outdated(
+    settings: Settings, works: Iterable[GradingResult], published: int | None
+) -> list[GradingResult]:
+    """Works graded by another version than the published one; built-in tasks have no versions.
+
+    Those without code do not count: they can never be graded again.
+    """
+    if published is None:
+        return []
+    return _gradable(settings, [work for work in works if work.task_version != published])
+
+
+def _choice(storage: SubmissionStorage, fields: Mapping[str, str]) -> Choice | None:
+    """``None`` if nothing is chosen: the login page, for example, loses what stood after "?"."""
+    if submission_id := fields.get("submission"):
+        work = storage.get_submission(submission_id)
+        return Choice("submission", submission_id, [work] if work else [])
+    if task_id := fields.get("task"):
+        return Choice("task", task_id, storage.all_submissions(task_id))
+    try:
+        before = date.fromisoformat(fields.get("before", ""))
+    except ValueError:
+        return None
+    works = [work for work in storage.all_submissions() if (day := _day(work)) and day < before]
+    return Choice("before", before.isoformat(), works)
+
+
+# --- the pages --------------------------------------------------------------------------------
+
+
+def _settings(request: Request) -> Settings:
+    return cast(Settings, request.app.state.settings)
+
+
+def _storage(request: Request) -> SubmissionStorage:
+    return cast(SubmissionStorage, request.app.state.storage)
+
+
+def _task(request: Request, task_id: str, works: list[GradingResult]) -> TaskWorks:
+    store = store_for(request)
+    try:
+        published = store.resolve_published(task_id, even_hidden=True)
+        hidden = published.source == "web" and store.read_meta(task_id).hidden
+        return TaskWorks(task_id, published.spec.title, "приховане" if hidden else "", published, works)
+    except TaskNotFoundError:
+        state = "вилучене"
+    except InfraConfigError:
+        state = "не завантажується"
+    title = next((work.task_title for work in works if work.task_title), task_id)
+    return TaskWorks(task_id, title, state, None, works)
+
+
+async def _form(request: Request) -> dict[str, str]:
+    """The text fields of a form with the right token."""
+    async with request.form() as form:
+        check_csrf(request, form)
+        return {name: value for name, value in form.multi_items() if isinstance(value, str)}
+
+
+def build_works_router(templates: Jinja2Templates, works: Works, regrader: Regrader) -> APIRouter:
+    """Every address of this router asks for the password of the teacher."""
+    router = APIRouter(dependencies=[Depends(require_admin)])
+    templates.env.filters.update(visible=visible, plural=plural)
+
+    def render(request: Request, name: str, status: int = 200, **context: object) -> HTMLResponse:
+        base = {"active_nav": "admin", "csrf_token": csrf_token(request)}
+        return templates.TemplateResponse(
+            request=request, name=name, context=base | context, status_code=status, headers=_HEADERS
+        )
+
+    def message(
+        request: Request, status: int, title: str, text: str, back: tuple[str, str]
+    ) -> HTMLResponse:
+        return render(request, "admin/message.html", status, title=title, text=text, back=back)
+
+    def no_such_work(request: Request) -> HTMLResponse:
+        return message(
+            request, 404, "Роботу не знайдено", "Можливо, її вже видалено.", ("/admin/works", "Роботи студентів")
+        )
+
+    # --- reading ---
+
+    @router.get("/admin/works", response_class=HTMLResponse)
+    def works_index(request: Request) -> HTMLResponse:
+        by_task: dict[str, list[GradingResult]] = {}
+        for work in _storage(request).all_submissions():
+            by_task.setdefault(work.task_id, []).append(work)
+        tasks = [_task(request, task_id, by_task[task_id]) for task_id in sorted(by_task)]
+        return render(request, "admin/works.html", tasks=tasks, run=regrader.run())
+
+    @router.get("/admin/works/{task_id}", response_class=HTMLResponse)
+    def task_works(request: Request, task_id: str) -> HTMLResponse:
+        found = _storage(request).all_submissions(task_id)
+        known = SAFE_TASK_ID_RE.fullmatch(task_id) is not None
+        task = _task(request, task_id, found) if known else None
+        if task is None or not (found or task.published):
+            return message(
+                request, 404, "Завдання не знайдено", "І робіт із нього немає.", ("/admin/works", "Роботи студентів")
+            )
+        settings = _settings(request)
+        version = task.published.version if task.published else None
+        return render(
+            request,
+            "admin/task_works.html",
+            task=task,
+            version=version,
+            with_code={w.submission_id for w in found if code_dir(settings, w.submission_id).is_dir()},
+            gradable=len(_gradable(settings, found)) if task.published else 0,
+            outdated=len(outdated(settings, found, version)),
+        )
+
+    @router.get("/admin/submissions/{submission_id}", response_class=HTMLResponse)
+    def one_work(request: Request, submission_id: str) -> HTMLResponse:
+        storage, settings = _storage(request), _settings(request)
+        work = storage.get_submission(submission_id)
+        if work is None:
+            return no_such_work(request)
+        files, rest = shown_files(read_code(settings, submission_id))
+        task = _task(request, work.task_id, [work])
+        return render(
+            request,
+            "admin/work.html",
+            work=work,
+            task=task,
+            earlier=storage.earlier_results(submission_id),
+            files=files,
+            rest=rest,
+            folder=code_dir(settings, submission_id),
+            in_progress=work.status in _UNFINISHED,
+        )
+
+    # --- grading again ---
+
+    def begin(request: Request, title: str, chosen: Sequence[GradingResult]) -> Response:
+        if not regrader.start(title, [work.submission_id for work in chosen]):
+            return message(
+                request,
+                409,
+                "Інша перевірка ще триває",
+                "Дочекайтеся, доки вона закінчиться, або зупиніть її.",
+                ("/admin/regrading", "До перевірки, яка триває"),
+            )
+        return RedirectResponse("/admin/regrading", status_code=303)
+
+    @router.post("/admin/works/{task_id}/regrade")
+    async def regrade_task(request: Request, task_id: str) -> Response:
+        scope = (await _form(request)).get("scope")
+
+        def start() -> Response:
+            settings = _settings(request)
+            task = _task(request, task_id, _storage(request).all_submissions(task_id))
+            if task.published is None or scope not in ("all", "older"):
+                return message(
+                    request,
+                    404,
+                    "Перевіряти нічим",
+                    "Завдання вилучено або воно не завантажується.",
+                    ("/admin/works", "Роботи студентів"),
+                )
+            chosen = (
+                _gradable(settings, task.works)
+                if scope == "all"
+                else outdated(settings, task.works, task.published.version)
+            )
+            if not chosen:  # another window was faster
+                return RedirectResponse(f"/admin/works/{task_id}", status_code=303)
+            return begin(request, task.title, chosen)
+
+        return await run_in_threadpool(start)
+
+    @router.post("/admin/submissions/{submission_id}/regrade")
+    async def regrade_one(request: Request, submission_id: str) -> Response:
+        await _form(request)
+
+        def start() -> Response:
+            work = _storage(request).get_submission(submission_id)
+            if work is None:
+                return no_such_work(request)
+            return begin(request, _task(request, work.task_id, [work]).title, [work])
+
+        return await run_in_threadpool(start)
+
+    @router.get("/admin/regrading", response_class=HTMLResponse)
+    def regrading(request: Request) -> HTMLResponse:
+        run = regrader.run()
+        return render(request, "admin/regrading.html", run=run, **_outcome(_storage(request), run))
+
+    @router.post("/admin/regrading/stop")
+    async def stop_regrading(request: Request) -> Response:
+        await _form(request)
+        regrader.stop()
+        return RedirectResponse("/admin/regrading", status_code=303)
+
+    # --- deletion ---
+
+    def question(request: Request, choice: Choice, *, changed: bool = False) -> HTMLResponse:
+        title = _task(request, choice.value, choice.works).title if choice.field == "task" else None
+        return render(
+            request, "admin/delete.html", 409 if changed else 200, choice=choice, task_title=title, changed=changed
+        )
+
+    @router.get("/admin/delete", response_class=HTMLResponse)
+    def ask_before_deleting(
+        request: Request, submission: str = "", task: str = "", before: str = ""
+    ) -> Response:
+        choice = _choice(_storage(request), {"submission": submission, "task": task, "before": before})
+        if choice is None:
+            return RedirectResponse("/admin/works", status_code=303)
+        if submission and not choice.works:
+            return no_such_work(request)
+        return question(request, choice)
+
+    @router.post("/admin/delete")
+    async def delete_works(request: Request) -> Response:
+        fields = await _form(request)
+
+        def delete() -> Response:
+            choice = _choice(_storage(request), fields)
+            if choice is None:
+                return RedirectResponse("/admin/works", status_code=303)
+            if choice.field == "submission" and not choice.works:
+                return no_such_work(request)
+            if fields.get("seen") != choice.seen:
+                return question(request, choice, changed=True)
+            deleted = works.delete(work.submission_id for work in choice.works)
+            return render(request, "admin/deleted.html", **_remains(_settings(request), choice, deleted))
+
+        return await run_in_threadpool(delete)
+
+    return router
+
+
+def _outcome(storage: SubmissionStorage, run: Run | None) -> dict[str, object]:
+    """What a run has done so far. Names are read anew: a deleted work has none."""
+    changed: list[tuple[GradingResult, Step]] = []
+    left: list[tuple[GradingResult, Step]] = []
+    same = deleted = 0
+    for step in run.steps if run else ():
+        work = storage.get_submission(step.submission_id)
+        if work is None:
+            deleted += 1
+        elif step.kind == "changed":
+            changed.append((work, step))
+        elif step.kind == "same":
+            same += 1
+        else:
+            left.append((work, step))
+    return {"changed": changed, "left": left, "same": same, "deleted": deleted}
+
+
+def _remains(settings: Settings, choice: Choice, deleted: Deleted) -> dict[str, object]:
+    """How many works are gone and which could not be removed."""
+    by_id = {work.submission_id: work for work in choice.works}
+    return {
+        "removed": len(deleted.removed),
+        "busy": [by_id[submission_id] for submission_id in deleted.busy],
+        "stuck": [
+            (by_id[submission_id], settings.runs_dir / submission_id) for submission_id in deleted.stuck
+        ],
+        "clean": deleted.clean,
+    }

@@ -5,7 +5,7 @@
   <h1>Завдання викладача</h1>
   {% include "admin/_logout.html" %}
 </div>
-<p><a class="btn btn-primary" href="/admin/tasks/new">Нова задача</a></p>
+<p class="trial-actions"><a class="btn btn-primary" href="/admin/tasks/new">Нова задача</a> <a class="btn" href="/admin/works">Роботи студентів</a></p>
 
 {% for error in errors %}
 <div class="notice notice-bad" role="alert"><strong>Завдання не завантажено:</strong> {{ error }}</div>

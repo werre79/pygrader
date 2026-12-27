@@ -71,6 +71,8 @@
 </section>
 {% endif %}
 
+{% if earlier %}{% include "_earlier.html" %}{% endif %}
+
 {% if result.static_analysis and result.static_analysis.syntax_error and not result.error_reason %}
 {% set se = result.static_analysis.syntax_error %}
 <section aria-labelledby="syntax-heading">

@@ -41,7 +41,7 @@ class Run:
     total: int
     steps: tuple[Step, ...]
     state: Literal["running", "done", "stopped"]
-    reason: str | None
+    reason: str | None  # why it stopped or, while it is still running, why it is about to
 
 
 class Regrader:
@@ -95,6 +95,7 @@ class Regrader:
                 return
             if self._grading:
                 self._stop_reason = STOPPED
+                self._run = replace(self._run, reason=STOPPED)
             else:
                 self._token = object()
                 self._end(STOPPED)

@@ -22,7 +22,7 @@ from pygrader.models import (
     TaskSpec,
     VisibleSuiteResult,
 )
-from pygrader.regrading import Regrader, Run, Step
+from pygrader.regrading import STOPPED, Regrader, Run, Step
 from pygrader.storage import SubmissionStorage
 from pygrader.task_store import TaskStore
 from pygrader.works import Works, code_dir, read_code
@@ -338,13 +338,14 @@ def test_one_run_at_a_time_and_stop(lab: Lab) -> None:
         asked.append(lab.regrader.start("Ще раз", works))
         if len(asked) == 2:
             lab.regrader.stop()
-            asked.append(lab.regrader.run().state)  # the work being graded is finished first
+            waiting = lab.regrader.run()  # the work being graded is finished first
+            asked.append((waiting.state, waiting.reason))
             asked.append(lab.regrader.start("Ще раз", works))
 
     lab.while_grading = second_and_stop
     run = lab.grade_again(*works)
-    assert asked == [False, False, "running", False]
-    assert (run.state, run.total, len(run.steps)) == ("stopped", 4, 2)
+    assert asked == [False, False, ("running", STOPPED), False]
+    assert (run.state, run.reason, run.total, len(run.steps)) == ("stopped", STOPPED, 4, 2)
     assert [lab.score(work) for work in works] == [80.0, 80.0, 60.0, 60.0]
 
     lab.while_grading = lambda: None

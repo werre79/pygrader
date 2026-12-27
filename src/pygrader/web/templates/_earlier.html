@@ -1,0 +1,21 @@
+{# Results of a submission that was graded again: the newest of the replaced ones first. #}
+{% import "_status.html" as st %}
+<section aria-labelledby="earlier-heading">
+  <h2 id="earlier-heading">Попередні перевірки</h2>
+  <p class="muted">Роботу перевірено знову, чинний лише останній результат.</p>
+  <div class="table-wrap" role="region" aria-label="Попередні перевірки" tabindex="0">
+    <table class="list">
+      <thead><tr><th scope="col">Перевірено</th><th scope="col" class="num">Бал</th><th scope="col">Тести</th><th scope="col">Результат</th></tr></thead>
+      <tbody>
+        {% for old in earlier %}
+        <tr>
+          <td class="nowrap">{{ (old.graded_at or old.created_at) | local_time }}</td>
+          <td class="num">{% if old.score is not none %}{{ "%.2f"|format(old.score) }}{% else %}—{% endif %}</td>
+          <td>{% if old.task_version %}v{{ old.task_version }}{% else %}—{% endif %}</td>
+          <td>{{ st.pill(old.status) }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
