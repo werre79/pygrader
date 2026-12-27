@@ -37,6 +37,7 @@ LEAST_SIZE = 100  # symbols in each of the two works
 LEAST_PEOPLE = 5  # with works of this size
 
 _PROGRAM = "<program of a student>"  # its file name for the parser
+_END = "end"  # of a block: a symbol of its own that the reader does not see
 _BUILTINS = frozenset(dir(builtins))
 
 
@@ -271,7 +272,7 @@ class _Reader:
         if not isinstance(node, _SILENT):
             parts.insert(0, (type(node).__name__, " ".join(names), line))
         if end is not None:
-            parts.append(("end", "", end))
+            parts.append((_END, "", end))
         return parts
 
 
@@ -506,6 +507,7 @@ class PairView:
     with_names: int  # the same when names, numbers and texts have to be equal too
     fragments: list[Fragment]
     marks: tuple[Marks, Marks]
+    complete: bool  # ``False``: some works were not read in time, so more people may have the same pieces
 
 
 type Reader = Callable[[str], Mapping[str, bytes]]  # the id of a work -> its files
@@ -606,7 +608,7 @@ class Comparison:
                 self._programs[entry.id] = str(error)
                 continue
             text = self._write(chain)
-            lines = array("I", [symbol.line if symbol else 0 for symbol in chain])
+            lines = array("I", [symbol.line if symbol and symbol.text != _END else 0 for symbol in chain])
             self._programs[entry.id] = _Program(text, _size(text), lines)
 
     def _count(self, entries: Iterable[Entry], deadline: float) -> None:
@@ -742,6 +744,7 @@ class Comparison:
                 _marks(chains[0], texts[0], [(start, length) for start, _, length in pieces]),
                 _marks(chains[1], texts[1], [(place, length) for _, place, length in pieces]),
             ),
+            complete=all(entry.id in self._programs for entry in entries),
         )
 
 
@@ -758,7 +761,9 @@ class _Row(NamedTuple):
 
 
 def _height(lines: Sequence[int]) -> int:
-    return max(lines) - min(lines) + 1 if lines else 0
+    """How many lines a piece takes; 0 stands for the end of a block."""
+    seen = [line for line in lines if line]
+    return max(seen) - min(seen) + 1 if seen else min(1, len(lines))
 
 
 def _groups(marked: Sequence[tuple[Entry, Entry]]) -> list[list[str]]:
@@ -775,9 +780,10 @@ def _groups(marked: Sequence[tuple[Entry, Entry]]) -> list[list[str]]:
     return [[work for person, work in works.items() if person in group] for group in groups]
 
 
-def _place(piece: Sequence[Symbol | None]) -> Place:
-    lines = [symbol.line for symbol in piece if symbol]
-    return Place(next(symbol.file for symbol in piece if symbol), min(lines), max(lines))
+def _place(piece: Sequence[Symbol]) -> Place:
+    """The lines of a piece; an end of a block would add the last line of the code before it."""
+    lines = [symbol.line for symbol in piece if symbol.text != _END] or [piece[0].line]
+    return Place(piece[0].file, min(lines), max(lines))
 
 
 def _marks(chain: Sequence[Symbol | None], text: str, pieces: Iterable[tuple[int, int]]) -> Marks:

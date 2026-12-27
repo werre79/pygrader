@@ -930,6 +930,35 @@ def test_thousands_of_equal_lines(line: str) -> None:
     assert time.monotonic() - started < 10  # about one second here
 
 
+def test_lines_of_a_piece_do_not_begin_in_the_code_before_it() -> None:
+    """The end of a block is a symbol as well, but the reader sees no line for it."""
+    same = "def best(marks):\n    found = sorted(marks)\n    return found[0] + found[-1]\n"
+    shelf = Shelf()
+    one = shelf.add("А", "def f(a):\n    if a:\n        return a.strip()\n\n\n" + same)
+    other = shelf.add("Б", "def f(a):\n    if a:\n        print(a, 5)\n\n" + same)
+    first = shelf.pair(one, other).fragments[0]
+    assert first.places == (("solution.py", 6, 8), ("solution.py", 5, 7))
+    assert shelf.board().pairs[0].lines == 3
+
+
+def test_piece_of_nothing_but_ends_has_a_line() -> None:
+    deep = "".join(f"{'    ' * level}if a{level}:\n" for level in range(9))
+    shelf = Shelf()
+    one = shelf.add("А", deep + "    " * 9 + "print(1)\n")
+    other = shelf.add("Б", "import os\n" + deep.replace("if", "while") + "    " * 9 + "f(os)\n")
+    view = shelf.pair(one, other)
+    assert [fragment.places for fragment in view.fragments] == [(("solution.py", 10, 10), ("solution.py", 11, 11))]
+    assert shelf.board().pairs[0].lines == 1
+
+
+def test_pair_says_whether_every_work_was_searched() -> None:
+    shelf = Shelf()
+    _class(shelf, 6)
+    works = [entry.id for entry in shelf.entries]
+    assert shelf.comparison.pair(*works[:2], shelf.entries, shelf.read, budget_s=-1).complete is False
+    assert shelf.comparison.pair(*works[:2], shelf.entries, shelf.read).complete is True
+
+
 def test_more_symbols_than_characters(monkeypatch: pytest.MonkeyPatch) -> None:
     """Works full of invented names may use up all characters; the page has to open."""
     monkeypatch.setattr(similarity, "_FIRST_LETTER", similarity._LAST_LETTER - 100)
