@@ -62,6 +62,21 @@ class Settings:
         return self.contracts_dir if self.contracts_dir is not None else self.data_dir / "contracts"
 
 
+def close_data_dir(data_dir: Path) -> None:
+    """Create the data folder and keep the other accounts of the computer out of it.
+
+    It holds the programs and names of students, their scores and the hidden tests.
+    """
+    data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        os.chmod(data_dir, 0o700)
+    except OSError as exc:
+        print(
+            f"Warning: other accounts of this computer may be able to read {data_dir}: {exc.strerror}",
+            file=sys.stderr,
+        )
+
+
 def default_base_dir(module_file: Path, *, cwd: Path) -> Path:
     """Project root for a source checkout, else ``cwd`` (non-editable installs).
 

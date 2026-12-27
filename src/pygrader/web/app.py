@@ -24,7 +24,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile as StarletteUploadFile
 from starlette.middleware.sessions import SessionMiddleware
 
-from pygrader.config import Settings, get_settings
+from pygrader.config import Settings, close_data_dir, get_settings
 from pygrader.grader import (
     MAX_STUDENT_NAME_LENGTH,
     MAX_SUBMISSION_BYTES,
@@ -238,7 +238,8 @@ def _enqueue_grading(
         )
     except Exception as exc:  # noqa: BLE001 — guarantee failed queue dispatch leaves no orphan PENDING row
         on_done()
-        cleanup_tree(submission_dir)
+        if trial:
+            cleanup_tree(submission_dir)
         return record_infra_error(pending, f"Failed to enqueue grading task: {exc}", settings, storage)
     future.add_done_callback(lambda _f: on_done())
     return None
@@ -250,6 +251,7 @@ def create_app(
 ) -> FastAPI:
     """Create the configured FastAPI application for PyGrader."""
     active_settings = settings if settings is not None else get_settings()
+    close_data_dir(active_settings.data_dir)
     storage = SubmissionStorage(active_settings.db_path)
     # Teacher trial runs live in their own DB so they never show up in student history.
     trial_storage = SubmissionStorage(active_settings.data_dir / TRIALS_DB_NAME)
@@ -265,11 +267,10 @@ def create_app(
     @asynccontextmanager
     async def lifespan(fastapi_app: FastAPI) -> AsyncIterator[None]:
         storage.init_db()
-        # Recovery also purges each orphaned row's staged submission/ dir; dirs of
-        # runs owned by another live process (a concurrent CLI check) stay intact.
+        # Runs owned by another live process (a concurrent CLI check) stay as they are.
         storage.recover_interrupted_runs(runs_dir=active_settings.runs_dir)
         trial_storage.init_db()
-        trial_storage.recover_interrupted_runs(runs_dir=active_settings.runs_dir)
+        trial_storage.recover_interrupted_runs(runs_dir=active_settings.runs_dir, trials=True)
         cleanup_orphan_containers(active_settings.docker_bin, owner="web")
         # Temp run dirs of processes killed mid-run.
         cleanup_orphan_run_dirs()

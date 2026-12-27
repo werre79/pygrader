@@ -265,7 +265,8 @@ def test_load_task_rejects_bad_entry_file_as_infra_config_error(tmp_path):
         load_task("bad_entry", tasks_dir)
 
 
-def test_recover_interrupted_runs_cleans_chmod000_submission_dir(tmp_path):
+@pytest.mark.parametrize("trials", [True, False])
+def test_recover_interrupted_runs_removes_only_the_code_of_trials(tmp_path, trials):
     import os
 
     storage = SubmissionStorage(tmp_path / "pygrader.db")
@@ -280,9 +281,13 @@ def test_recover_interrupted_runs_cleans_chmod000_submission_dir(tmp_path):
     (locked / "secret.py").write_text("x = 1\n", encoding="utf-8")
     os.chmod(locked, 0o000)
 
-    recovered = storage.recover_interrupted_runs(runs_dir=runs_dir)
+    recovered = storage.recover_interrupted_runs(runs_dir=runs_dir, trials=trials)
     assert recovered == 1
-    assert not sub_dir.exists()
+    assert sub_dir.exists() is not trials
+    assert (runs_dir / sub_id / "results.json").is_file()
+    if not trials:
+        os.chmod(locked, 0o700)
+        assert (locked / "secret.py").is_file()
 
 
 def test_list_submissions_clamps_extreme_offset_and_limit(tmp_path):
@@ -365,7 +370,7 @@ def test_recover_skips_unfinished_rows_owned_by_another_live_process(tmp_path):
     for sid in ("s-dead", "s-legacy"):
         row = storage.get_submission(sid)
         assert row is not None and row.status == "INFRA_ERROR"
-        assert not (runs_dir / sid / "submission").exists()
+        assert (runs_dir / sid / "submission").is_dir()
 
 
 def test_init_db_adds_owner_pid_column_to_legacy_database(tmp_path):

@@ -200,6 +200,7 @@ class GradingResult(BaseModel):
     student_name: str
     filename: str
     created_at: str
+    graded_at: str | None = None  # when the check ended, in UTC; reports before stage 3 do not say
     duration_ms: int
     status: SubmissionStatus
     error_reason: str | None = None

@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 
 from pygrader import grader
-from pygrader.config import Settings, get_settings
+from pygrader.config import Settings, close_data_dir, get_settings
 from pygrader.libraries import LOCK_LABEL, read_lock
 from pygrader.models import GradingResult
 from pygrader.storage import SubmissionStorage
@@ -285,6 +285,7 @@ def _cmd_check(args: argparse.Namespace, settings: Settings) -> int:
         return 2
 
     submission_input, pre_err = _load_checked_submission(file_path, args.student)
+    close_data_dir(settings.data_dir)
     if pre_err is not None or submission_input is None:
         storage = SubmissionStorage(settings.db_path)
         storage.init_db()

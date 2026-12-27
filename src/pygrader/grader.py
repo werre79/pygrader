@@ -185,19 +185,33 @@ def _persist_terminal_result(
     *,
     update_existing: bool,
 ) -> GradingResult:
-    ai_feedback = explainer.explain(result)
-    if ai_feedback is not None:
-        result = result.model_copy(update={"ai_feedback": ai_feedback})
-    if update_existing:
-        try:
-            storage.update_result(result)
-        except SubmissionNotFoundError:
-            # The row vanished mid-run (e.g. manual DB cleanup): keep the verdict, not lose it.
-            storage.save_result(result)
-    else:
-        storage.save_result(result)
-    write_results_json(settings.runs_dir / result.submission_id, result)
+    """Write the outcome to ``results.json`` and to the database, in this order.
+
+    Once the row says that the work is finished, the teacher may delete it at any moment: a file
+    written after that would bring a part of it back.
+    """
+    result = result.model_copy(update={"ai_feedback": explainer.explain(result), "graded_at": _now_iso()})
+    run_dir = settings.runs_dir / result.submission_id
+    try:
+        write_results_json(run_dir, result)
+    finally:  # no row may stay RUNNING because of the file
+        if update_existing:
+            try:
+                storage.update_result(result)
+            except SubmissionNotFoundError:
+                cleanup_tree(run_dir)  # deleted meanwhile, and it stays deleted
+        else:
+            _save_new_row(result, settings, storage)
     return result
+
+
+def _save_new_row(result: GradingResult, settings: Settings, storage: SubmissionStorage) -> None:
+    """Insert the row; without it nobody could find the folder again, so then the folder goes too."""
+    try:
+        storage.save_result(result)
+    except BaseException:
+        cleanup_tree(settings.runs_dir / result.submission_id)
+        raise
 
 
 def record_invalid_submission(
@@ -331,7 +345,7 @@ def prepare_submission(
     pending = _new_result(
         task, submission_id, clean_student, ingested.filename, "PENDING", task_version=task_version
     )
-    storage.save_result(pending)
+    _save_new_row(pending, settings, storage)
     return pending, ingested.submission_dir
 
 
@@ -492,12 +506,13 @@ def execute_grading(
 
     ``tests_root`` holds ``tests_visible/``, ``tests_hidden/`` and ``reference/``; it is fixed at
     submit time so queued jobs never see a task edited after submission. ``trial`` marks the
-    teacher's check of the reference itself: if it fails, the report shows on which tests.
+    teacher's check of the reference itself: if it fails, the report shows on which tests, and
+    its copy is removed afterwards. The code of a submission stays. Without a row the submission
+    was deleted: nothing is graded and nothing comes back.
     """
     elapsed_ms = start_stopwatch()
 
     existing = storage.get_submission(submission_id)
-    row_existed = existing is not None
     active_explainer = explainer if explainer is not None else NoOpExplainer()
     running = _new_result(
         task,
@@ -508,11 +523,13 @@ def execute_grading(
         created_at=existing.created_at if existing is not None else None,
         task_version=existing.task_version if existing is not None else None,
     )
-    if row_existed:
+    try:
         storage.update_result(running)
-    else:
-        storage.save_result(running)
-        row_existed = True
+    except SubmissionNotFoundError:
+        cleanup_tree(settings.runs_dir / submission_id)
+        return _derive_result(
+            running, "INFRA_ERROR", duration_ms=elapsed_ms(), error_reason="The submission was deleted"
+        )
 
     try:
         final_result = _run_phases(
@@ -550,14 +567,15 @@ def execute_grading(
             ),
         )
     finally:
-        cleanup_tree(submission_dir)
+        if trial:
+            cleanup_tree(submission_dir)
 
     return _persist_terminal_result(
         final_result,
         settings,
         storage,
         active_explainer,
-        update_existing=row_existed,
+        update_existing=True,
     )
 
 

@@ -578,7 +578,7 @@ def test_lifespan_leaves_live_cli_run_untouched(
         cli_process.wait()
 
 
-def test_lifespan_and_enqueue_failure_clean_staged_submission_dirs_and_write_results(
+def test_lifespan_and_enqueue_failure_keep_the_code_and_write_results(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -604,11 +604,11 @@ def test_lifespan_and_enqueue_failure_clean_staged_submission_dirs_and_write_res
 
     app = create_app(settings=settings, executor=_FailingExecutor())
     with TestClient(app) as client:
-        # 1) Lifespan recovery must purge stuck submission/ dir and write results.json
-        assert not stuck_sub_dir.exists()
+        # 1) Lifespan recovery must keep the code of the stuck submission and write results.json
+        assert (stuck_sub_dir / "solution.py").is_file()
         assert (settings.runs_dir / stuck_id / "results.json").is_file()
 
-        # 2) Failed executor submit must transition to INFRA_ERROR, purge submission/, write results.json
+        # 2) Failed executor submit must transition to INFRA_ERROR, keep the code, write results.json
         resp = client.post(
             "/tasks/task_01_grade_stats/submit",
             data={"student_name": "FailedQueue", "code_text": "x = 1\n"},
@@ -618,7 +618,7 @@ def test_lifespan_and_enqueue_failure_clean_staged_submission_dirs_and_write_res
         sub_id = resp.headers["location"].rsplit("/", 1)[-1]
         saved = storage.get_submission(sub_id)
         assert saved is not None and saved.status == "INFRA_ERROR"
-        assert not (settings.runs_dir / sub_id / "submission").exists()
+        assert (settings.runs_dir / sub_id / "submission" / "solution.py").is_file()
         assert (settings.runs_dir / sub_id / "results.json").is_file()
 
         # 3) API submit must NOT return stale 202 PENDING on enqueue failure

@@ -528,7 +528,7 @@ def test_execute_grading_recovers_unexpected_exception_to_infra_error(
     assert result.status == "INFRA_ERROR"
     assert result.score is None
     assert "unexpected boom" in (result.error_reason or "")
-    assert not submission_dir.exists()
+    assert (submission_dir / "solution.py").is_file()  # the teacher can have the work graded again
 
     stored = storage.get_submission(pending.submission_id)
     assert stored is not None
@@ -559,7 +559,7 @@ def test_results_json_matches_sqlite_and_sanitizes_hidden_errors(
 
     results_path = settings.runs_dir / res.submission_id / "results.json"
     assert results_path.is_file()
-    assert not (settings.runs_dir / res.submission_id / "submission").exists()
+    assert (settings.runs_dir / res.submission_id / "submission" / "solution.py").is_file()
 
     stored = storage.get_submission(res.submission_id)
     assert stored is not None
@@ -878,7 +878,7 @@ def test_cli_missing_submission_file_exits_2_without_recording(
     assert not (tmp_path / "data" / "pygrader.db").exists()
 
 
-def test_terminal_result_is_reinserted_when_row_vanished_mid_run(tmp_path: Path) -> None:
+def test_terminal_result_of_a_deleted_row_goes_nowhere(tmp_path: Path) -> None:
     import sqlite3
 
     from pygrader import grader
@@ -899,11 +899,9 @@ def test_terminal_result_is_reinserted_when_row_vanished_mid_run(tmp_path: Path)
 
     failed = grader.record_infra_error(pending, "queue down", settings, storage)
 
-    stored = storage.get_submission(pending.submission_id)
-    assert stored is not None and stored.status == "INFRA_ERROR"
-    assert stored.created_at == pending.created_at
     assert failed.status == "INFRA_ERROR"
-    assert (settings.runs_dir / pending.submission_id / "results.json").is_file()
+    assert storage.get_submission(pending.submission_id) is None
+    assert not (settings.runs_dir / pending.submission_id).exists()
 
 
 def test_cli_serve_workers_flag_reaches_web_settings(monkeypatch: pytest.MonkeyPatch) -> None:

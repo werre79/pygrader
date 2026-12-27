@@ -34,7 +34,10 @@ class SubmissionNotFoundError(LookupError):
     """Raised when updating a submission row that does not exist."""
 
 
-INTERRUPTED_REASON = "Перевірку перервано через перезапуск сервера — надішліть повторно"
+INTERRUPTED_REASON = (
+    "Перевірку перервано через перезапуск сервера. Код збережено, викладач може перевірити роботу знову"
+)
+INTERRUPTED_TRIAL_REASON = "Перевірку перервано через перезапуск сервера. Запустіть її ще раз"
 
 
 def _owner_is_gone(owner_pid: int | None) -> bool:
@@ -169,11 +172,11 @@ class SubmissionStorage:
             rows = conn.execute(query, params).fetchall()
         return [GradingResult.model_validate_json(row["report_json"]) for row in rows]
 
-    def recover_interrupted_runs(self, runs_dir: Path | None = None) -> int:
+    def recover_interrupted_runs(self, runs_dir: Path | None = None, *, trials: bool = False) -> int:
         """Transition orphaned ``PENDING``/``RUNNING`` rows to ``INFRA_ERROR`` after restart.
 
-        Rows still owned by another live process (e.g. a concurrent ``pygrader check``)
-        are left alone, together with their staged ``submission/`` directory.
+        Rows still owned by another live process (e.g. a concurrent ``pygrader check``) are left
+        alone. The code of a submission stays; ``trials`` marks runs of the reference, whose copy goes.
         """
         recovered_records: list[GradingResult] = []
         with contextlib.closing(self._connect()) as conn, conn:
@@ -190,7 +193,7 @@ class SubmissionStorage:
                         "status": "INFRA_ERROR",
                         "score": None,
                         "breakdown": None,
-                        "error_reason": INTERRUPTED_REASON,
+                        "error_reason": INTERRUPTED_TRIAL_REASON if trials else INTERRUPTED_REASON,
                     }
                 )
                 conn.execute(
@@ -210,7 +213,6 @@ class SubmissionStorage:
                 (run_dir / "results.json").write_text(
                     rec.model_dump_json(indent=2), encoding="utf-8"
                 )
-                sub_dir = run_dir / "submission"
-                if sub_dir.exists():
-                    cleanup_tree(sub_dir)
+                if trials:
+                    cleanup_tree(run_dir / "submission")
         return len(recovered_records)
