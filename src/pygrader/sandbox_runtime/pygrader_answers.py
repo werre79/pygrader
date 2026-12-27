@@ -21,6 +21,7 @@ from hashlib import blake2b
 from typing import Any
 
 import numpy as np
+import pygrader_libraries as libraries
 import pytest
 from pygrader_proxies import Missing, Remote, key_text
 
@@ -163,7 +164,8 @@ def _stretches(one: str, other: str) -> bool:
 
 
 def _pandas() -> Any:
-    return sys.modules.get("pandas")
+    """The library, and not a file ``pandas.py`` beside the tests."""
+    return sys.modules["pandas"] if libraries.is_shared("pandas") else None
 
 
 def _truth(array: Any) -> bool:

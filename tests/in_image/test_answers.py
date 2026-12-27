@@ -15,7 +15,7 @@ import numpy as np
 import pygrader_answers as answers
 import pygrader_proxies as proxies
 import pytest
-from local_pair import grade_local, passed
+from local_pair import grade_local, passed, run_local, write_files
 
 NUMPY = ("numpy",)
 pytestmark = pytest.mark.filterwarnings("ignore")  # numpy warns about some of these values
@@ -488,3 +488,12 @@ def test_refused_answer_is_not_kept() -> None:
         assert alive() is None
     finally:
         gc.enable()
+
+
+def test_a_helper_called_like_a_library(tmp_path: Path) -> None:
+    """The tests may have a file ``pandas.py`` of their own where the task does not allow pandas."""
+    program = write_files(tmp_path / "s", "import numpy as np\ndef f(): return np.arange(3)\n")
+    suite = "import pandas\nfrom solution import f\ndef test_a(): assert f().tolist() == pandas.EXPECTED\n"
+    tests = write_files(tmp_path / "t", {"test_t.py": suite, "pandas.py": "EXPECTED = [0, 1, 2]\n"})
+    report = run_local(program, tests, libraries=("numpy",), budget_s=4)
+    assert (report["state"], passed(report)) == ("ok", {"test_a"})
