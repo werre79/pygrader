@@ -58,6 +58,7 @@ from pygrader.web.admin import (
     require_admin,
 )
 from pygrader.web.middleware import MAX_HTTP_BODY_BYTES, MaxBodySizeMiddleware
+from pygrader.works import Works
 
 MAX_CODE_TEXT_BYTES = 512 * 1024
 TRIALS_DB_NAME = "trials.db"
@@ -253,6 +254,7 @@ def create_app(
     active_settings = settings if settings is not None else get_settings()
     close_data_dir(active_settings.data_dir)
     storage = SubmissionStorage(active_settings.db_path)
+    works = Works(active_settings, storage)
     # Teacher trial runs live in their own DB so they never show up in student history.
     trial_storage = SubmissionStorage(active_settings.data_dir / TRIALS_DB_NAME)
     templates = Jinja2Templates(directory=str(_TEMPLATES_DIR))
@@ -269,6 +271,7 @@ def create_app(
         storage.init_db()
         # Runs owned by another live process (a concurrent CLI check) stay as they are.
         storage.recover_interrupted_runs(runs_dir=active_settings.runs_dir)
+        works.finish_deleting()
         trial_storage.init_db()
         trial_storage.recover_interrupted_runs(runs_dir=active_settings.runs_dir, trials=True)
         cleanup_orphan_containers(active_settings.docker_bin, owner="web")

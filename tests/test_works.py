@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import io
 import json
 import os
@@ -28,7 +29,7 @@ from pygrader.models import GradingResult, HiddenSuiteResult, VisibleSuiteResult
 from pygrader.storage import SubmissionStorage
 from pygrader.task_store import TaskStore
 from pygrader.web.app import TRIALS_DB_NAME, create_app
-from pygrader.works import code_dir, read_code
+from pygrader.works import Deleted, Works, code_dir, read_code
 
 TASK = "task_01_grade_stats"
 PACKAGE_TASK = "task_02_mini_package"
@@ -310,6 +311,153 @@ def test_report_of_an_older_version_has_no_graded_at() -> None:
         "status": "PASSED",
     }
     assert GradingResult.model_validate(report).graded_at is None
+
+
+# --- deletion ---------------------------------------------------------------------------------
+
+NAME = "Юрій Незабудько"
+SECRET_CODE = "def dovgenko_unique_name():\n    return 1\n"
+
+
+def _finished(site: SimpleNamespace, name: str = NAME, code: str = SECRET_CODE) -> str:
+    """A graded work that was graded again: its first report was longer than the current one."""
+    payload = {"student_name": name, "code_text": code}
+    submission_id = site.client.post(f"/api/v1/tasks/{TASK}/submissions", json=payload).json()["submission_id"]
+    site.executor.run_all()
+    current = site.storage.get_submission(submission_id)
+    site.storage.update_result(current.model_copy(update={"error_reason": f"{name} {code} " * 200}))
+    assert site.storage.replace_result(current)
+    return submission_id
+
+
+def _traces(site: SimpleNamespace, *texts: str) -> list[str]:
+    """Files of ``data/`` where one of the texts still is, also written the way JSON may write it."""
+    wanted = [form.encode() for text in texts for form in (text, json.dumps(text)[1:-1])]
+    files = [path for path in site.settings.data_dir.rglob("*") if path.is_file()]
+    assert files
+    return [path.name for path in files if any(text in path.read_bytes() for text in wanted)]
+
+
+def test_delete_leaves_no_trace(site: SimpleNamespace) -> None:
+    other = _finished(site, "Марко Лис", CODE)
+    before = (site.storage.get_submission(other), site.storage.earlier_results(other))
+    submission_id = _finished(site)
+    assert _traces(site, NAME) and _traces(site, "dovgenko_unique_name")
+
+    works = Works(site.settings, site.storage)
+    assert works.delete([submission_id]) == Deleted(removed=[submission_id], busy=[], stuck=[], clean=True)
+    assert _traces(site, NAME, "Незабудько", "dovgenko_unique_name", submission_id) == []
+    assert (site.storage.get_submission(other), site.storage.earlier_results(other)) == before
+    assert read_code(site.settings, other) == {"solution.py": CODE.encode()}
+    assert works.delete([submission_id, "no-such-id"]) == Deleted(removed=[], busy=[], stuck=[], clean=True)
+
+
+@pytest.mark.parametrize("data", [CODE.encode(), b""], ids=["graded", "refused"])
+def test_work_deleted_the_moment_it_is_finished(
+    site: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, data: bytes
+) -> None:
+    """Nothing is written for a work once its row says that it is finished."""
+    works = Works(site.settings, site.storage)
+
+    def then_deleted(write: Callable[..., None]) -> Callable[..., None]:
+        def run(storage: SubmissionStorage, result: GradingResult) -> None:
+            write(storage, result)
+            works.delete([result.submission_id])
+
+        return run
+
+    for method in ("save_result", "update_result"):
+        monkeypatch.setattr(SubmissionStorage, method, then_deleted(getattr(SubmissionStorage, method)))
+    form = {"student_name": NAME}
+    site.client.post(f"/tasks/{TASK}/submit", data=form, files={"file": ("a.py", data)}, follow_redirects=False)
+    site.executor.run_all()
+    assert site.storage.all_submissions() == []
+    assert list(site.settings.runs_dir.iterdir()) == []
+
+
+@pytest.mark.parametrize("use", ["PENDING", "RUNNING", "hold"])
+def test_work_in_use_is_not_deleted(site: SimpleNamespace, use: str) -> None:
+    submission_id, free = _finished(site), _finished(site, "Марко Лис")
+    works = Works(site.settings, site.storage)
+    work = site.storage.get_submission(submission_id)
+    if use != "hold":
+        work = work.model_copy(update={"status": use})
+        site.storage.update_result(work)
+    with works.hold(submission_id) if use == "hold" else contextlib.nullcontext():
+        deleted = works.delete([submission_id, free])
+        assert (deleted.removed, deleted.busy, deleted.stuck) == ([free], [submission_id], [])
+        assert site.storage.get_submission(submission_id) == work
+        assert read_code(site.settings, submission_id) == {"solution.py": SECRET_CODE.encode()}
+    if use == "hold":
+        assert works.delete([submission_id]).removed == [submission_id]
+
+
+def test_folder_that_cannot_be_removed(site: SimpleNamespace) -> None:
+    submission_id = _finished(site)
+    works = Works(site.settings, site.storage)
+    site.settings.runs_dir.chmod(0o500)
+    try:
+        deleted = works.delete([submission_id])
+    finally:
+        site.settings.runs_dir.chmod(0o700)
+    assert (deleted.removed, deleted.busy, deleted.stuck) == ([], [], [submission_id])
+    assert site.storage.get_submission(submission_id).student_name == NAME
+    assert works.delete([submission_id]).removed == [submission_id]
+    assert _traces(site, NAME, "dovgenko_unique_name") == []
+
+
+def test_locked_database_stops_the_deletion(site: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every row would wait for the lock, and every folder would go while its row stays."""
+    first, second = _finished(site), _finished(site)
+    works = Works(site.settings, site.storage)
+
+    def locked(_id: str) -> bool:
+        raise sqlite3.OperationalError("database is locked")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(site.storage, "delete_submission", locked)
+        deleted = works.delete([first, second])
+    assert (deleted.removed, deleted.busy, deleted.stuck) == ([], [], [first, second])
+    assert read_code(site.settings, second) == {"solution.py": SECRET_CODE.encode()}
+    assert works.delete([first, second]).removed == [first, second]
+
+
+@pytest.mark.parametrize("other", ["reads", "writes"])
+def test_busy_database_is_cleaned_at_the_next_start(
+    site: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, other: str
+) -> None:
+    submission_id = _finished(site)
+    works = Works(site.settings, site.storage)
+    connection = sqlite3.connect(site.settings.db_path, isolation_level=None)
+    with contextlib.closing(connection), monkeypatch.context() as patch:
+        if other == "reads":
+            connection.execute("BEGIN")
+            connection.execute("SELECT * FROM submissions").fetchall()
+        else:  # it starts to write after the rows are deleted and before the file is cleaned
+            compact = SubmissionStorage.compact
+
+            def meanwhile(storage: SubmissionStorage) -> bool:
+                connection.execute("BEGIN IMMEDIATE")
+                return compact(storage)
+
+            patch.setattr(SubmissionStorage, "compact", meanwhile)
+        deleted = works.delete([submission_id])
+        assert (deleted.removed, deleted.clean) == ([submission_id], False)
+        assert _traces(site, NAME)
+        connection.execute("ROLLBACK")
+    assert bool(_traces(site, NAME)) == (other == "writes")  # the last reader empties the journal
+    with TestClient(create_app(settings=site.settings, executor=_Never())):
+        assert _traces(site, NAME, "dovgenko_unique_name") == []
+    monkeypatch.setattr(SubmissionStorage, "compact", lambda _storage: pytest.fail("it was clean already"))
+    assert works.finish_deleting() is True
+
+
+def test_nothing_is_cleaned_without_a_deletion(site: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
+    def unexpected(_storage: SubmissionStorage) -> bool:
+        raise AssertionError("the database was not to be rewritten")
+
+    monkeypatch.setattr(SubmissionStorage, "compact", unexpected)
+    assert Works(site.settings, site.storage).finish_deleting() is True
 
 
 # --- the folder is closed ---------------------------------------------------------------------

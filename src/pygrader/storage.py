@@ -28,7 +28,19 @@ CREATE INDEX IF NOT EXISTS idx_submissions_task_status_created
     ON submissions (task_id, status, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_submissions_status_created
     ON submissions (status, created_at DESC);
+CREATE TABLE IF NOT EXISTS earlier_results (
+    id INTEGER PRIMARY KEY,
+    submission_id TEXT NOT NULL,
+    report_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_earlier_results_submission
+    ON earlier_results (submission_id);
 """
+
+# julianday() compares instants, so legacy local-offset rows sort correctly with UTC ones.
+_NEWEST_FIRST = "ORDER BY julianday(created_at) DESC, rowid DESC"
+COMPACT_WAIT_MS = 2000
+
 
 class SubmissionNotFoundError(LookupError):
     """Raised when updating a submission row that does not exist."""
@@ -107,30 +119,69 @@ class SubmissionStorage:
 
     def update_result(self, result: GradingResult) -> None:
         """Update an existing submission row; raise ``SubmissionNotFoundError`` if it is gone."""
-        report_json = result.model_dump_json()
+        with contextlib.closing(self._connect()) as conn, conn:
+            if not self._update(conn, result):
+                raise SubmissionNotFoundError(f"Submission {result.submission_id} not found")
+
+    def replace_result(self, result: GradingResult) -> bool:
+        """Make ``result`` the valid one and keep the report that was valid; ``False`` if the row is gone."""
+        with contextlib.closing(self._connect()) as conn, conn:
+            conn.execute(
+                "INSERT INTO earlier_results (submission_id, report_json) "
+                "SELECT id, report_json FROM submissions WHERE id = ?",
+                (result.submission_id,),
+            )
+            return self._update(conn, result)
+
+    @staticmethod
+    def _update(conn: sqlite3.Connection, result: GradingResult) -> bool:
+        cursor = conn.execute(
+            """
+            UPDATE submissions
+            SET task_id = ?, student_name = ?, filename = ?, status = ?,
+                score = ?, max_score = ?, duration_ms = ?, created_at = ?, report_json = ?
+            WHERE id = ?
+            """,
+            (
+                result.task_id,
+                result.student_name,
+                result.filename,
+                result.status,
+                result.score,
+                result.max_score,
+                result.duration_ms,
+                result.created_at,
+                result.model_dump_json(),
+                result.submission_id,
+            ),
+        )
+        return cursor.rowcount > 0
+
+    def delete_submission(self, submission_id: str) -> bool:
+        """Delete a finished row with its earlier results; ``False`` if it is gone or being graded.
+
+        The text stays in the free pages of the file until :meth:`compact`.
+        """
         with contextlib.closing(self._connect()) as conn, conn:
             cursor = conn.execute(
-                """
-                UPDATE submissions
-                SET task_id = ?, student_name = ?, filename = ?, status = ?,
-                    score = ?, max_score = ?, duration_ms = ?, created_at = ?, report_json = ?
-                WHERE id = ?
-                """,
-                (
-                    result.task_id,
-                    result.student_name,
-                    result.filename,
-                    result.status,
-                    result.score,
-                    result.max_score,
-                    result.duration_ms,
-                    result.created_at,
-                    report_json,
-                    result.submission_id,
-                ),
+                "DELETE FROM submissions WHERE id = ? AND status NOT IN ('PENDING', 'RUNNING')",
+                (submission_id,),
             )
             if cursor.rowcount == 0:
-                raise SubmissionNotFoundError(f"Submission {result.submission_id} not found")
+                return False
+            conn.execute("DELETE FROM earlier_results WHERE submission_id = ?", (submission_id,))
+        return True
+
+    def compact(self) -> bool:
+        """Write the database anew, without what was deleted; ``False`` if others are using it."""
+        with contextlib.closing(self._connect()) as conn:
+            conn.execute(f"PRAGMA busy_timeout={COMPACT_WAIT_MS};")
+            try:
+                conn.execute("VACUUM;")
+                # The old pages stay in both files until the journal is copied and cut to nothing.
+                return conn.execute("PRAGMA wal_checkpoint(TRUNCATE);").fetchone()[0] == 0
+            except sqlite3.OperationalError:
+                return False
 
     def get_submission(self, submission_id: str) -> GradingResult | None:
         """Fetch a single grading report by submission UUID, or ``None`` if absent."""
@@ -163,13 +214,21 @@ class SubmissionStorage:
         safe_limit = min(max(1, limit), 1000)
         safe_offset = min(max(0, offset), 1 << 62)
         params.extend([safe_limit, safe_offset])
-        query = (
-            f"SELECT report_json FROM submissions {where_sql} "
-            # julianday() compares instants, so legacy local-offset rows sort correctly with UTC ones.
-            "ORDER BY julianday(created_at) DESC, rowid DESC LIMIT ? OFFSET ?"
-        )
+        return self._reports(f"submissions {where_sql} {_NEWEST_FIRST} LIMIT ? OFFSET ?", params)
+
+    def all_submissions(self, task_id: str | None = None) -> list[GradingResult]:
+        """Every submission, or every one of a task, newest first."""
+        if task_id is None:
+            return self._reports(f"submissions {_NEWEST_FIRST}", [])
+        return self._reports(f"submissions WHERE task_id = ? {_NEWEST_FIRST}", [task_id])
+
+    def earlier_results(self, submission_id: str) -> list[GradingResult]:
+        """Reports that later ones have replaced, newest first."""
+        return self._reports("earlier_results WHERE submission_id = ? ORDER BY id DESC", [submission_id])
+
+    def _reports(self, source: str, params: list[object]) -> list[GradingResult]:
         with contextlib.closing(self._connect()) as conn, conn:
-            rows = conn.execute(query, params).fetchall()
+            rows = conn.execute(f"SELECT report_json FROM {source}", params).fetchall()
         return [GradingResult.model_validate_json(row["report_json"]) for row in rows]
 
     def recover_interrupted_runs(self, runs_dir: Path | None = None, *, trials: bool = False) -> int:

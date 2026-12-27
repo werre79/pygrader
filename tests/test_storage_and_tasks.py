@@ -1,4 +1,6 @@
+import contextlib
 import sqlite3
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -397,6 +399,109 @@ def test_init_db_adds_owner_pid_column_to_legacy_database(tmp_path):
     assert storage.recover_interrupted_runs() == 1
     row = storage.get_submission("s-old")
     assert row is not None and row.status == "INFRA_ERROR"
+
+
+def test_replaced_result_keeps_the_old_one(tmp_path):
+    storage = SubmissionStorage(tmp_path / "pygrader.db")
+    storage.init_db()
+    first = _make_result("s-1", status="PARTIAL", score=60.0)
+    storage.save_result(first)
+    storage.save_result(_make_result("s-2", status="PARTIAL", score=10.0))
+    for score in (80.0, 75.0):
+        assert storage.replace_result(_make_result("s-1", status="PARTIAL", score=score)) is True
+
+    current = storage.get_submission("s-1")
+    assert (current.score, current.created_at) == (75.0, first.created_at)
+    assert [result.score for result in storage.earlier_results("s-1")] == [80.0, 60.0]
+    assert storage.earlier_results("s-1")[-1] == first
+    assert storage.earlier_results("s-2") == []
+    assert sorted(result.score for result in storage.all_submissions()) == [10.0, 75.0]
+    assert [result.score for result in storage.list_submissions(status="PARTIAL", limit=5)].count(75.0) == 1
+
+
+def test_replace_after_delete_changes_nothing(tmp_path):
+    storage = SubmissionStorage(tmp_path / "pygrader.db")
+    storage.init_db()
+    storage.save_result(_make_result("s-1", status="PASSED", score=100.0))
+    storage.replace_result(_make_result("s-1", status="FAILED", score=0.0))
+    assert storage.delete_submission("s-1") is True
+    assert storage.delete_submission("s-1") is False
+    assert storage.replace_result(_make_result("s-1", status="PASSED", score=100.0)) is False
+    assert storage.get_submission("s-1") is None
+    assert storage.earlier_results("s-1") == []
+
+
+@pytest.mark.parametrize("status", ["PENDING", "RUNNING"])
+def test_row_being_graded_is_not_deleted(tmp_path, status):
+    storage = SubmissionStorage(tmp_path / "pygrader.db")
+    storage.init_db()
+    storage.save_result(_make_result("s-1", status=status))
+    assert storage.delete_submission("s-1") is False
+    assert storage.get_submission("s-1").status == status
+
+
+def test_all_submissions_have_no_limit(tmp_path):
+    db_path = tmp_path / "pygrader.db"
+    storage = SubmissionStorage(db_path)
+    storage.init_db()
+    storage.save_result(_make_result("newest", created_at="2026-12-03T10:00:00+00:00"))
+    storage.save_result(_make_result("other", task_id="task_02", created_at="2026-12-02T10:00:00+00:00"))
+    storage.save_result(_make_result("oldest", created_at="2026-12-01T10:00:00+00:00"))
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1100) "
+            "INSERT INTO submissions SELECT 'copy-' || i, task_id, student_name, filename, status, score, "
+            "max_score, duration_ms, '2026-12-02T12:00:00+00:00', report_json, owner_pid "
+            "FROM n, submissions WHERE id = 'oldest'"
+        )
+    everything = storage.all_submissions()
+    assert len(everything) == 1103
+    assert (everything[0].submission_id, everything[-1].submission_id) == ("newest", "oldest")
+    assert [result.submission_id for result in storage.all_submissions("task_02")] == ["other"]
+
+
+def test_database_of_stage_2_opens(tmp_path):
+    """The schema of 3c9de6a and a report written before ``graded_at``."""
+    db_path = tmp_path / "pygrader.db"
+    with sqlite3.connect(db_path) as conn:
+        conn.executescript(
+            "CREATE TABLE submissions (id TEXT PRIMARY KEY, task_id TEXT NOT NULL, "
+            "student_name TEXT NOT NULL, filename TEXT NOT NULL, status TEXT NOT NULL, score REAL, "
+            "max_score REAL NOT NULL, duration_ms INTEGER NOT NULL, created_at TEXT NOT NULL, "
+            "report_json TEXT NOT NULL, owner_pid INTEGER);"
+            "CREATE INDEX idx_submissions_task_status_created "
+            "ON submissions (task_id, status, created_at DESC);"
+            "CREATE INDEX idx_submissions_status_created ON submissions (status, created_at DESC);"
+        )
+        for sub_id in ("s-1", "s-2"):
+            old = _make_result(sub_id, status="PASSED", score=100.0)
+            conn.execute(
+                "INSERT INTO submissions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (sub_id, old.task_id, old.student_name, old.filename, old.status, old.score, 100.0, 10,
+                 old.created_at, old.model_dump_json(exclude={"graded_at"}), 1),
+            )
+    storage = SubmissionStorage(db_path)
+    storage.init_db()
+    assert [result.graded_at for result in storage.all_submissions()] == [None, None]
+    assert storage.replace_result(_make_result("s-1", status="FAILED", score=0.0))
+    assert [result.score for result in storage.earlier_results("s-1")] == [100.0]
+    assert storage.delete_submission("s-1") and storage.compact()
+    assert [result.submission_id for result in storage.all_submissions()] == ["s-2"]
+
+
+def test_compact_says_when_the_database_is_busy(tmp_path):
+    db_path = tmp_path / "pygrader.db"
+    storage = SubmissionStorage(db_path)
+    storage.init_db()
+    storage.save_result(_make_result("s-1", status="PASSED", score=100.0))
+    with contextlib.closing(sqlite3.connect(db_path, isolation_level=None)) as other:
+        other.execute("BEGIN IMMEDIATE")
+        started = time.monotonic()
+        assert storage.compact() is False
+        assert time.monotonic() - started < 4
+        other.execute("ROLLBACK")
+    assert storage.compact() is True
+    assert storage.get_submission("s-1").score == 100.0
 
 
 def test_update_result_raises_when_row_is_missing(tmp_path):
