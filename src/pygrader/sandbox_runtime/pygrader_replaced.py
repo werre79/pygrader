@@ -144,7 +144,7 @@ def _watch_loading(tests_dir: str) -> None:
 
 
 def _watch_library(name: str, module: object) -> None:
-    if libraries.is_library(name) and "._" not in name:
+    if libraries.is_shared(name) and "._" not in name:
         watch(module)
 
 

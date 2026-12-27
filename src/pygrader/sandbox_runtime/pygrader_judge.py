@@ -40,6 +40,7 @@ from pygrader_proxies import (
     Kept,
     Missing,
     ModuleName,
+    PlotFinder,
     Remote,
     StudentClass,
     StudentFinder,
@@ -781,6 +782,8 @@ class StudentPeer(wire.Codec):
             self._request(query, "", value, **header)
 
     def serves(self, name: str) -> bool:
+        if libraries.is_plotting(name):
+            return True
         if self._record and name in self.modules:
             self.recorded["modules"][name] = self.modules[name]
         return name in self.modules
@@ -1186,7 +1189,7 @@ def main() -> None:
     import pytest  # after the socket exists, so the student process can already connect
 
     names = config["libraries"]
-    libraries.choose(names, config["hidden"], [name for name in names if name != "matplotlib"])
+    libraries.choose(names, config["hidden"], plots=False)
 
     report: dict[str, Any] = {"state": "no_student", "detail": "the submission's container did not connect"}
     listener.settimeout(CONNECT_TIMEOUT_S)
@@ -1206,6 +1209,8 @@ def main() -> None:
         files=config["files"],
     )
     sys.meta_path.insert(-1, StudentFinder(PEER))  # before the one that refuses
+    if libraries.is_library("matplotlib"):
+        sys.meta_path.insert(0, PlotFinder(PEER))
     _check_opened_files(tests_dir, config["files"])
     replaced.watch_all(PEER, tests_dir)
     plugin = JudgePlugin(PEER, tests_dir, config["files"])

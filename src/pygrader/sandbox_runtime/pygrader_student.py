@@ -531,7 +531,7 @@ class StudentSide(wire.Codec):
                 kinds = ((collections.abc.Mapping, dict), (collections.abc.Set, set))
                 return next((convert(target) for kind, convert in kinds if isinstance(target, kind)), None)
         if query == "import":
-            if name in self._imported:
+            if name in self._imported and not libraries.is_library(name):
                 sys.modules.pop(name, None)  # the test asked again, so it wants a fresh run
             self._imported.add(name)
             return self._ref(importlib.import_module(name), "module")["id"]
@@ -607,7 +607,7 @@ def _for_libraries(cls: type) -> dict[str, Any]:
     """The class for ``isinstance(x, CubicSpline)``, and which of the two goes first in ``array * x``."""
     about: dict[str, Any] = {}
     for base in cls.__mro__:
-        if libraries.is_library(base.__module__):
+        if libraries.is_shared(base.__module__):
             about["l"] = [base.__module__, base.__qualname__]
             break
     priority = getattr(cls, "__array_priority__", None)
@@ -657,7 +657,7 @@ def main() -> None:
     del sys.argv[1:]  # they are not arguments for the submission
     names = allowed.split(",") if allowed else []
     # Before the connection: the time limit starts with the first question of the tests.
-    libraries.choose(names, hidden.split(","), names)
+    libraries.choose(names, hidden.split(","), plots=True)
     side = StudentSide(_connect(socket_path))
     sys.path.insert(0, SUBMISSION_DIR)
     try:

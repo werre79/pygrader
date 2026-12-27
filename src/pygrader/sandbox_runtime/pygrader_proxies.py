@@ -522,8 +522,8 @@ class StudentModule(types.ModuleType):
 
     def __setattr__(self, name: str, value: object) -> None:
         __tracebackhide__ = True
-        if _is_dunder(name) or isinstance(value, StudentModule):
-            super().__setattr__(name, value)
+        if _is_dunder(name) or getattr(value, "__name__", None) == f"{self.__name__}.{name}":
+            super().__setattr__(name, value)  # Python has loaded a part of the package
             return
         peer, originals = self.__dict__["_pg_peer"], self.__dict__.setdefault("_pg_originals", {})
         if name not in originals:
@@ -562,7 +562,7 @@ class StudentFinder(importlib.abc.MetaPathFinder, importlib.abc.InspectLoader):
         self._peer.load(module)
 
     def is_package(self, fullname: str) -> bool:
-        return self._peer.modules[fullname]
+        return self._peer.modules.get(fullname, True)
 
     def get_source(self, fullname: str) -> None:
         return None
@@ -571,6 +571,59 @@ class StudentFinder(importlib.abc.MetaPathFinder, importlib.abc.InspectLoader):
         """``runpy.run_module("solution", run_name="__main__")`` runs the script over there."""
         code = "__import__('sys').modules['__main__'].PEER.run_script(__spec__.name)"
         return compile(code, "<submission>", "exec")
+
+
+class PlotFinder(StudentFinder):
+    """``matplotlib`` in the tests is the one of the submission's process, where the plots are.
+
+    What only computes (``matplotlib.colors``) is the judge's own. It is the first finder.
+    """
+
+    def __init__(self, peer: StudentPeer) -> None:
+        super().__init__(peer)
+        self._own: dict[str, types.ModuleType] = {}
+
+    def find_spec(self, fullname: str, path: Any = None, target: Any = None) -> Any:
+        __tracebackhide__ = True
+        if fullname == "pandas.plotting._matplotlib":
+            self._peer.refuse("a test cannot draw with the plot() of a table, only with matplotlib.pyplot")
+        if not libraries.is_library(fullname) or fullname.partition(".")[0] not in ("matplotlib", "mpl_toolkits", "pylab"):
+            return None
+        if fullname.startswith("matplotlib.testing"):
+            text = f"No module named {fullname!r}: a test checks titles, lines and points, not pictures"
+            raise ModuleNotFoundError(text, name=fullname)
+        if libraries.is_plotting(fullname):
+            return super().find_spec(fullname, path, target)
+        return importlib.machinery.ModuleSpec(fullname, _Ready(self._import(fullname)))
+
+    def _import(self, fullname: str) -> types.ModuleType:
+        """The judge's own module, loaded while those of the submission's process are out of the way."""
+        theirs = _take_plotting()
+        sys.meta_path.remove(self)  # type: ignore[arg-type]
+        sys.modules.update(self._own)
+        try:
+            return importlib.import_module(fullname)
+        finally:
+            self._own = _take_plotting()
+            sys.modules.update(theirs)
+            sys.meta_path.insert(0, self)  # type: ignore[arg-type]
+
+
+def _take_plotting() -> dict[str, types.ModuleType]:
+    return {name: sys.modules.pop(name) for name in list(sys.modules) if name.partition(".")[0] in ("matplotlib", "mpl_toolkits")}
+
+
+class _Ready(importlib.abc.Loader):
+    """Gives a module that is already there."""
+
+    def __init__(self, module: types.ModuleType) -> None:
+        self._module = module
+
+    def create_module(self, spec: Any) -> types.ModuleType:
+        return self._module
+
+    def exec_module(self, module: types.ModuleType) -> None:
+        pass
 
 
 # ---- exceptions ---------------------------------------------------------------------------------
