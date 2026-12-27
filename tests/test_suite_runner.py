@@ -81,6 +81,9 @@ def test_hidden_suite_shows_only_counts(staged_task: tuple[Path, Path], pair: Fa
         (PairResult(timed_out=True, judge=ContainerState("created")), "INFRA_ERROR", "did not start"),
         (PairResult(judge=OOM, student=EXITED), "SANDBOX_ERROR", "memory of the tests"),
         (PairResult(judge=EXITED, student=EXITED), "INFRA_ERROR", "without a report"),
+        (PairResult(judge=ContainerState("exited", exit_code=139)), "SANDBOX_ERROR", "crashed the tests"),
+        (PairResult(judge=ContainerState("exited", exit_code=134)), "SANDBOX_ERROR", "crashed the tests"),
+        (PairResult(judge=ContainerState("exited", exit_code=137)), "INFRA_ERROR", "without a report"),  # docker kill
         (PairResult(report=ok_report(state="timeout", detail="timed out after 7 s")), "TIMEOUT", "after 7 s"),
         (PairResult(report=ok_report(state="lost", detail="gone"), student=OOM), "OOM_KILLED", "128 MiB"),
         (PairResult(report=ok_report(state="lost", detail="gone"), student=EXITED), "SANDBOX_ERROR", "gone"),

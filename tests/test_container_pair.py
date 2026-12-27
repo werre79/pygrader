@@ -7,7 +7,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
-from docker_fakes import EXITED, OOM_KILLED, FakeDocker, ok_report
+from docker_fakes import CRASHED, EXITED, OOM_KILLED, FakeDocker, ok_report
 
 from pygrader import container_pair
 from pygrader.container_pair import ContainerState, PairResult, library_flags, run_pair
@@ -132,7 +132,7 @@ def test_missing_or_broken_report_is_none(
     fake_docker.report, fake_docker.judge_state, fake_docker.output = report, OOM_KILLED, b"Killed\n"
     result = _run(staged_submission)
     assert result == PairResult(
-        judge=ContainerState("exited", oom_killed=True), student=ContainerState("exited"), output="Killed\n"
+        judge=ContainerState("exited", oom_killed=True, exit_code=137), student=ContainerState("exited"), output="Killed\n"
     )
     _assert_nothing_left(fake_docker)
 
@@ -148,9 +148,14 @@ def test_lost_submission_is_inspected_after_its_container_stopped(
     staged_submission: Path, fake_docker: FakeDocker
 ) -> None:
     fake_docker.report, fake_docker.student_state = ok_report(state="lost"), OOM_KILLED
-    assert _run(staged_submission).student == ContainerState("exited", oom_killed=True)
+    assert _run(staged_submission).student == ContainerState("exited", oom_killed=True, exit_code=137)
     verbs = [cmd[1] for cmd in fake_docker.commands]
     assert verbs.index("wait") < verbs.index("inspect")
+
+
+def test_crash_of_the_judge_is_seen(staged_submission: Path, fake_docker: FakeDocker) -> None:
+    fake_docker.report, fake_docker.judge_state = None, CRASHED
+    assert _run(staged_submission).judge == ContainerState("exited", exit_code=139)
 
 
 @pytest.mark.parametrize(("verb", "containers"), [("volume create", 0), ("run", 2)])
@@ -177,7 +182,7 @@ def test_missing_docker_binary_is_an_error_not_a_crash(
 
 
 def test_judge_that_never_finishes_is_stopped(staged_submission: Path, fake_docker: FakeDocker) -> None:
-    fake_docker.judge_hangs, fake_docker.judge_state = True, "running|false"
+    fake_docker.judge_hangs, fake_docker.judge_state = True, "running|false|0"
     result = _run(staged_submission)
     assert result.timed_out and result.report is None
     assert result.judge == ContainerState("running")

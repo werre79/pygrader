@@ -46,16 +46,16 @@ class ContainerState:
 
     status: str = ""
     oom_killed: bool = False
+    exit_code: int = 0
 
 
 def _inspect(docker_bin: str, container: str) -> ContainerState:
-    found = run_docker(
-        docker_bin, "inspect", "-f", "{{.State.Status}}|{{.State.OOMKilled}}", container, timeout_s=5
-    )
+    state = "{{.State.Status}}|{{.State.OOMKilled}}|{{.State.ExitCode}}"
+    found = run_docker(docker_bin, "inspect", "-f", state, container, timeout_s=5)
     if found is None or found.returncode != 0:
         return ContainerState()
-    status, _, oom_killed = found.stdout.strip().partition("|")
-    return ContainerState(status=status, oom_killed=oom_killed == "true")
+    status, oom_killed, exit_code = found.stdout.strip().split("|")
+    return ContainerState(status=status, oom_killed=oom_killed == "true", exit_code=int(exit_code))
 
 
 @dataclass(frozen=True, slots=True)

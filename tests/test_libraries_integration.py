@@ -29,8 +29,12 @@ def _grade(
     *,
     libraries: tuple[str, ...] = ("numpy",),
     limits: TaskLimits | None = None,
+    reason: str | None = None,
 ) -> VisibleSuiteResult:
-    """The result of ``program``, or of the reference, which must pass every test."""
+    """The result of ``program``, or of the reference, which must pass every test.
+
+    ``reason`` is why the program gets no result.
+    """
     image, limits = LIBS if libraries else BASE, limits or TaskLimits()
     tests, solution = write_files(root / "suite", suite, "test_t.py"), write_files(root / "reference", reference)
     result, error, contract = record_contract(solution, tests, limits, image, libraries=libraries)
@@ -47,7 +51,7 @@ def _grade(
         include_cases=True,
         libraries=libraries,
     )
-    assert error is None and isinstance(graded, VisibleSuiteResult)
+    assert error == reason and isinstance(graded, VisibleSuiteResult)
     return graded
 
 
@@ -140,6 +144,15 @@ def test_module_of_the_submission_named_like_a_hidden_package(tmp_path: Path) ->
     solution = write_files(tmp_path / "reference", files)
     result, error, _contract = record_contract(solution, suite, TaskLimits(), LIBS, libraries=("numpy",))
     assert (error, result.passed, result.total) == (None, 1, 1), result.cases
+
+
+def test_submission_that_crashes_the_tests(tmp_path: Path) -> None:
+    """numpy ends the process that adds to an array inside itself, so this is not a trouble of Docker."""
+    program = "import numpy as np\nitems = np.array([1, 2], object)\ndef get(): return items\ndef change(): {}\n"
+    suite = "import solution\ndef test_a():\n    items = solution.get()\n    solution.change()\n    assert (items + 1)[1] == 3\n"
+    reason = "The submission's data crashed the tests"
+    result = _grade(tmp_path, program.format("pass"), suite, program.format("items[0] = items"), reason=reason)
+    assert (result.verdict, result.passed, result.total) == ("SANDBOX_ERROR", 0, 1)
 
 
 def test_libraries_load_before_the_clock(tmp_path: Path) -> None:

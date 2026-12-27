@@ -21,6 +21,8 @@ from pygrader.suite_discovery import TestId, discover_tests
 from pygrader.utils import sanitize_utf8_text, start_stopwatch
 
 MAX_CASE_MESSAGE_CHARS = 500
+# 128 + SIGILL, SIGABRT, SIGBUS, SIGFPE or SIGSEGV of Linux: Docker itself never sends these.
+_CRASHES = frozenset({132, 134, 135, 136, 139})
 
 
 @dataclass(frozen=True, slots=True)
@@ -59,6 +61,8 @@ def _judge_outcome(pair: PairResult, expected: list[TestId], limits: TaskLimits)
     if pair.report is None:
         if pair.judge.oom_killed:
             return _Outcome("SANDBOX_ERROR", "The submission's data exhausted the memory of the tests")
+        if pair.judge.exit_code in _CRASHES:
+            return _Outcome("SANDBOX_ERROR", "The submission's data crashed the tests")
         return _Outcome("INFRA_ERROR", "The judge stopped without a report")
     state, detail = pair.report["state"], pair.report["detail"]
     if state == "timeout":

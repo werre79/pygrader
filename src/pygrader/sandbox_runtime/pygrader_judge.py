@@ -15,6 +15,7 @@ import collections
 import contextlib
 import errno
 import functools
+import gc
 import importlib
 import inspect
 import io
@@ -194,6 +195,7 @@ class StudentPeer(wire.Codec):
         self._printed: collections.Counter[str] = collections.Counter()
         self._output_error: BaseException | None = None
         self._new_test = False
+        self._unsent = False  # the submission has something that cannot be written as data
         # The submission's process gets the same folder and arguments when a test changes them.
         self._cwd, self._argv = os.getcwd(), list(sys.argv)
 
@@ -207,6 +209,13 @@ class StudentPeer(wire.Codec):
 
     def start_test(self, name: str) -> None:
         self.foul, self._new_test = None, True
+        if self._unsent:
+            # Perhaps a change of a list that the last test has. Every answer would tell about it, and
+            # fail, until that test is no longer in memory.
+            self._unsent = False
+            for error in ("last_exc", "last_value", "last_traceback"):
+                vars(sys).pop(error, None)
+            gc.collect()
         if self._answers is not None:
             self._answers.start(name)
         self._printed.clear()
@@ -938,6 +947,7 @@ class StudentPeer(wire.Codec):
             return None, StopIteration()
         if "x" not in reply:
             return value, None
+        self._unsent |= "unsent" in reply
         try:
             return None, self._exception(reply["x"])
         except (KeyError, IndexError, TypeError, ValueError, AttributeError) as exc:

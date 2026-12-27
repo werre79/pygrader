@@ -487,7 +487,7 @@ class StudentSide(wire.Codec):
         try:
             parts = self.message(value, **header)
         except Exception as exc:  # noqa: BLE001 - the result cannot be sent as data
-            parts = wire.dump({**header, "v": None, "x": self.describe_exception(exc)})
+            parts = wire.dump({**header, "v": None, "x": self.describe_exception(exc), "unsent": 1})
         wire.send_frame(self._sock, parts)
 
     def _dispatch(self, message: dict[str, Any]) -> Any:

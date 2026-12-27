@@ -215,6 +215,34 @@ def test_what_a_test_cannot_pass_is_not_a_refusal_either(tmp_path: Path) -> None
     assert messages["test_too_deep"] == "value is nested too deeply"
 
 
+def test_a_change_that_cannot_be_sent_fails_one_test(tmp_path: Path) -> None:
+    """The list of the failed test is garbage. The next tests do not wait until Python collects it."""
+    program = """
+KEPT = []
+def kept(): return KEPT
+def grow():
+    inner = KEPT
+    for _ in range(100):
+        inner.append([])
+        inner = inner[0]
+def double(x): return 2 * x
+"""
+    suite = """
+import solution
+def test_before(): assert solution.double(2) == 4
+def test_grow():
+    kept = solution.kept()
+    solution.grow()
+    assert kept
+def test_after(): assert solution.double(3) == 6
+def test_last(): assert solution.double(4) == 8
+"""
+    report = run_local(write_files(tmp_path / "sub", program), write_files(tmp_path / "suite", suite, "test_t.py"))
+    messages = {test["name"]: test["message"] for test in report["tests"] if test["outcome"] != "passed"}
+    assert (report["state"], list(messages)) == ("ok", ["test_grow"]), messages
+    assert "nested too deeply" in messages["test_grow"]
+
+
 def test_a_plain_object_can_be_passed(tmp_path: Path) -> None:
     suite = """
 import pytest

@@ -9,8 +9,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-EXITED = "exited|false"
-OOM_KILLED = "exited|true"
+EXITED = "exited|false|0"
+OOM_KILLED = "exited|true|137"
+CRASHED = "exited|false|139"  # 128 + SIGSEGV
 
 
 def ok_report(*tests: tuple[str, str], **changes: Any) -> dict[str, Any]:
