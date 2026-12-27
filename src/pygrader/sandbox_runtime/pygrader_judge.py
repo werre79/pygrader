@@ -53,6 +53,8 @@ from pygrader_proxies import (
     Unexpected,
     describe,
     error_class,
+    inside,
+    is_remote,
     items_of,
     keep_origin,
     key_text,
@@ -386,7 +388,7 @@ class StudentPeer(wire.Codec):
         return value
 
     def encode_other(self, value: Any, depth: int) -> Any:
-        if isinstance(value, Remote | Kept):
+        if is_remote(value) or isinstance(value, Kept | StudentModule):
             return {"t": "own", "id": value._pg_id}
         if isinstance(value, Unexpected):
             return self._enc(value._pg_value, depth)
@@ -399,6 +401,9 @@ class StudentPeer(wire.Codec):
                 return {"t": "type", "v": wire.BUILTIN_CLASS_NAMES[value]}
             if "_pg_id" in vars(value):
                 return {"t": "own", "id": vars(value)["_pg_id"]}
+            if issubclass(value, tuple) and hasattr(value, "_fields"):
+                defaults = self.enc_all(value._field_defaults.values(), depth)
+                return {"t": "ntclass", "n": value.__name__, "f": list(value._fields), "v": defaults}
             if issubclass(value, BaseException) and not libraries.place_of(value)[0]:  # a class of the tests
                 return {"t": "type", "v": wire.nearest_builtin(value).__name__}
         if isinstance(value, BaseException):
@@ -466,7 +471,7 @@ class StudentPeer(wire.Codec):
         if type(value) is str:
             return value
         own = isinstance(value, type) and "_pg_id" in vars(value)  # an exception of the submission
-        if own or isinstance(value, Remote) or (isinstance(value, type) and libraries.is_stdlib(value.__module__)):
+        if own or is_remote(value) or (isinstance(value, type) and libraries.is_stdlib(value.__module__)):
             return self.encode_other(value, 0)
         return {"t": "source", "v": repr(value)}  # ``list[int]``, ``int | None``
 
@@ -705,9 +710,17 @@ class StudentPeer(wire.Codec):
         __tracebackhide__ = True
         return self._request("dir", "", id=owner._pg_id)
 
+    def own(self, owner: Any, name: str) -> Any:
+        """``vars(owner)[name]`` as it stands there, also a ``staticmethod``; all the names for ""."""
+        __tracebackhide__ = True
+        start = owner.__name__ if isinstance(owner, StudentModule) else "" if owner._pg_trusted else owner._pg_path
+        place = f"{start}.{name}"
+        return self._request("own", place, owner=owner, step=f".{name}", attribute="any", id=owner._pg_id, n=name)
+
     def set(self, owner: Any, name: str, value: object) -> None:
         __tracebackhide__ = True
-        self._request("set", "", value, owner=owner, step=f".{name}", id=owner._pg_id, n=name)
+        kind, value = replaced.kind_in_class(value) if type(owner) is StudentClass else ("", value)
+        self._request("set", "", value, owner=owner, step=f".{name}", id=owner._pg_id, n=name, k=kind)
 
     def delete(self, owner: Any, name: str) -> None:
         __tracebackhide__ = True
@@ -791,10 +804,10 @@ class StudentPeer(wire.Codec):
     def load(self, module: types.ModuleType) -> None:
         __tracebackhide__ = True
         name = module.__name__
-        module.__dict__["_pg_peer"] = self
+        inside(module)["_pg_peer"] = self
         try:
-            module.__dict__["_pg_id"] = self._request("import", name, n=name)
-            module.__dict__.pop("_pg_error", None)
+            inside(module)["_pg_id"] = self._request("import", name, n=name)
+            inside(module).pop("_pg_error", None)
         except StudentGoneError:
             raise
         except (Exception, SystemExit) as exc:  # noqa: BLE001 - any error the student's module raised
@@ -803,7 +816,7 @@ class StudentPeer(wire.Codec):
                 self.lacks(name, error)
                 raise error from None
             # Keep collecting, so the report lists every test as failed instead of losing the file.
-            module.__dict__["_pg_error"] = error
+            inside(module)["_pg_error"] = error
 
     def run_script(self, name: str) -> None:
         __tracebackhide__ = True
@@ -813,7 +826,7 @@ class StudentPeer(wire.Codec):
         __tracebackhide__ = True
         if name == "__all__":
             return self._star_names(module)
-        error = module.__dict__.get("_pg_error")
+        error = inside(module).get("_pg_error")
         wanted = self.collecting and (module.__name__, name) in self.imported
         if error is not None:
             if wanted:
@@ -831,8 +844,8 @@ class StudentPeer(wire.Codec):
     def _star_names(self, module: StudentModule) -> list[str]:
         """``from solution import *`` takes the names the reference has: never a new ``abs``."""
         prefix = f"{module.__name__}.* "
-        error = module.__dict__.get("_pg_error")
-        names = [] if error is not None else self._request("names", prefix, id=module.__dict__["_pg_id"])
+        error = inside(module).get("_pg_error")
+        names = [] if error is not None else self._request("names", prefix, id=module._pg_id)
         if self._record:
             self.recorded["places"].update(prefix + name for name in names)
         else:

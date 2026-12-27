@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, Any
 
 import pygrader_libraries as libraries
 import pygrader_wire as wire
+from pygrader_proxies import Missing, Remote
 
 if TYPE_CHECKING:
     from pygrader_judge import StudentPeer
@@ -168,7 +169,7 @@ def _replace(owner: Any, name: str, value: Any) -> None:
         given = None
     elif value is not wire.GONE:
         if isinstance(owner, type):
-            kind, value_there = _kind(value)
+            kind, value_there = kind_in_class(value)
             given = (value_there,)
         else:
             given = (value,)
@@ -194,15 +195,18 @@ def _noticed(change: Callable[..., None]) -> Callable[..., None]:
     return noticed
 
 
-def _kind(value: Any) -> tuple[str, Any]:
+def kind_in_class(value: Any) -> tuple[str, Any]:
     """How a class holds what a test puts there: a function gets ``self``, a ``Mock`` does not."""
     __tracebackhide__ = True
-    if type(value) in (staticmethod, classmethod):
-        return type(value).__name__, value.__func__
-    if type(value) is property and value.fset is None and value.fdel is None:
+    cls = type(value)
+    if cls in (staticmethod, classmethod):
+        return cls.__name__, value.__func__
+    if cls is property and value.fset is None and value.fdel is None:
         return "property", value.fget
-    if isinstance(value, types.FunctionType | partial):
+    if cls.__module__ == "unittest.mock" and hasattr(cls, "__get__"):  # ``PropertyMock``
+        return "property", lambda _self: value()
+    if cls in (types.FunctionType, partial) or not callable(value) or issubclass(cls, Remote | Missing | type):
         return "", value
-    if isinstance(value, types.MethodType) or not hasattr(type(value), "__get__"):
+    if cls is types.MethodType or not hasattr(cls, "__get__"):
         return "staticmethod", value
     PEER.refuse(f"a test cannot put an object of type {type(value).__name__} into a class for the submission")

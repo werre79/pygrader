@@ -267,7 +267,7 @@ class StudentSide(wire.Codec):
         # called, but both are there to be used in ``with``. A spline can be called as well, but it
         # has a class and parts, and no name as ``np.mean`` has.
         steps = hasattr(cls, "__next__")
-        function = callable(value) and not (of_library and not hasattr(value, "__name__"))
+        function = callable(value) and cls is not staticmethod and not (of_library and not hasattr(value, "__name__"))
         if hasattr(cls, "__enter__") or not (steps or function):
             return self._object(value)
         return self._ref(value, "iter" if steps else "call")
@@ -307,6 +307,8 @@ class StudentSide(wire.Codec):
                 with contextlib.suppress(Exception):
                     return make(*args)
             return RuntimeError(*args)
+        if tag == "ntclass":
+            return wire.namedtuple_class(data["n"], tuple(data["f"]), tuple(self.dec_all(data["v"], 0)))
         if tag not in ("cb", "gen", "stream", "object"):
             return super().decode_other(tag, data)
         ref = data["id"]
@@ -503,9 +505,9 @@ class StudentSide(wire.Codec):
             *path, attribute = message["o"]
             owner = functools.reduce(getattr, path, importlib.import_module(name))
             new = wire.REPLACED.real(owner, attribute) if value is None else value[0] if value else wire.GONE
-            if message["k"]:  # ``staticmethod``: a ``Mock`` in a class gets no ``self``
-                new = getattr(builtins, message["k"])(new)
-            return wire.REPLACED.put(owner, attribute, new)
+            return wire.REPLACED.put(owner, attribute, _in_class(message["k"], new))
+        if query == "set":
+            value = _in_class(message["k"], value)
         shown = wire.REPLACED.show(True)  # from here on the code of the submission runs
         try:
             return self._perform(query, name, target, value)
@@ -520,6 +522,8 @@ class StudentSide(wire.Codec):
             return OPS[name](*value[0])
         if query == "get":
             return getattr(target, name)
+        if query == "own":
+            return vars(target)[name] if name else list(vars(target))
         if query == "set":
             return setattr(target, name, value)
         if query == "del":
@@ -579,6 +583,11 @@ def _compiled(source: str) -> types.CodeType:
 def _unboxed(box: Any, decode: Callable[[Any], Any], unknown: Any) -> Any:
     """See ``_boxed`` of the judge."""
     return inspect.Parameter.empty if box is None else decode(box[0]) if box else unknown
+
+
+def _in_class(kind: str, value: Any) -> Any:
+    """``staticmethod``: a ``Mock`` in a class gets no ``self``."""
+    return getattr(builtins, kind)(value) if kind else value
 
 
 def _public_names(module: types.ModuleType) -> list[str]:

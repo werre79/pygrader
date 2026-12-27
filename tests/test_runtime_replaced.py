@@ -5,7 +5,14 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-from local_pair import grade_local, outcomes, plain_pytest, run_local, write_files
+from local_pair import (
+    everywhere,
+    grade_local,
+    outcomes,
+    plain_pytest,
+    run_local,
+    write_files,
+)
 
 FORBIDDEN = """
 def forbidden(*args, **kwargs):
@@ -303,6 +310,10 @@ def test_static_method(monkeypatch):
 def test_property(monkeypatch):
     monkeypatch.setattr(Path, "name", property(lambda self: "?"))
     assert solution.name("a/b") == "?"
+def test_property_with_a_mock():
+    with mock.patch.object(Path, "name", new_callable=mock.PropertyMock, return_value="?") as name:
+        assert solution.name("a/b") == "?"
+    name.assert_called_once_with()
 def test_part_of_a_function(monkeypatch):
     monkeypatch.setattr(Path, "read_text", functools.partial(lambda end, *args: end, "!"))
     assert solution.text("x") == "!"
@@ -348,7 +359,7 @@ def test_afterwards():
 def test_methods_of_classes(tmp_path: Path) -> None:
     """Neither a class nor ``sys`` tells that a test changes it, so ``monkeypatch`` and ``mock`` do."""
     report = grade_local(tmp_path, METHODS, IN_CLASSES, {"same": METHODS})["same"]
-    assert set(outcomes(report).values()) == {"passed"} and len(report["tests"]) == 16
+    assert set(outcomes(report).values()) == {"passed"} and len(report["tests"]) == 17
     assert outcomes(report) == plain_pytest(tmp_path / "program0", tmp_path / "suite")
 
 
@@ -456,9 +467,6 @@ def test_class(monkeypatch):
 def test_import(monkeypatch):
     monkeypatch.setattr(builtins, "__import__", lambda *args: 1 / 0)
     assert solution.length(3, 4) == 5
-def test_descriptor():
-    with mock.patch.object(pathlib.Path, "name", new_callable=mock.PropertyMock, return_value="?"):
-        assert solution.length(3, 4) == 5
 def test_part_of_a_property(monkeypatch):
     monkeypatch.setattr(pathlib.Path, "name", property(lambda self: "?", lambda self, value: None))
     assert solution.length(3, 4) == 5
@@ -473,3 +481,214 @@ def test_what_cannot_be_replaced(tmp_path: Path) -> None:
     messages = {test["name"]: test["message"] for test in trial["tests"]}
     assert trial["state"] == "ok" and messages.pop("test_after") is None
     assert all(messages.values()) and "cannot replace __import__" in messages["test_import"]
+
+
+# ---- the submission's own functions and classes -------------------------------------------------
+
+BANK = """
+limit = 3
+def helper(x, y=2): return x * y
+def total(xs): return sum(helper(x) for x in xs)
+class Account:
+    currency = "UAH"
+    def __init__(self, money): self.money = money
+    def pay(self, much): self.money -= much; return self.money
+    def rob(self): return self.pay(10)
+    def worth(self): return self.money * self.rate()
+    def copy(self): return self.of(self.money)
+    def is_poor(self): return self.poor
+    @property
+    def poor(self): return self.money < 5
+    @staticmethod
+    def rate(): return 7
+    @classmethod
+    def of(cls, money): return cls(money)
+class Savings(Account): pass
+"""
+AGAIN = """
+from unittest import mock
+import pytest
+import solution
+
+@pytest.fixture(autouse=True)
+def quiet(monkeypatch): monkeypatch.setattr(solution, "helper", lambda x: 0)
+def test_one(): assert solution.total([1, 2]) == 0
+@mock.patch("solution.helper", return_value=1)
+def test_another_one_above_it(helper): assert solution.total([1, 2]) == 2 and helper.call_count == 2
+def test_as_before(): assert solution.total([1, 2]) == 0
+def test_one_in_another():
+    with mock.patch("solution.helper", return_value=5):
+        with mock.patch("solution.helper", return_value=6): assert solution.total([1]) == 6
+        assert solution.total([1]) == 5
+    assert solution.total([1]) == 0
+def test_twice(monkeypatch):
+    for limit in (4, 5, 3): monkeypatch.setattr(solution, "limit", limit); assert solution.limit == limit
+    solution.limit = 8
+def test_number_as_before(): assert solution.limit == 3
+def test_undone(monkeypatch): monkeypatch.undo(); assert solution.total([1, 2]) == 6
+def test_removed(monkeypatch):
+    monkeypatch.delattr(solution, "limit")
+    assert not hasattr(solution, "limit")
+def test_not_removed(): assert solution.limit == 3
+def test_new_name(monkeypatch): monkeypatch.setattr(solution, "extra", 1, raising=False); assert solution.extra == 1
+def test_no_new_name(): assert not hasattr(solution, "extra")
+"""
+
+
+def test_the_same_name_again(tmp_path: Path) -> None:
+    """A fixture replaces a function and the test does it again: each time the one before comes back."""
+    everywhere(tmp_path, BANK, AGAIN)
+
+
+IN_OWN_CLASSES = """
+from unittest import mock
+import pytest
+import solution
+from solution import Account, Savings
+
+def test_mock_gets_no_self():
+    with mock.patch.object(Account, "pay", return_value=3) as pay: assert Account(5).rob() == 3
+    pay.assert_called_once_with(10)
+def test_function_gets_self(monkeypatch):
+    monkeypatch.setattr(Account, "pay", lambda self, much: self.money * much)
+    assert Account(5).rob() == 50
+def test_static_method(monkeypatch):
+    monkeypatch.setattr(Account, "rate", staticmethod(lambda: 2))
+    assert Account(5).worth() == 10 and Account.rate() == 2
+def test_static_method_as_before(): assert Account(5).worth() == 35 and Account.rate() == 7
+def test_static_method_with_a_mock():
+    with mock.patch.object(Account, "rate", return_value=3) as rate: assert Account(5).worth() == 15
+    rate.assert_called_once_with()
+    assert Account(5).worth() == 35
+def test_class_method(monkeypatch):
+    monkeypatch.setattr(Account, "of", classmethod(lambda cls, money: cls(money + 1)))
+    assert Account(5).copy().money == 6 and Account.of(1).money == 2
+def test_class_method_as_before(): assert Savings(5).copy().money == 5 and isinstance(Savings(5).copy(), Savings)
+def test_property(monkeypatch):
+    monkeypatch.setattr(Account, "poor", property(lambda self: self.money == 100))
+    assert Account(100).is_poor() and not Account(1).is_poor() and Account(100).poor
+def test_property_as_before(): assert Account(1).is_poor() and not Account(100).is_poor()
+def test_property_with_a_number():
+    with mock.patch.object(Account, "poor", 5): assert Account(1).is_poor() == 5
+    assert Account(1).poor is True
+def test_property_with_a_mock():
+    with mock.patch.object(Account, "poor", new_callable=mock.PropertyMock, return_value=6) as poor: assert Account(1).is_poor() == 6
+    poor.assert_called_once_with()
+    assert Account(1).poor is True
+def test_constant(monkeypatch): monkeypatch.setattr(Account, "currency", "EUR"); assert Account(1).currency == "EUR"
+def test_constant_as_before(): assert Account(1).currency == Savings.currency == "UAH"
+def test_twice(monkeypatch):
+    for rate in (1, 2): monkeypatch.setattr(Account, "rate", mock.Mock(return_value=rate)); assert Account(5).worth() == 5 * rate
+def test_not_twice(): assert Account(5).worth() == 35
+def test_heir(monkeypatch):
+    monkeypatch.setattr(Savings, "rate", staticmethod(lambda: 1))
+    assert Savings(5).worth() == 5 and Account(5).worth() == 35
+def test_heir_as_before(): assert Savings(5).worth() == 35 and Savings.rate() == 7
+def test_one_object(monkeypatch):
+    account = Account(5)
+    with mock.patch.object(account, "pay", return_value=1) as pay: assert account.rob() == 1
+    pay.assert_called_once_with(10)
+    monkeypatch.setattr(account, "rate", lambda: 2); assert account.worth() == 10 and Account(5).worth() == 35
+    monkeypatch.undo(); assert account.rob() == -5
+"""
+
+
+def test_methods_of_own_classes(tmp_path: Path) -> None:
+    everywhere(tmp_path, BANK, IN_OWN_CLASSES)
+
+
+WITH_A_SPECIFICATION = """
+from unittest import mock
+import pytest
+import solution
+from solution import Account
+
+def test_function():
+    with mock.patch("solution.helper", autospec=True, return_value=5) as helper: assert solution.total([1, 2]) == 10
+    assert helper.call_count == 2 and helper.call_args == mock.call(2)
+def test_call_of_the_test():
+    with mock.patch("solution.helper", autospec=True) as helper: solution.helper(1, y=3)
+    helper.assert_called_once_with(1, y=3)
+def test_spy():
+    with mock.patch("solution.helper", wraps=solution.helper) as helper: assert solution.total([1, 2]) == 6
+    assert helper.call_args_list == [mock.call(1), mock.call(2)]
+def test_side_effect():
+    with mock.patch.object(solution, "helper", spec=solution.helper, side_effect=lambda x: x): assert solution.total([4, 5]) == 9
+def test_made_by_hand(monkeypatch):
+    helper = mock.create_autospec(solution.helper, return_value=1)
+    monkeypatch.setattr(solution, "helper", helper)
+    assert solution.total([7, 8, 9]) == 3 and helper(1, y=2) == 1
+def test_method():
+    with mock.patch.object(Account, "pay", autospec=True, return_value=3) as pay: assert Account(5).rob() == 3
+    assert pay.call_args.args[-1] == 10
+def test_class():
+    with mock.patch("solution.Account", autospec=True) as Account: solution.Account(3)
+    Account.assert_called_once_with(3)
+def test_only_what_it_has():
+    account = mock.Mock(spec=Account)
+    account.pay(5)
+    account.pay.assert_called_once_with(5)
+    with pytest.raises(AttributeError): account.nothing
+"""
+
+
+def test_mocks_with_a_specification(tmp_path: Path) -> None:
+    """``mock`` reads the arguments and the names of a function or a class of the submission."""
+    everywhere(tmp_path, BANK, WITH_A_SPECIFICATION)
+
+
+KINDS = """
+import collections, enum, functools, math, typing
+from decimal import Decimal
+Point = collections.namedtuple("Point", "x y")
+class Error(ValueError): pass
+class Colour(enum.Enum): RED = 1
+class Row(dict): pass
+@functools.lru_cache
+def cached(n): return n
+part = functools.partial(int, base=2)
+numbers = [1, 2]
+row, red, point, money = Row(a=numbers), Colour.RED, Point(1, 2), Decimal("1.5")
+steps = (n for n in range(3))
+Many = list[int]
+nothing = None
+BEFORE = dict(globals())
+def same(name): return globals()[name] is BEFORE[name] or globals()[name] == BEFORE[name] != 5
+def the_same_list(): return row["a"] is numbers is BEFORE["numbers"]
+"""
+NAMES = ["Point", "Error", "Colour", "Row", "cached", "part", "numbers", "row", "red", "point", "money", "steps", "Many", "nothing", "math", "functools"]
+
+
+def test_every_kind_of_value_comes_back(tmp_path: Path) -> None:
+    suite = "from unittest import mock\nimport pytest, solution\n" + "".join(
+        f"""
+def test_{name}(monkeypatch): monkeypatch.setattr(solution, "{name}", 5); assert solution.{name} == 5
+def test_{name}_with_a_mock():
+    with mock.patch("solution.{name}", 6): assert solution.{name} == 6
+def test_{name}_removed(monkeypatch): monkeypatch.delattr(solution, "{name}"); assert not hasattr(solution, "{name}")
+def test_{name}_after(): assert solution.same("{name}")
+"""
+        for name in NAMES
+    )
+    everywhere(tmp_path, KINDS, suite + "def test_list(): assert solution.the_same_list()\n")
+
+
+LOOKING = """
+import pytest
+import solution
+from solution import Account, Savings
+def test_module():
+    assert "helper" in vars(solution) and "nothing" not in vars(solution)
+    assert vars(solution)["limit"] == 3 and vars(solution)["helper"](2) == 4
+def test_class():
+    assert "pay" in vars(Account) and "pay" not in Savings.__dict__ and Account.__dict__.get("nothing") is None
+    assert {"pay", "rate", "poor"} < {name for name in vars(Account)}
+def test_kinds():
+    assert isinstance(vars(Account)["rate"], staticmethod) and isinstance(vars(Account)["of"], classmethod)
+    assert isinstance(vars(Account)["poor"], property) and not isinstance(vars(Account)["pay"], staticmethod)
+def test_changed(): solution.limit = 4; assert vars(solution)["limit"] == 4
+"""
+
+
+def test_names_of_modules_and_classes(tmp_path: Path) -> None:
+    everywhere(tmp_path, BANK, LOOKING)

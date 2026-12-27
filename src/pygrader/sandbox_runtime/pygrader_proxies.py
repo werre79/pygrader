@@ -21,7 +21,7 @@ import opcode
 import operator
 import sys
 import types
-from collections.abc import Callable
+from collections.abc import Callable, Iterator, Mapping
 from itertools import pairwise  # by name: a test may replace ``itertools.pairwise``
 from typing import TYPE_CHECKING, Any, NoReturn
 
@@ -32,7 +32,8 @@ if TYPE_CHECKING:
     from pygrader_judge import StudentPeer
 
 _SET = object.__setattr__
-_ABSENT = object()
+# The dict of a ``StudentModule`` itself: ``vars(solution)`` is about the submission.
+inside = vars(types.ModuleType)["__dict__"].__get__
 # Special names that a test may ask for. The answer is about the student's function, class or object,
 # never about its stand-in: ``hasattr(solution.Stack, "__len__")``, ``point.__dict__``.
 _OF_ANY = frozenset({"__name__", "__qualname__", "__annotations__", "__defaults__", "__wrapped__"})
@@ -101,6 +102,27 @@ def keep_origin(value: Any, ref: int) -> Any:
     return kept
 
 
+class Names(Mapping[str, Any]):
+    """``vars(solution)`` or ``vars(Account)``: what the submission has there at this moment.
+
+    ``monkeypatch`` and ``mock`` keep what they find here and put it back at the end.
+    """
+
+    def __init__(self, owner: Any) -> None:
+        self._owner = owner
+
+    def __getitem__(self, name: str) -> Any:
+        __tracebackhide__ = True
+        return self._owner._pg_peer.own(self._owner, name)
+
+    def __iter__(self) -> Iterator[str]:
+        __tracebackhide__ = True
+        return iter(self._owner._pg_peer.own(self._owner, ""))
+
+    def __len__(self) -> int:
+        return len(list(self))
+
+
 # ---- functions, classes, iterators --------------------------------------------------------------
 
 
@@ -148,7 +170,7 @@ class Remote:
             return f"<{type(self).__name__} object>"
 
     def __eq__(self, other: object) -> bool:
-        return isinstance(other, Remote) and other._pg_id == self._pg_id
+        return is_remote(other) and other._pg_id == self._pg_id  # type: ignore[attr-defined]
 
     def __hash__(self) -> int:
         return hash(self._pg_hash)
@@ -183,17 +205,19 @@ class StudentFunction(Remote):
     def __instancecheck__(self, obj: object) -> bool:
         __tracebackhide__ = True
         # A namedtuple may have come as plain data. Other plain data is never of a student class.
-        return isinstance(obj, Remote | tuple) and bool(self._pg_peer.op("isinstance", (obj, self), ""))
+        here = not is_remote(obj) and not isinstance(obj, tuple)
+        return not here and bool(self._pg_peer.op("isinstance", (obj, self), ""))
 
     def __subclasscheck__(self, cls: object) -> bool:
         __tracebackhide__ = True
-        return isinstance(cls, Remote) and bool(self._pg_peer.op("issubclass", (cls, self), ""))
+        return is_remote(cls) and bool(self._pg_peer.op("issubclass", (cls, self), ""))
 
 
 class StudentClass(StudentFunction):
     """A class of the submission, where the reference solution has a class too."""
 
     __slots__ = ()
+    __dict__ = property(Names)  # type: ignore[assignment]
     _pg_asked = _OF_CLASSES
 
     def __getattribute__(self, name: str) -> Any:
@@ -243,6 +267,11 @@ class StudentGenerator(StudentIterator):
     __class__ = property(lambda self: types.GeneratorType)  # type: ignore[assignment]
 
 
+def is_remote(value: object) -> bool:
+    """``isinstance`` would believe a ``Mock`` that was made after a function of the submission."""
+    return issubclass(type(value), Remote)
+
+
 def items_of(place: str) -> str:
     """One place for the items, whether they come from a list, a generator or an object."""
     return place if place.endswith("[]") else f"{place}[]"
@@ -287,7 +316,7 @@ def _arithmetic(op: str, dunder: str, question: str, *, reflected: bool = False)
 
     def method(self: StudentObject, other: object, *args: Any) -> Any:
         __tracebackhide__ = True
-        if isinstance(other, Remote) or self._pg_peer.may_ask(self, question):
+        if is_remote(other) or self._pg_peer.may_ask(self, question):
             return forward(self, other, *args)
         copy = self._pg_peer.base(self)
         if copy is None:
@@ -316,7 +345,7 @@ def _compare(op: str, dunder: str) -> Callable[..., Any]:
 
     def method(self: StudentObject, other: object) -> Any:
         __tracebackhide__ = True
-        if isinstance(other, Remote):
+        if is_remote(other):
             if self._pg_peer.is_busy():
                 return NotImplemented  # two items of a set that is just arriving are not equal
             return self._pg_peer.op(op, (self, other), f".{dunder}()")
@@ -505,9 +534,11 @@ class ModuleName(str):
 class StudentModule(types.ModuleType):
     """What ``import solution`` gives to a test."""
 
+    __dict__ = property(Names)  # type: ignore[assignment]
+
     def __getattr__(self, name: str) -> Any:
         __tracebackhide__ = True
-        peer = self.__dict__.get("_pg_peer")
+        peer = inside(self).get("_pg_peer")
         if peer is None or (_is_dunder(name) and name != "__all__"):
             raise AttributeError(name)
         try:
@@ -522,22 +553,15 @@ class StudentModule(types.ModuleType):
 
     def __setattr__(self, name: str, value: object) -> None:
         __tracebackhide__ = True
-        if _is_dunder(name) or getattr(value, "__name__", None) == f"{self.__name__}.{name}":
+        is_part = issubclass(type(value), types.ModuleType) and value.__name__ == f"{self.__name__}.{name}"
+        if is_part or _is_dunder(name):
             super().__setattr__(name, value)  # Python has loaded a part of the package
-            return
-        peer, originals = self.__dict__["_pg_peer"], self.__dict__.setdefault("_pg_originals", {})
-        if name not in originals:
-            originals[name] = getattr(self, name, _ABSENT)
-        peer.set(self, name, value)
+        else:
+            self._pg_peer.set(self, name, value)
 
     def __delattr__(self, name: str) -> None:
         __tracebackhide__ = True
-        # ``monkeypatch.undo()`` deletes the replacement and expects the original to show again.
-        peer, original = self.__dict__["_pg_peer"], self.__dict__.get("_pg_originals", {}).pop(name, _ABSENT)
-        if original is _ABSENT:
-            peer.delete(self, name)
-        else:
-            peer.set(self, name, original)
+        self._pg_peer.delete(self, name)
 
 
 class StudentFinder(importlib.abc.MetaPathFinder, importlib.abc.InspectLoader):
