@@ -38,6 +38,10 @@ def choose(allowed: Sequence[str], hidden: Iterable[str], load: Iterable[str]) -
         import pygrader_arrays
 
         pygrader_arrays.register()
+    if "pandas" in allowed:
+        import pygrader_tables
+
+        pygrader_tables.register()
 
 
 def is_library(module: object) -> bool:

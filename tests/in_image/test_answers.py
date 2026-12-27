@@ -6,10 +6,14 @@ Runs inside the image, see ``test_libraries_integration.py``. The two programs a
 from __future__ import annotations
 
 import collections
+import contextlib
+import gc
+import weakref
 from pathlib import Path
 
 import numpy as np
 import pygrader_answers as answers
+import pygrader_proxies as proxies
 import pytest
 from local_pair import grade_local, passed
 
@@ -465,3 +469,22 @@ def test_facts_have_a_limit(monkeypatch: pytest.MonkeyPatch) -> None:
     run.start("test_3")
     run.give(3)
     assert run.look([], lambda: ("f()",)) == ("an empty list", "all the values")
+
+
+def test_refused_answer_is_not_kept() -> None:
+    """Both sides look for changes in every value that somebody holds, so its error must not hold it."""
+
+    class Peer:
+        foul = ""
+
+    refused = proxies.Unexpected(Peer(), "an empty ndarray", "solution.f()", np.zeros(0), "all the values")
+    alive = weakref.ref(refused)
+    gc.disable()
+    try:
+        for use in (len, list):
+            with contextlib.suppress(proxies.UnexpectedObjectError):
+                use(refused)
+        del refused
+        assert alive() is None
+    finally:
+        gc.enable()

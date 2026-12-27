@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -105,12 +106,28 @@ def grade_local(
     trial = run_local(write_files(root / "reference", reference), tests, libraries=libraries)
     failed = {test["name"]: test["message"] for test in trial["tests"] if test["outcome"] != "passed"}
     assert trial["tests"] and not failed and not trial["errors"] and trial["state"] == "ok", (failed, trial)
-    return {
-        name: run_local(
-            write_files(root / f"program{number}", program), tests, contract=trial["contract"], libraries=libraries
-        )
-        for number, (name, program) in enumerate(programs.items())
-    }
+
+    def grade(number: int, program: dict[str, str] | str) -> dict[str, Any]:
+        solution = write_files(root / f"program{number}", program)
+        return run_local(solution, tests, contract=trial["contract"], libraries=libraries)
+
+    with ThreadPoolExecutor(3 if libraries else 1) as pool:  # a library is loaded for a second in every run
+        return dict(zip(programs, pool.map(grade, range(len(programs)), programs.values()), strict=True))
+
+
+def everywhere(
+    root: Path, program: str, suite: str, *, libraries: tuple[str, ...] = (), budget_s: float = 10.0
+) -> dict[str, Any]:
+    """The report of the trial run. Every test passes there, in one process and in the next run as well."""
+    tests, solution = write_files(root / "suite", suite, "test_t.py"), write_files(root / "reference", program)
+    alone = plain_pytest(solution, tests)
+    assert set(alone.values()) == {"passed"}, alone
+    trial = run_local(solution, tests, libraries=libraries, budget_s=budget_s)
+    again = run_local(solution, tests, libraries=libraries, budget_s=budget_s, contract=trial["contract"])
+    wrong = failures({"trial": trial, "next run": again})
+    assert (wrong, trial["errors"], again["errors"]) == ({}, [], []), (wrong, trial["errors"], again["errors"])
+    assert outcomes(trial).keys() == outcomes(again).keys() == alone.keys()
+    return trial
 
 
 def plain_pytest(submission: Path, suite: Path) -> dict[str, str]:

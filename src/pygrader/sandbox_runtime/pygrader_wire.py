@@ -2,7 +2,7 @@
 
 Both containers run this file, so it uses nothing but the standard library. There is no pickle:
 whatever bytes the peer sends, a decoded value is built from the fixed list of types below. Where a
-task allows a library, ``pygrader_arrays`` adds that library's types to the list.
+task allows a library, ``pygrader_arrays`` and ``pygrader_tables`` add its types to the list.
 """
 
 from __future__ import annotations
@@ -12,6 +12,7 @@ __builtins__ = dict(vars(__import__("builtins")))  # a test may forbid ``len`` t
 import base64
 import builtins
 import collections
+import contextlib
 import datetime
 import decimal
 import fractions
@@ -51,6 +52,7 @@ INHERITED_NAMES = {id(method): name for name, method in INHERITED.items()}
 _HEADER = struct.Struct(">II")  # the size of the text and of the bytes after it
 _SMALL = 64 * 1024  # bytes that are quicker to copy than to send alone
 _I64 = 2**63
+_ANYWHERE = contextlib.nullcontext()
 
 
 GONE: Any = object()  # in place of a function that a test has deleted
@@ -226,6 +228,10 @@ def namedtuple_class(name: str, fields: tuple[str, ...], defaults: tuple[Any, ..
     if defaults:
         cls.__new__.__defaults__ = defaults  # type: ignore[attr-defined]
     return cls
+
+
+ANY: Any = object()  # in ``Codec.at``: any item of the value
+KEY: Any = object()  # a name inside it, such as that of a column
 
 
 class Codec:
@@ -497,6 +503,10 @@ class Codec:
 
     def dec_fields(self, data: dict[str, Any], depth: int) -> list[Any]:
         return self.dec_all(data["v"], depth)
+
+    def at(self, *_keys: object) -> contextlib.AbstractContextManager[Any]:
+        """While it lasts, what is read lies in the value under one of these keys. The judge wants to know."""
+        return _ANYWHERE
 
     def dec_pairs(self, data: Any, depth: int) -> list[tuple[Any, Any]]:
         if type(data) is not list:

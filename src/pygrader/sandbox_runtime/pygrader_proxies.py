@@ -444,6 +444,8 @@ class Missing:
     def _pg_fail(self, *_args: object, **_kwargs: object) -> Any:
         __tracebackhide__ = True
         self._pg_peer.foul = describe(self._pg_error)
+        if type(self._pg_error) is UnexpectedObjectError:  # a new one: its traceback holds this object
+            raise UnexpectedObjectError(*self._pg_error.args)
         raise self._pg_error.with_traceback(None)
 
     __call__ = __iter__ = __len__ = __bool__ = __getitem__ = __contains__ = __setattr__ = _pg_fail

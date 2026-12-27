@@ -37,13 +37,13 @@ _BIT_GENERATORS = ("PCG64", "PCG64DXSM", "MT19937", "Philox", "SFC64")
 # ---- what is inside an array --------------------------------------------------------------------
 
 
-def _write(codec: wire.Codec, a: Any, depth: int) -> dict[str, Any]:
+def write(codec: wire.Codec, a: Any, depth: int) -> dict[str, Any]:
     """The shape of an array and its bytes, or its fields, objects or texts one by one."""
     dtype, data = a.dtype, {"s": list(a.shape)}
     if a.nbytes > wire.MAX_RAW_BYTES:  # before any copy: ``np.broadcast_to`` makes terabytes of nothing
         raise wire.NotPlainError(f"value is too large to transfer ({a.nbytes} bytes)")
     if dtype.names is not None and dtype.itemsize:
-        return data | {"f": [[name, _write(codec, a[name], depth)] for name in dtype.names]}
+        return data | {"f": [[name, write(codec, a[name], depth)] for name in dtype.names]}
     if dtype.kind == "O":
         return data | {"o": codec.enc_all(a.reshape(-1).tolist(), depth)}
     if dtype.kind == "T" and dtype == np.dtypes.StringDType():
@@ -56,12 +56,12 @@ def _write(codec: wire.Codec, a: Any, depth: int) -> dict[str, Any]:
     return data | {"d": dtype.str, "b": codec.put(_bytes_of(a).data if a.size else b"")}
 
 
-def _read(codec: wire.Codec, data: dict[str, Any], depth: int) -> Any:
+def read(codec: wire.Codec, data: dict[str, Any], depth: int) -> Any:
     shape = tuple(data["s"])
     if not all(type(n) is int and n >= 0 for n in shape):
         raise wire.ProtocolError("malformed shape")
     if "f" in data:
-        return _read_fields([(name, _read(codec, part, depth)) for name, part in data["f"]], shape)
+        return _read_fields([(name, read(codec, part, depth)) for name, part in data["f"]], shape)
     if "o" in data:
         items = codec.dec_all(data["o"], depth)
         return np.fromiter(items, object, len(items)).reshape(shape)
@@ -125,12 +125,12 @@ def _has_wrong_letters(a: Any) -> bool:
     return bool(np.ascontiguousarray(a).reshape(-1).view(f"{a.dtype.byteorder}u4").max() > _LAST_LETTER)
 
 
-def _is_same(a: Any, b: Any) -> bool:
+def is_same(a: Any, b: Any) -> bool:
     """The same type, shape and bytes; in an array of objects, the same objects."""
     if a.shape != b.shape or a.dtype != b.dtype:
         return False
     if a.dtype.names is not None:
-        return all(_is_same(a[name], b[name]) for name in a.dtype.names)
+        return all(is_same(a[name], b[name]) for name in a.dtype.names)
     if a.dtype.kind == "T":
         return a.tolist() == b.tolist()
     if a.nbytes <= _SMALL or a.dtype.kind == "O":
@@ -145,11 +145,11 @@ class _Arrays(wire.Kind):
     """Shared like a list: a change on one side shows on the other."""
 
     def whole(self, codec: wire.Codec, value: Any, depth: int) -> dict[str, Any]:
-        data = {"t": "nd", "v": _write(codec, np.asarray(value), depth)}
+        data = {"t": "nd", "v": write(codec, np.asarray(value), depth)}
         if isinstance(value, np.ma.MaskedArray):
             mask, fill = np.ma.getmask(value), np.array(value.fill_value, value.dtype)
-            data |= {"c": "masked", "f": _write(codec, fill, depth), "h": int(value.hardmask)}
-            data["m"] = None if mask is np.ma.nomask else _write(codec, mask, depth)
+            data |= {"c": "masked", "f": write(codec, fill, depth), "h": int(value.hardmask)}
+            data["m"] = None if mask is np.ma.nomask else write(codec, mask, depth)
         elif isinstance(value, np.recarray):
             data["c"] = "recarray"
         elif isinstance(value, np.matrix) and value.ndim == 2:
@@ -161,12 +161,12 @@ class _Arrays(wire.Kind):
         return data
 
     def make(self, codec: wire.Codec, v: Any, data: dict[str, Any], depth: int) -> Any:
-        a = _read(codec, v, depth)
+        a = read(codec, v, depth)
         a = a if a.flags.owndata else a.copy()
         kind = data.get("c")
         if kind == "masked":
-            fill = _read(codec, data["f"], depth)
-            mask = np.ma.nomask if data["m"] is None else _read(codec, data["m"], depth).copy()
+            fill = read(codec, data["f"], depth)
+            mask = np.ma.nomask if data["m"] is None else read(codec, data["m"], depth).copy()
             a = np.ma.MaskedArray(a, mask, fill_value=fill[()], hard_mask=bool(data["h"]))
         elif kind == "recarray":
             a = a.view(np.recarray)
@@ -186,12 +186,12 @@ class _Arrays(wire.Kind):
         return copy
 
     def unchanged(self, value: Any, before: Any) -> bool:
-        if value.flags.writeable != before.flags.writeable or not _is_same(np.asarray(value), np.asarray(before)):
+        if value.flags.writeable != before.flags.writeable or not is_same(np.asarray(value), np.asarray(before)):
             return False
         return not isinstance(value, np.ma.MaskedArray) or (
             value.hardmask == before.hardmask
-            and _is_same(np.ma.getmaskarray(value), np.ma.getmaskarray(before))
-            and _is_same(*(np.array(x.fill_value, x.dtype) for x in (value, before)))
+            and is_same(np.ma.getmaskarray(value), np.ma.getmaskarray(before))
+            and is_same(*(np.array(x.fill_value, x.dtype) for x in (value, before)))
         )
 
     def is_another(self, value: Any, before: Any) -> bool:
@@ -236,7 +236,7 @@ def _can_be_unlocked(a: Any) -> bool:
 def _write_number(codec: wire.Codec, x: Any, depth: int) -> dict[str, Any]:
     if type(x) is np.int64 or (type(x) is np.float64 and math.isfinite(x)):
         return {"t": "ns", "v": x.item()}  # most of them, and five times quicker
-    data = {"t": "ns", "v": _write(codec, np.asarray(x), depth)}
+    data = {"t": "ns", "v": write(codec, np.asarray(x), depth)}
     return data | {"c": "record"} if isinstance(x, np.record) else data
 
 
@@ -245,7 +245,7 @@ def _read_number(codec: wire.Codec, v: Any, data: dict[str, Any], depth: int) ->
         return np.float64(v)
     if type(v) is int:
         return np.int64(v)
-    a = _read(codec, v, depth)
+    a = read(codec, v, depth)
     if a.ndim or a.dtype.kind == "O":  # an object would come here without a check of its place
         raise wire.ProtocolError("not a number")
     return a.view(np.recarray)[()] if "c" in data else a[()]
@@ -253,11 +253,11 @@ def _read_number(codec: wire.Codec, v: Any, data: dict[str, Any], depth: int) ->
 
 def _pack(codec: wire.Codec, values: list[Any]) -> dict[str, Any]:
     """``ys.append(ys[-1] + h * f(x))`` makes a list of thousands of these numbers."""
-    return {"t": "many", "v": _write(codec, np.array(values), 0)}
+    return {"t": "many", "v": write(codec, np.array(values), 0)}
 
 
 def _unpack(codec: wire.Codec, v: Any, _data: dict[str, Any], depth: int) -> list[Any]:
-    a = _read(codec, v, depth)
+    a = read(codec, v, depth)
     if a.ndim != 1 or a.dtype.kind not in _PACKED:
         raise wire.ProtocolError("malformed list of numbers")
     return list(a)
@@ -382,7 +382,7 @@ class _Polynomials(wire.Kind):
     def whole(self, codec: wire.Codec, value: Any, depth: int) -> dict[str, Any]:
         name = wire.container_kind(type(value)).__name__
         arrays, letter = self._parts(value)
-        return {"t": "poly", "c": name, "v": [_write(codec, a, depth) for a in arrays], "x": letter}
+        return {"t": "poly", "c": name, "v": [write(codec, a, depth) for a in arrays], "x": letter}
 
     def make(self, codec: wire.Codec, v: Any, data: dict[str, Any], depth: int) -> Any:
         value = object.__new__(_POLYNOMIALS[data["c"]])
@@ -395,13 +395,13 @@ class _Polynomials(wire.Kind):
 
     def unchanged(self, value: Any, before: Any) -> bool:
         arrays, letter = self._parts(value)
-        return letter == before[1] and all(map(_is_same, arrays, before[0]))
+        return letter == before[1] and all(map(is_same, arrays, before[0]))
 
     def refill(self, codec: wire.Codec, value: Any, data: dict[str, Any]) -> None:
         cls = wire.container_kind(type(value))
         if _POLYNOMIALS[data["c"]] is not cls or type(data["x"]) is not str:
             raise wire.ProtocolError("another polynomial")
-        arrays = [_read(codec, a, 1).copy() for a in data["v"]]
+        arrays = [read(codec, a, 1).copy() for a in data["v"]]
         if cls is np.poly1d:
             cls.__init__(value, *arrays, variable=data["x"])
             vars(value)["coeffs"] = arrays[0]  # with the zeros at the start, which ``p[2] = 0`` leaves

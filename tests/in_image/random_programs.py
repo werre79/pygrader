@@ -17,7 +17,10 @@ import numpy as np
 
 def act(x, k, v):
     """One change in place, which one depends on ``k``."""
-    if isinstance(x, np.ndarray):
+    if pd and isinstance(x, (pd.DataFrame, pd.Series, pd.api.extensions.ExtensionArray)):
+        try: act_on_table(x, k, v)
+        except (ValueError, KeyError, IndexError, TypeError): pass
+    elif isinstance(x, np.ndarray):
         if x.dtype.kind == "U": x[k % x.size] = str(v)[:2]
         elif k % 7 == 0 and x.ndim == 1: x[:] = x[::-1].copy()
         elif k % 7 == 1 and x.dtype.kind in "if": x += v
@@ -29,7 +32,28 @@ def act(x, k, v):
     elif isinstance(x, list): x.append(v) if k % 2 else x.reverse()
     elif isinstance(x, dict): x[k % 4] = v
 
+def act_on_table(x, k, v):
+    if isinstance(x, pd.api.extensions.ExtensionArray): x[k % len(x)] = [v, None][k % 2]
+    elif k % 11 == 0: x.iloc[k % len(x)] = v
+    elif k % 11 == 1: x.loc[len(x) + k % 3] = v
+    elif k % 11 == 2: x.index = [f"r{n}" for n in range(len(x))]
+    elif k % 11 == 3: x.index.name = f"i{v}"
+    elif isinstance(x, pd.Series):
+        if k % 11 == 4: x.name = str(v)
+        elif k % 11 < 7: x.sort_values(inplace=True)
+        else: x.iloc[0] = None
+    elif k % 11 == 4: x.columns = [f"{name}_" for name in x.columns]
+    elif k % 11 == 5: x[f"n{k % 3}"] = v
+    elif k % 11 == 6: x.sort_values(x.columns[0], inplace=True)
+    elif k % 11 == 7: x.drop(x.index[:1], inplace=True)
+    elif k % 11 == 8: x.insert(0, f"m{k % 4}", pd.array([v, None] * len(x))[:len(x)])
+    elif k % 11 == 9: x.fillna(0, inplace=True)
+    else: x.iloc[k % len(x), k % x.shape[1]] = None
+
 def show(x):
+    if pd and isinstance(x, pd.DataFrame): return f"T({x.index.name} {[(n, *map(show, pair)) for n, pair in enumerate(x.items())]})"
+    if pd and isinstance(x, pd.Series): return f"S({x.name} {x.dtype} {x.index.dtype} {x.index.tolist()} {x.tolist()})"
+    if pd and isinstance(x, pd.api.extensions.ExtensionArray): return f"E({x.dtype} {list(x)})"
     if isinstance(x, np.ndarray): return f"{x.dtype} {x.shape} {x.tolist()}"
     if isinstance(x, (list, tuple)): return "[" + ", ".join(map(show, x)) + "]"
     if isinstance(x, dict): return "{" + ", ".join(f"{k!r}: {show(y)}" for k, y in x.items()) + "}"
@@ -42,6 +66,8 @@ def start(seed):
     rng = np.random.default_rng(seed)
     kept[:] = [rng.integers(0, 9, 4), rng.integers(0, 9, (3, 3)).astype(float), np.array([True, False, True]),
                np.array(["a", "bc"]), np.array([None, [1], "x"], object), [1, 2], {"x": np.arange(3)}]
+    if pd: kept[-3:] = [pd.DataFrame({"a": rng.integers(0, 9, 3), "b": [0.5, None, 2.5], "s": ["x", None, "y"]}),
+                        pd.Series([3.0, 1.0, 2.0], name="s"), pd.array([1, None, 3]), [1, 2], {"x": np.arange(3)}]
 def get(i): return kept[i % len(kept)]
 def both(i, j): return get(i), [get(j)]
 def keep(x): kept.append(x)
@@ -85,15 +111,17 @@ def _steps(seed: int) -> str:
     return "\n    ".join([*lines, "return finish(held)\n"])
 
 
-def write(seeds: Iterable[int], monkeypatch: Any) -> tuple[str, str, dict[int, str]]:
-    """The submission, its tests, and what each test has to see: the result in one process."""
-    program, seeds = COMMON + PROGRAM, list(seeds)
-    suite = COMMON + SUITE + "\n".join(map(_steps, seeds))
+def write(seeds: Iterable[int], monkeypatch: Any, *, tables: bool = False) -> tuple[str, str]:
+    """The submission and its tests. Each one compares the result with that of one process."""
+    common = ("import pandas as pd" if tables else "pd = None") + COMMON
+    program, seeds = common + PROGRAM, list(seeds)
+    suite = common + SUITE + "\n".join(map(_steps, seeds))
     solution: Any = types.ModuleType("solution")
     exec(program, vars(solution))  # noqa: S102 - its text is above
     monkeypatch.setitem(sys.modules, "solution", solution)
     space: dict[str, Any] = {}
     exec(suite, space)  # noqa: S102
     expected = {seed: space[f"run_{seed}"]() for seed in seeds}
+    assert len(set(expected.values())) > 0.9 * len(seeds)
     tests = "".join(f"def test_{seed}(): assert run_{seed}() == EXPECTED[{seed}]\n" for seed in seeds)
-    return program, f"{suite}\nEXPECTED = {expected!r}\n{tests}", expected
+    return program, f"{suite}\nEXPECTED = {expected!r}\n{tests}"

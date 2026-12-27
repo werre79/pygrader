@@ -1,4 +1,4 @@
-"""Whatever bytes the submission's process sends in place of an array, the judge reads or refuses them.
+"""Whatever bytes the submission's process sends in place of an array or a table, the judge reads or refuses them.
 
 Runs inside the image, see ``test_libraries_integration.py``.
 """
@@ -21,14 +21,17 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+import pandas as pd
 import pygrader_arrays
+import pygrader_tables
 import pygrader_wire as wire
 import pytest
 from local_pair import passed, run_local, write_files
 
 pygrader_arrays.register()
+pygrader_tables.register()
 
-SAMPLES: list[Any] = [
+ARRAYS: list[Any] = [
     np.arange(12.0).reshape(3, 4),
     np.array([1, 2, 3], "i4"),
     np.array([True, False]),
@@ -54,9 +57,44 @@ SAMPLES: list[Any] = [
     np.dtype([("a", "i4"), ("b", "f8")]),
     [np.float64(x) for x in range(20)],
 ]
+DAYS = pd.date_range("2026-01-01", periods=3)
+TABLES: list[Any] = [
+    pd.DataFrame({"a": [1, 2, 3], "b": [0.5, None, 2.5], "s": ["x", None, "ї"], "o": [1, "a", None]}),
+    pd.DataFrame({"d": DAYS, "z": DAYS.tz_localize("Europe/Kyiv"), "e": DAYS - DAYS[0]}, index=DAYS),
+    pd.DataFrame({"i": pd.array([1, None, 3]), "f": pd.array([0.5, None, 1]), "b": pd.array([True, None, False])}),
+    pd.DataFrame({"c": pd.Categorical(["b", None, "a"], ordered=True), "p": pd.period_range("2026", periods=3, freq="M")}),
+    pd.DataFrame({"v": pd.interval_range(0, 3), "s": pd.arrays.SparseArray([0, 0, 1])}, index=["x", "y", "z"]),
+    pd.DataFrame([[1, 2], [3, 4]], columns=pd.MultiIndex.from_tuples([("a", 1), ("b", 2)], names=["p", None])),
+    pd.Series([1.5, 2.5], index=pd.MultiIndex.from_tuples([("a", 1), (None, 2)]), name=("x", 1)),
+    pd.Series(["a", None], dtype="string", name="s"),
+    pd.Series([pd.Timestamp("2026", tz="UTC"), pd.NaT]),
+    pd.Series([1, 2, 1]).astype("category"),
+    pd.array(["a", None]),
+    pd.array([1, None]),
+    pd.interval_range(pd.Timestamp("2026"), periods=2).array,
+    pd.arrays.SparseArray([0.5, np.nan]),
+    DAYS,
+    pd.date_range("2026", periods=4, freq="W-SUN", tz="Asia/Tokyo", name="d"),
+    pd.period_range("2026", periods=2, freq="2h"),
+    pd.CategoricalIndex(["a", "b"]),
+    pd.RangeIndex(3, name="r"),
+    pd.timedelta_range("1h", periods=3),
+    pd.Timestamp("2026-01-01T00:00+03:00"),
+    pd.Timestamp("2026-01-01", tz="Europe/Kyiv"),
+    pd.Timedelta(5, "s"),
+    pd.Period("2026Q1"),
+    pd.Interval(0, 1.5, closed="both"),
+    [pd.NaT, pd.NA],
+    pd.CategoricalDtype([1, 2], ordered=True),
+    pd.DatetimeTZDtype(tz="Europe/Kyiv"),
+]
+SAMPLES = {"arrays": ARRAYS, "tables": TABLES}
 WORDS = """<f8 >f8 |O <U1 <U4 <U999999999 |S0 |S9 |b1 <M8[ns] <M8[Y] <M8[999999999Y] <m8 <f2 <c16 <f16 |V3 StringDType nd ns many
 rng poly masked matrix recarray Generator RandomState PCG64 MT19937 Philox numpy.sin numpy.float64 numpy.memmap Polynomial x
 named poly1d 1e999 nan D T O""".split() + ["", "x" * 50, "\ud800", "\0"]  # noqa: SIM905
+WORDS += """table series parray index stamp span period interval gap pdtype names numpy masked text time category sparse
+D ME W-SUN 2h B C ns 999999999D Q-DEC Y infer both left Europe/Kyiv UTC ../../etc/passwd Europe dateutil/UTC s us block
+pandas.DataFrame pandas.read_pickle NA NaT""".split()  # noqa: SIM905
 NUMBERS = [0, 1, -1, 2, 3, 7, 255, 2**31 - 1, 2**31, 2**32, 2**62, 2**63 - 1, -(2**63), 2**64, 1e308, -0.0, 0.5, float(2**60)]
 
 
@@ -120,13 +158,18 @@ def _use(value: Any, depth: int = 0) -> None:
         for item in value[:3] if depth < 3 else ():
             _use(item, depth + 1)
         return
-    if isinstance(value, np.ndarray) and max(value.shape, default=0) > 10**6:
+    if max(getattr(value, "shape", ()), default=0) > 10**6:
         return
     uses: list[Callable[[Any], Any]] = [
         repr, str, hash, lambda x: x == x.copy(), lambda x: x + 1, lambda x: x.sum(), lambda x: x.max(), lambda x: x.mean(), lambda x: x[0],
         lambda x: x.copy(), lambda x: x.tolist(), lambda x: x.astype(str), lambda x: x.random(3), lambda x: x.normal(), lambda x: x(3),
         lambda x: np.asarray(x).astype(object), lambda x: np.sort(x), lambda x: wire.Codec().message(x),
     ]  # fmt: skip
+    if type(value).__module__.startswith("pandas"):
+        uses += [
+            lambda x: x.equals(x), lambda x: x.to_dict(), lambda x: x.sort_index(), lambda x: x.reset_index(), lambda x: x.isna(),
+            lambda x: x.unique(), lambda x: x.iloc[-1], lambda x: x.T, lambda x: x.to_string(), lambda x: x.start_time, lambda x: x.array,
+        ]  # fmt: skip
     for use in uses:
         with contextlib.suppress(Exception):  # a wrong use of a value is an ordinary error of a test
             use(value)
@@ -156,12 +199,12 @@ def _in_own_process(work: Callable[[], str], seconds: int) -> str:
     return answer if status == 0 else f"its process ended with {status}"
 
 
-def _spoiled_values(seeds: range) -> str:
+def _spoiled_values(samples: list[Any], seeds: range) -> str:
     """Values are sent, spoiled on the way, and read."""
     before, read = _memory_mb(), 0
     for seed in seeds:
         r = random.Random(seed)
-        value = r.choice(SAMPLES) if r.random() < 0.8 else [r.choice(SAMPLES), r.choice(SAMPLES)]
+        value = r.choice(samples) if r.random() < 0.8 else [r.choice(samples), r.choice(samples)]
         tree, raw = _split(wire.Codec().message(value))
         if r.random() < 0.75:
             _spoil(r, tree)
@@ -177,7 +220,14 @@ def _spoiled_values(seeds: range) -> str:
 
 
 def _change(r: random.Random, value: Any) -> None:
-    if isinstance(value, np.ndarray) and value.size and value.flags.writeable:
+    if isinstance(value, pd.DataFrame):
+        value.iloc[0, r.randrange(value.shape[1])] = value.iloc[-1, 0]
+        value.columns = [*value.columns[1:], "new"]
+    elif isinstance(value, pd.Series):
+        value.iloc[0], value.name = value.iloc[-1], "new"
+    elif isinstance(value, pd.api.extensions.ExtensionArray):
+        value[0] = value[-1]
+    elif isinstance(value, np.ndarray) and value.size and value.flags.writeable:
         value[...] = np.roll(value, 1)
         value.flat[r.randrange(value.size)] = value.flat[0]
     elif isinstance(value, list):
@@ -188,10 +238,10 @@ def _change(r: random.Random, value: Any) -> None:
         value[1] = 7
 
 
-def _spoiled_changes(seeds: range) -> str:
+def _spoiled_changes(samples: list[Any], seeds: range) -> str:
     """Two values are shared, one side changes them, and the message about the changes is spoiled."""
     before, read = _memory_mb(), 0
-    shared = [sample for sample in SAMPLES if wire.container_kind(type(sample))]
+    shared = [sample for sample in samples if wire.container_kind(type(sample))]
     for seed in seeds:
         r = random.Random(seed)
         here, there = wire.Codec(), wire.Codec()
@@ -199,7 +249,8 @@ def _spoiled_changes(seeds: range) -> str:
         tree, raw = _split(here.message(values))
         held = there.unpack(tree | {"raw": raw})
         for value in values:
-            _change(r, value)
+            with contextlib.suppress(TypeError, ValueError):  # not every column may have every value
+                _change(r, value)
         tree, raw = _split(here.message(None))
         if "m" not in tree:
             continue
@@ -216,9 +267,10 @@ def _spoiled_changes(seeds: range) -> str:
     return f"{read} read, {_memory_mb() - before} MB"
 
 
+@pytest.mark.parametrize("samples", SAMPLES)
 @pytest.mark.parametrize("spoiled", [_spoiled_values, _spoiled_changes])
-def test_spoiled_messages(spoiled: Callable[[range], str]) -> None:
-    answer = _in_own_process(lambda: spoiled(range(1500)), 50)
+def test_spoiled_messages(spoiled: Callable[[list[Any], range], str], samples: str) -> None:
+    answer = _in_own_process(lambda: spoiled(SAMPLES[samples], range(1500)), 50)
     words = answer.split()
     assert words[1:2] == ["read,"] and int(words[0]) > 100 and int(words[2]) < 150, answer
 
@@ -230,7 +282,17 @@ def _array(shape: list[int], dtype: str, size: int = 0) -> dict[str, Any]:
     return {"s": shape, "d": dtype, "b": [0, size]}
 
 
+def _names(size: int) -> dict[str, Any]:
+    return {"n": [None], "r": [0, size, 1]}
+
+
+def _table(column: dict[str, Any], rows: int) -> dict[str, Any]:
+    return {"t": "table", "i": [_names(1), _names(rows)], "v": [column]}
+
+
 _GENERATOR = _split(wire.Codec().message(np.random.Generator(np.random.MT19937(3))))[0]["v"]
+_NUMBER = {"k": "numpy", "v": _array([], "<f8", 8)}
+_CODES = {"k": "category", "v": _array([1], "|i1", 1), "o": 0}
 SHORT: dict[str, tuple[Any, int]] = {  # the value of a message, and how many bytes come beside it
     "letters of no width": ({"t": "nd", "v": _array([10**9], "|S0")}, 0),
     "text of no width": ({"t": "nd", "v": _array([10**9], "<U0")}, 0),
@@ -241,6 +303,16 @@ SHORT: dict[str, tuple[Any, int]] = {  # the value of a message, and how many by
     "the same bytes again and again": ([{"t": "nd", "v": _array([10**6], "<f8", 8 * 10**6)}] * 1000, 8 * 10**6),
     "a million digits": ({"t": "ns", "v": {"s": [], "g": [["9" * 10**6]]}}, 0),
     "many generators": ([_GENERATOR] * 1500, 0),
+    "one number for a long column": (_table(_NUMBER, 2**31 - 1), 8),
+    "one item for a long column": (_table({"k": "numpy", "v": _array([1], "<f8", 8)}, 2**31 - 1), 8),
+    "one number for a long row": ({"t": "series", "i": [_names(2**31 - 1)], "n": [None], "v": [_NUMBER]}, 8),
+    "a table in a column": (_table({"k": "numpy", "v": _array([1, 1], "<f8", 8)}, 1), 8),
+    "a day for each nanosecond": (
+        {"t": "index", "v": {"n": [None], "v": {"k": "time", "v": _array([2], "<M8[ns]", 16), "z": None}, "f": "ns"}}, 16,
+    ),
+    "billions of categories": (_table(_CODES | {"c": _names(2**31 - 1)}, 1), 1),
+    "many categories in many columns": ([_table(_CODES | {"v": _array([0], "|i1"), "c": _names(500_000)}, 0)] * 2000, 0),
+    "billions of levels": ({"t": "index", "v": {"n": [None] * 2, "l": [_names(2**31 - 1)] * 2, "c": [_array([1], "|i1", 1)] * 2}}, 1),
 }
 
 
@@ -263,6 +335,7 @@ def test_short_message_costs_little(name: str) -> None:
 
 # ---- only plain data has a name -----------------------------------------------------------------
 
+PANDAS = ("numpy", "pandas")
 BY_NAME = """
 import gc, json, struct
 
@@ -283,15 +356,17 @@ def table():
         ("builtins.int", "protocol"),
         ("numpy.memmap", "protocol"),
         ("numpy.load", "protocol"),
+        ("pandas.Timestamp", "ok"),
+        ("pandas.read_pickle", "protocol"),
     ],
 )
 def test_names_of_other_classes(tmp_path: Path, name: str, state: str) -> None:
     """The submission may name the classes of numbers and functions such as ``numpy.sin``, nothing else."""
-    suite = "import solution\ndef test_kind(): assert solution.table()['kind'](3) == 3\n"
-    tests = write_files(tmp_path / "suite", suite, "test_t.py")
+    suite = "import solution\ndef test_kind(): assert solution.table()['kind'](3) in (3, pd.Timestamp(3))\n"
+    tests = write_files(tmp_path / "suite", f"import pandas as pd\n{suite}", "test_t.py")
     reference = "class Kind:\n    def __new__(cls, x): return x\ndef table(): return {'kind': Kind}\n"
-    trial = run_local(write_files(tmp_path / "reference", reference), tests, libraries=("numpy",))
+    trial = run_local(write_files(tmp_path / "reference", reference), tests, libraries=PANDAS)
     assert passed(trial) == {"test_kind"}
     program = write_files(tmp_path / "program", f"NAME = {name!r}\n{BY_NAME}")
-    report = run_local(program, tests, contract=trial["contract"], libraries=("numpy",))
+    report = run_local(program, tests, contract=trial["contract"], libraries=PANDAS)
     assert (report["state"], passed(report)) == (state, {"test_kind"} if state == "ok" else set())

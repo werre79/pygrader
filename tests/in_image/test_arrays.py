@@ -6,7 +6,6 @@ Runs inside the image, see ``test_libraries_integration.py``. The two programs a
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
 
 import kinds
 import numpy as np
@@ -15,6 +14,7 @@ import pygrader_wire as wire
 import pytest
 import random_programs
 from local_pair import (
+    everywhere,
     outcomes,
     passed,
     plain_pytest,
@@ -25,39 +25,19 @@ from local_pair import (
 NUMPY = ("numpy",)
 
 
-def _everywhere(root: Path, program: str, suite: str) -> dict[str, object]:
-    """The report of the trial run. Every test passes there, in one process and in the next run as well."""
-    tests = write_files(root / "suite", suite, "test_t.py")
-    solution = write_files(root / "reference", program)
-    assert set(plain_pytest(solution, tests).values()) == {"passed"}
-    report = run_local(solution, tests, libraries=NUMPY)
-    _all_passed(report)
-    _all_passed(run_local(solution, tests, libraries=NUMPY, contract=report["contract"]))
-    return report
-
-
-def _all_passed(report: dict[str, Any]) -> None:
-    failed = {test["name"]: test["message"] for test in report["tests"] if test["outcome"] != "passed"}
-    assert (failed, report["state"], report["errors"]) == ({}, "ok", [])
-
-
 def test_every_kind_of_value(tmp_path: Path) -> None:
     head = 'import warnings\nimport numpy as np\nwarnings.simplefilter("ignore")\n'
     kinds.check(kinds.both_ways(tmp_path, kinds.NUMPY, head, NUMPY), kinds.DIFFERENT)
+    pygrader_arrays.register()
+    assert kinds.sent_again(kinds.NUMPY, head) == []
 
 
 # ---- one array on both sides --------------------------------------------------------------------
 
 
 def test_random_programs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    program, suite, expected = random_programs.write(range(100), monkeypatch)
-    assert len(set(expected.values())) > 90
-    tests = write_files(tmp_path / "suite", suite, "test_t.py")
-    solution = write_files(tmp_path / "program", program)
-    report = run_local(solution, tests, libraries=NUMPY, budget_s=40)
-    _all_passed(report)
-    _all_passed(run_local(solution, tests, libraries=NUMPY, budget_s=40, contract=report["contract"]))
-    assert len(report["tests"]) == 100
+    program, suite = random_programs.write(range(100), monkeypatch)
+    everywhere(tmp_path, program, suite, libraries=NUMPY, budget_s=40)
 
 
 SHARED_PROGRAM = """
@@ -173,7 +153,7 @@ def test_no_warnings():
 
 
 def test_slices_and_in_place_changes(tmp_path: Path) -> None:
-    _everywhere(tmp_path, SHARED_PROGRAM, SHARED_SUITE)
+    everywhere(tmp_path, SHARED_PROGRAM, SHARED_SUITE, libraries=NUMPY)
 
 
 def test_an_array_inside_itself(tmp_path: Path) -> None:
@@ -316,7 +296,7 @@ def lagrange(x, y): return Yes([5.0, 5.0])
 
 def test_polynomials(tmp_path: Path) -> None:
     """The judge has the coefficients and counts with them itself."""
-    report = _everywhere(tmp_path, POLYNOMIALS, POLYNOMIAL_SUITE)
+    report = everywhere(tmp_path, POLYNOMIALS, POLYNOMIAL_SUITE, libraries=NUMPY)
     program = write_files(tmp_path / "agrees", POLYNOMIALS + AGREEING)
     assert {"test_call", "test_equal", "test_minus"} <= {
         name for name, verdict in plain_pytest(program, tmp_path / "suite").items() if verdict == "passed"

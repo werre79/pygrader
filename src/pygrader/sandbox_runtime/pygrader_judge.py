@@ -391,6 +391,15 @@ class StudentPeer(wire.Codec):
         self._places = places
         return values
 
+    @contextlib.contextmanager
+    def at(self, *keys: object) -> Iterator[None]:
+        steps = ("[*]" if key is wire.ANY else "[key]" if key is wire.KEY else f"[{key_text(key)}]" for key in keys)
+        way, self._way = self._way, (self._way, tuple(steps))
+        try:
+            yield
+        finally:
+            self._way = way
+
     def dec_pairs(self, data: Any, depth: int) -> list[tuple[Any, Any]]:
         if type(data) is not list:
             raise wire.ProtocolError("expected a list of pairs")

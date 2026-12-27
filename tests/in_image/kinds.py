@@ -6,9 +6,13 @@ an answer in words for the one test that needs such a value, never the end of th
 
 from __future__ import annotations
 
+import contextlib
+import socket
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import Any
 
+import pygrader_wire as wire
 from local_pair import run_local, write_files
 
 NUMPY = """
@@ -147,6 +151,230 @@ np
 np.linalg
 """
 
+PANDAS_HEAD = """
+import datetime, decimal, warnings, zoneinfo
+import dateutil.tz
+import numpy as np
+import pandas as pd
+warnings.simplefilter("ignore")
+F = pd.DataFrame({"a": [1, 2, 3], "b": [.5, 1.5, 2.5], "s": ["x", "y", "x"]})
+D = pd.date_range("2026-01-01", periods=4)
+"""
+PANDAS = """
+F
+pd.DataFrame()
+F.iloc[:0]
+F[[]]
+pd.DataFrame(index=[1, 2])
+pd.DataFrame(columns=["a", "b"])
+F.set_index("s")
+F[F.a > 1]
+F.sort_values("b", ascending=False)
+F.T
+F.describe()
+F.describe(include="all")
+F.groupby("s")[["a", "b"]].mean()
+F.groupby("s").agg({"a": ["min", "max"]})
+F.pivot(index="a", columns="s", values="b")
+pd.crosstab(F.a, F.s)
+F.merge(pd.DataFrame({"s": ["x"], "g": [1]}), how="left")
+F[["a", "b"]].corr()
+F.isna()
+F.convert_dtypes()
+pd.concat([F, F], axis=1)
+pd.concat([F, F], keys=["p", "q"])
+pd.DataFrame([[1, 2]], columns=pd.MultiIndex.from_tuples([("a", "b"), ("a", "c")], names=["p", "q"]))
+pd.DataFrame([[1]], columns=[5])
+pd.DataFrame([[1, 2]], columns=pd.Index([("t", 1), "u"], tupleize_cols=False))
+pd.DataFrame(np.arange(6).reshape(2, 3))
+pd.DataFrame(np.arange(6).reshape(2, 3), dtype="Int64")
+pd.DataFrame({"a": np.arange(3, dtype="i4"), "b": np.arange(3, dtype="f4"), "c": np.arange(3, dtype="u1"), "d": np.arange(3, dtype="f2")})
+pd.DataFrame({"b": [True, False], "n": [True, None]})
+pd.DataFrame({"o": [1, "a", None, [1, 2], 2.5]})
+pd.DataFrame({"o": [{"a": 1}, [1], np.arange(2), (1, "b")]})
+pd.DataFrame({"o": [F, F.a, F.index]})
+pd.DataFrame({"n": [np.nan, None, "x"]}, dtype=object)
+pd.DataFrame({"n": ["x", "y"], "m": ["z", "t"]}, dtype=object)
+pd.DataFrame({"b": [b"x"], "d": [decimal.Decimal("1.5")], "e": [datetime.date(2020, 1, 1)], "t": [datetime.time(1, 2)]})
+pd.DataFrame({"d": [datetime.datetime(2020, 1, 1)]})
+pd.DataFrame({"d": D, "v": range(4), "e": D})
+pd.DataFrame({"v": range(4)}, index=D)
+pd.DataFrame({"d": D.tz_localize("Europe/Kyiv")})
+pd.DataFrame({"d": pd.Series(D).diff()})
+pd.DataFrame({"d": pd.to_datetime(["2026-01-01 10:00:01"])})
+pd.DataFrame({"p": pd.period_range("2026-01", periods=3, freq="M")})
+pd.DataFrame({"c": pd.Categorical(["b", "a", None], categories=["b", "a"], ordered=True)})
+pd.DataFrame({"c": pd.Categorical([1, 2, None])})
+pd.DataFrame({"c": pd.cut([1, 5, 9], 3)})
+pd.DataFrame({"a": pd.array([1, None, 3]), "b": pd.array([True, None, False]), "c": pd.array([.5, None, 1])})
+pd.DataFrame({"s": pd.array(["a", None], dtype="string"), "t": ["b", None]})
+pd.DataFrame({"x": [1 + 2j]})
+pd.DataFrame({"s": ["ї", "\U0001f600", "\\ud800", ""]})
+F.a
+F.s
+F.b.rename(5)
+F.loc[1]
+F.a.value_counts()
+F.s.value_counts(normalize=True)
+F.a.value_counts(bins=2)
+F.dtypes
+F.convert_dtypes().dtypes
+F.memory_usage()
+pd.Series([], dtype="float64")
+pd.Series([], dtype=object)
+pd.Series(["a", None], dtype=object)
+pd.Series([1, 2], index=["a", "b"], name=("x", 1))
+pd.Series([1.5, None], dtype="Float32")
+pd.Series([1], dtype="uint16")
+pd.Series([1, None], dtype="UInt8")
+pd.Series([0.1], dtype="float16")
+pd.Series(np.array([1.5], "g"))
+pd.Series([1.5, np.inf, -0.0, np.nan])
+pd.Series([0.0, np.nan, 1], dtype="Sparse[float]")
+pd.Series([True, False, True], dtype="Sparse[bool]")
+pd.Series(pd.arrays.SparseArray([0, 0, 1]))
+pd.Series(["a", None], dtype="str")
+pd.Series([pd.Timestamp("2020", tz="UTC"), pd.Timestamp("2021", tz="Asia/Tokyo")])
+pd.Series([pd.Timedelta("1s"), None])
+pd.Series([None, None])
+pd.Series([1, 2], index=[1.5, None])
+pd.Series({("a", 1): 2})
+pd.Series(range(4), index=D).resample("2D").sum()
+pd.Series([1, 2], index=pd.period_range("2026-01", periods=2, freq="M"))
+pd.Series([pd.NA, pd.NaT, None, np.nan], dtype=object)
+pd.Index([])
+pd.Index([1, 2], name="n")
+pd.Index(["a", "b"])
+pd.Index(["a", "b"], dtype=object)
+pd.Index(["a"], name=("x", 1))
+pd.Index([1, "a", None])
+pd.Index([1.5, None])
+pd.Index([True, False])
+pd.Index([1j])
+pd.Index([], dtype=object)
+pd.Index([1, None], dtype="Int64")
+pd.Index([1, 2], dtype="uint8")
+pd.Index([decimal.Decimal("1.5")])
+pd.RangeIndex(3)
+pd.RangeIndex(5, 0, -2, name="r")
+pd.CategoricalIndex(["a", "b"], ordered=True)
+pd.MultiIndex.from_tuples([("a", 1), (None, 2)])
+pd.MultiIndex.from_product([D[:2], ["x"]], names=["d", None])
+pd.MultiIndex.from_arrays([[], []])
+F.groupby(["s", "a"]).sum().index[1:]
+D
+D[::2]
+D[[0, 1]]
+D.tz_localize("UTC")
+pd.date_range("2020", periods=3, freq="B")
+pd.date_range("2020", periods=3, freq="2h")
+pd.date_range("2020", periods=3, freq="W-SUN")
+pd.date_range("2020", periods=3, freq="ME", name="m")
+pd.date_range("2020", periods=3, freq="QS")
+pd.date_range("2020", periods=3, freq="90min", unit="s")
+pd.date_range("2020", periods=3, tz="+03:00")
+pd.date_range("2020", periods=3, tz=zoneinfo.ZoneInfo("UTC"))
+pd.date_range("2020", periods=5, tz="Europe/Kyiv")
+pd.date_range("2020-10-25", periods=30, freq="h", tz="Europe/Kyiv")
+pd.date_range("2020-10-24", periods=3, freq="D", tz="Europe/Kyiv")
+pd.date_range("2020", periods=3, freq=pd.DateOffset(months=1))
+pd.date_range("2020", periods=3).tz_localize(dateutil.tz.gettz("Europe/Kyiv"))
+pd.DatetimeIndex(["2020-01-01", None])
+pd.timedelta_range("1h", periods=3)
+pd.TimedeltaIndex(["1h", None])
+pd.period_range("2020", periods=2, freq="Q-DEC")
+pd.period_range("2020", periods=2, freq="W-SUN")
+pd.period_range("2020", periods=2, freq="Y")
+pd.period_range("2020", periods=2, freq="2h")
+pd.PeriodIndex(["2020-01", None], freq="M")
+pd.interval_range(0, 3)
+pd.interval_range(pd.Timestamp("2020"), periods=2)
+pd.interval_range(pd.Timestamp("2020", tz="Europe/Kyiv"), periods=2)
+pd.IntervalIndex.from_breaks([0, 1.5, 2], closed="both")
+pd.IntervalIndex.from_tuples([(0, 1), None])
+F.s.unique()
+F.s.array
+F.a.array
+F.a.values
+F.convert_dtypes().s.unique()
+F.values
+F.to_records()
+D.array
+D.values
+pd.array([1, None])
+pd.array([1.5, None])
+pd.array([True, None])
+pd.array(["a", None])
+pd.array(["a", None], dtype="string")
+pd.Categorical(["a", "b", "a"])
+pd.cut([1, 5, 9], 3)
+pd.period_range("2020", periods=2, freq="M").array
+pd.interval_range(0, 3).array
+pd.arrays.SparseArray([0, 0, 1])
+pd.arrays.SparseArray([0.5, np.nan], kind="block")
+pd.Timestamp("2020-01-01")
+pd.Timestamp("2020-01-01T00:00:00.123456789")
+pd.Timestamp("2020-01-01", tz="Europe/Kyiv")
+pd.Timestamp("2020-10-25 00:30", tz="UTC").tz_convert("Europe/Kyiv")
+pd.Timestamp("2020-10-25 01:30", tz="UTC").tz_convert("Europe/Kyiv")
+pd.Timestamp("2020-01-01T00:00+03:00")
+pd.Timestamp("2020-01-01", tz=datetime.timezone.utc)
+pd.Timestamp("2020-01-01", tz=zoneinfo.ZoneInfo("Asia/Tokyo"))
+pd.Timestamp("2020-01-01", tz=zoneinfo.ZoneInfo("UTC"))
+pd.Timestamp("2020-01-01", tz=datetime.timezone(datetime.timedelta(hours=3), "X"))
+pd.Timestamp("2020-01-01", tz=dateutil.tz.gettz("Europe/Kyiv"))
+pd.Timestamp(5, unit="s")
+pd.Timestamp.max
+pd.Timedelta("-1 days 2:00:00.000000001")
+pd.Timedelta(5, "s")
+pd.Timedelta.min
+pd.Period("2020Q1")
+pd.Period("2020-01-01", freq="W-SUN")
+pd.Interval(0, 1.5)
+pd.Interval(pd.Timestamp("2020"), pd.Timestamp("2021"), closed="both")
+pd.NaT
+pd.NA
+[pd.NA, pd.NaT, None, np.nan]
+[pd.Timestamp("2020")] * 20
+F.a.dtype
+F.s.dtype
+pd.Int64Dtype()
+pd.BooleanDtype()
+pd.StringDtype()
+pd.CategoricalDtype(["a"])
+pd.CategoricalDtype([1, 2], ordered=True)
+pd.CategoricalDtype()
+pd.DatetimeTZDtype(tz="Europe/Kyiv")
+pd.PeriodDtype("M")
+pd.IntervalDtype("int64", "right")
+pd.SparseDtype(float)
+F.a.array.dtype
+F.to_dict()
+F.to_dict("records")
+F.to_numpy()
+F.shape
+F.columns.names
+list(F.iterrows())
+list(F.itertuples())
+pd.DataFrame
+pd.Series
+pd.Timestamp
+pd.errors.EmptyDataError
+pd.errors.EmptyDataError("x")
+F.groupby("a")
+F.rolling(2)
+F.loc
+F.s.str
+F.iterrows()
+F.items()
+pd.Grouper(key="a")
+pd.offsets.MonthEnd()
+pd.DateOffset(months=1)
+pd.read_csv
+pd.isna
+pd
+"""
+
 # Shown instead of the value: to the test when the program returns it, to the program when the test
 # passes it. None where the value arrives as it is.
 STAND_IN = "pygrader_proxies.", "a test cannot pass an object of type"
@@ -186,10 +414,43 @@ DIFFERENT = {
     "np.linalg": ("ModuleName", "a test cannot pass an object of type"),
 }
 
-COMPARE = """
-import re
+_OF_PANDAS = "pygrader_proxies.", "a test cannot pass an object of type"
+DIFFERENT_TABLES = {
+    'pd.date_range("2020", periods=3).tz_localize(dateutil.tz.gettz("Europe/Kyiv"))': ("cannot transfer the time zone tzfile(",) * 2,
+    'pd.Timestamp("2020-01-01", tz=dateutil.tz.gettz("Europe/Kyiv"))': ("cannot transfer the time zone tzfile(",) * 2,
+    "pd.CategoricalDtype()": ("cannot transfer the type category",) * 2,
+    # The same dates. Such a step has no short name, so it is left out.
+    'pd.date_range("2020", periods=3, freq=pd.DateOffset(months=1))': ("dtype='datetime64[us]', freq=None)",) * 2,
+    'F.groupby("a")': _OF_PANDAS,
+    "F.rolling(2)": _OF_PANDAS,
+    "F.loc": ("pygrader_proxies.StudentFunction", "builtins.function"),
+    "F.s.str": _OF_PANDAS,
+    'pd.Grouper(key="a")': _OF_PANDAS,
+    "pd.offsets.MonthEnd()": _OF_PANDAS,
+    "pd.DateOffset(months=1)": _OF_PANDAS,
+    "F.iterrows()": ("pygrader_proxies.StudentGenerator", "JudgeIterator"),
+    "F.items()": ("pygrader_proxies.StudentGenerator", "JudgeIterator"),
+    "pd.read_csv": ("pygrader_proxies.StudentFunction", None),
+    "pd.isna": ("pygrader_proxies.StudentFunction", None),
+    "pd": ("ModuleName", "a test cannot pass an object of type"),
+}
 
-def text(x): return re.sub(" at 0x[0-9a-fA-F]+", "", repr(x))
+COMPARE = """
+import re, sys
+
+def text(x):
+    pd = sys.modules.get("pandas")
+    if pd and isinstance(x, pd.DataFrame):
+        x = [text(x.index), text(x.columns), *(text(x.iloc[:, n].array) for n in range(x.shape[1]))]
+    elif pd and isinstance(x, pd.Series):
+        x = [x.name, text(x.index), text(x.array)]
+    elif pd and isinstance(x, pd.MultiIndex):
+        x = [x, *map(text, x.levels), *x.codes, x.names]
+    elif pd and isinstance(x, pd.Index | pd.api.extensions.ExtensionArray):
+        x = [x, x.dtype, list(map(text, x))]
+    elif isinstance(x, list | tuple):
+        x = [type(x).__name__, *map(text, x)]
+    return re.sub(" at 0x[0-9a-fA-F]+", "", repr(x))
 def difference(x, y):
     same = type(x) is type(y) and text(x) == text(y) and getattr(x, "dtype", None) == getattr(y, "dtype", None)
     if isinstance(y, Exception): same = same and str(x) == str(y)
@@ -241,3 +502,22 @@ def check(found: dict[str, tuple[str | None, str | None]], different: dict[str, 
     }
     equal = sorted(set(different) - set(found))
     assert (wrong, equal) == ({}, []), "\n".join([*(f"{code}: {got}" for code, got in wrong.items()), *equal])
+
+
+def sent_again(values: str, head: str) -> list[str]:
+    """The values that a side sends for the second time, as if somebody had changed them there."""
+    space: dict[str, Any] = {}
+    exec(head, space)  # noqa: S102
+    found = []
+    for code in values.strip().splitlines():
+        value = eval(code, space)
+        here, there = wire.Codec(), wire.Codec()
+        with contextlib.suppress(wire.NotPlainError):
+            one, other = socket.socketpair()
+            with one, other:
+                wire.send_frame(one, here.message(value))
+                got = there.unpack(wire.recv_frame(other))
+            if here._changes() or there._changes():
+                found.append(code)
+            del got
+    return found

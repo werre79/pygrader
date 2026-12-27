@@ -171,7 +171,7 @@ def test_in_image(file: str) -> None:
         *(f"--rootdir={inside}", f"--confcutdir={inside}", f"{inside}/{file}.py"),
     ]
     try:
-        done = subprocess.run(command, capture_output=True, text=True, timeout=180, check=False)
+        done = subprocess.run(command, capture_output=True, text=True, timeout=300, check=False)
     finally:
         subprocess.run(["docker", "rm", "-f", name], capture_output=True, check=False)
     assert done.returncode == 0, done.stdout[-15000:] + done.stderr[-3000:]
