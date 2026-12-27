@@ -918,7 +918,7 @@ def test_runtime_uses_only_the_standard_library() -> None:
     """The files are mounted into the image, where nothing but pytest is installed."""
     import ast
 
-    own = {"pygrader_wire", "pygrader_proxies", "pygrader_judge", "pygrader_student", "pytest"}
+    own = {file.stem for file in RUNTIME_DIR.glob("pygrader_*.py")} | {"pytest"}
     for file in RUNTIME_DIR.glob("pygrader_*.py"):
         for node in ast.walk(ast.parse(file.read_text(encoding="utf-8"))):
             names = [a.name for a in node.names] if isinstance(node, ast.Import) else []

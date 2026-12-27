@@ -2,18 +2,28 @@
 
 ``pygrader_judge.py`` runs the tests, ``pygrader_student.py`` runs the submission, and
 ``pygrader_wire.py`` is the format they talk in. ``pygrader_proxies.py`` is what the tests hold in
-place of the submission's objects. They are mounted into the containers as plain files and never
-imported here, so they may use only the standard library (the judge also pytest).
+place of the submission's objects, ``pygrader_libraries.py`` loads what the task allows. They are
+mounted into the containers as plain files and never imported here, so they may use only the
+standard library (the judge also pytest).
 """
 
 from __future__ import annotations
 
 import base64
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+from pygrader.libraries import hidden_modules
+
 RUNTIME_DIR = Path(__file__).parent
-RUNTIME_FILES = ("pygrader_wire.py", "pygrader_proxies.py", "pygrader_judge.py", "pygrader_student.py")
+RUNTIME_FILES = (
+    "pygrader_wire.py",
+    "pygrader_libraries.py",
+    "pygrader_proxies.py",
+    "pygrader_judge.py",
+    "pygrader_student.py",
+)
 
 # What the reference solution may hand to the tests, as the judge records it: the modules the
 # tests import, and the places where they get a function, a class or an object.
@@ -42,7 +52,9 @@ def _module_names(submission_dir: Path) -> dict[str, bool]:
     return found
 
 
-def judge_config(submission_dir: Path, tests_dir: Path, contract: Contract | None) -> dict[str, Any]:
+def judge_config(
+    submission_dir: Path, tests_dir: Path, contract: Contract | None, libraries: Sequence[str] = ()
+) -> dict[str, Any]:
     """What the judge reads from its standard input; the caller adds the limits and the paths.
 
     Without a contract the judge records one, and then it may import any module of the submission.
@@ -51,4 +63,11 @@ def judge_config(submission_dir: Path, tests_dir: Path, contract: Contract | Non
         "tests": _read_files(tests_dir),
         "contract": contract,
         "modules": _module_names(submission_dir) if contract is None else {},
+        "libraries": list(libraries),
+        "hidden": list(hidden_modules(libraries)),
     }
+
+
+def student_args(libraries: Sequence[str]) -> list[str]:
+    """What the submission's process gets after its socket and its folder."""
+    return [",".join(libraries), ",".join(hidden_modules(libraries))]

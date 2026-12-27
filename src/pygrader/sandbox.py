@@ -2,15 +2,23 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import stat
 import subprocess
 import tempfile
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
+from pygrader.libraries import LOCK_LABEL, read_lock
+from pygrader.tasks import InfraConfigError
 from pygrader.utils import cleanup_tree, pid_is_alive
+
+if TYPE_CHECKING:
+    from pygrader.config import Settings
 
 # Dedicated sandbox identity: must not match the host user (typically UID 1000) or root,
 # so a container escape does not inherit ownership of the operator's files.
@@ -93,6 +101,41 @@ def run_docker(docker_bin: str, *args: str, timeout_s: float) -> subprocess.Comp
         )
     except (OSError, subprocess.TimeoutExpired):
         return None
+
+
+@dataclass(frozen=True, slots=True)
+class ImageInfo:
+    """A Docker image of this computer, and the fingerprint of the library list it was built from."""
+
+    id: str
+    lock: str | None
+
+
+def inspect_image(docker_bin: str, image: str) -> ImageInfo | None:
+    """``None`` when there is no such image; InfraConfigError when Docker cannot say."""
+    found = run_docker(docker_bin, "image", "inspect", image, timeout_s=5)
+    if found is None:
+        raise InfraConfigError("Docker does not answer")
+    if found.returncode != 0:
+        if "no such image" in found.stderr.lower():
+            return None
+        raise InfraConfigError(f"Docker error: {found.stderr.strip()[:400]}")
+    # The whole description: a template that asks for a label fails on an image without labels.
+    description = json.loads(found.stdout)[0]
+    return ImageInfo(description["Id"], (description["Config"].get("Labels") or {}).get(LOCK_LABEL))
+
+
+def sandbox_image(libraries: Sequence[str], settings: Settings) -> str:
+    """The id of the image for a task with these libraries; both containers run exactly this image."""
+    if not libraries:
+        base = inspect_image(settings.docker_bin, settings.cs1_image)
+        if base is None:
+            raise InfraConfigError("Образ для перевірки не зібрано. Виконайте `pygrader build-images`")
+        return base.id
+    image, lock = inspect_image(settings.docker_bin, settings.libs_image), read_lock(settings.base_dir)
+    if image is None or (lock is not None and image.lock != lock.fingerprint):
+        raise InfraConfigError("Образ з бібліотеками не зібрано. Виконайте `pygrader build-images`")
+    return image.id
 
 
 def cleanup_orphan_containers(docker_bin: str = "docker", owner: str = "web") -> int:

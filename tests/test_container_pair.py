@@ -10,7 +10,7 @@ import pytest
 from docker_fakes import EXITED, OOM_KILLED, FakeDocker, ok_report
 
 from pygrader import container_pair
-from pygrader.container_pair import ContainerState, PairResult, run_pair
+from pygrader.container_pair import ContainerState, PairResult, library_flags, run_pair
 from pygrader.models import TaskLimits
 from pygrader.sandbox import RUN_DIR_RE, SANDBOX_USER
 
@@ -33,8 +33,9 @@ def staged_submission(tmp_path: Path) -> Path:
     return submission
 
 
-def _run(submission: Path) -> PairResult:
-    return run_pair(submission, {"tests": {"test_a.py": "eA=="}}, LIMITS, "img", owner="cli", docker_bin="docker")
+def _run(submission: Path, libraries: tuple[str, ...] = ()) -> PairResult:
+    config = {"tests": {"test_a.py": "eA=="}}
+    return run_pair(submission, config, LIMITS, "img", libraries=libraries, owner="cli", docker_bin="docker")
 
 
 def _assert_nothing_left(docker: FakeDocker) -> None:
@@ -82,6 +83,26 @@ def test_both_containers_are_hardened_and_share_only_one_volume(
     assert student_mounts.keys() == {"/workspace/files", "/opt/pygrader", "/workspace/submission"}
     assert student_mounts["/workspace/submission"] == (str(staged_submission), "ro")
     assert judge_mounts["/opt/pygrader"][1] == "ro"
+
+
+def test_library_flags() -> None:
+    assert library_flags(()) == []
+    flags = library_flags(("numpy", "matplotlib"))
+    covered = [flag for flag in flags if "site-packages" in flag]
+    assert [flag.partition(":")[0].rpartition("/")[2] for flag in covered] == ["pandas", "scipy", "scipy.libs"]
+    assert all(flag.endswith(":ro,size=4k") for flag in covered)
+    assert {"OPENBLAS_NUM_THREADS=1", "MPLBACKEND=Agg", "MPLCONFIGDIR=/tmp/matplotlib"} <= set(flags)
+
+
+def test_both_containers_get_the_libraries(staged_submission: Path, fake_docker: FakeDocker) -> None:
+    libraries = ("numpy", "pandas")
+    _run(staged_submission, libraries)
+    judge, student = fake_docker.called("run")
+    for cmd in (judge, student):
+        assert all(flag in cmd for flag in library_flags(libraries))
+    allowed, hidden = student[-2:]
+    assert allowed == "numpy,pandas"
+    assert {"scipy", "matplotlib", "pylab", "PIL"} <= set(hidden.split(",")) and "pandas" not in hidden.split(",")
 
 
 def test_tests_reach_the_judge_only_through_its_standard_input(
@@ -175,7 +196,8 @@ def test_runtime_files_are_readable_by_the_sandbox_uid(tmp_path: Path) -> None:
     container_pair._stage_runtime(tmp_path / "runtime")
     assert (tmp_path / "runtime").stat().st_mode & 0o777 == 0o755
     files = sorted((tmp_path / "runtime").iterdir())
-    assert [file.stem.removeprefix("pygrader_") for file in files] == ["judge", "proxies", "student", "wire"]
+    names = [file.stem.removeprefix("pygrader_") for file in files]
+    assert names == ["judge", "libraries", "proxies", "student", "wire"]
     assert {file.stat().st_mode & 0o777 for file in files} == {0o644}
 
 

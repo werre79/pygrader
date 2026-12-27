@@ -63,6 +63,7 @@ class FakeDocker:
     output: bytes = b""
     failing: dict[str, str] = field(default_factory=dict)
     listed: dict[str, str] = field(default_factory=dict)
+    images: dict[str, dict[str, Any]] | None = None  # ``docker image inspect`` knows only these
     commands: list[list[str]] = field(default_factory=list)
     judge: _Judge | None = None
     run_dir: Path | None = None
@@ -85,6 +86,10 @@ class FakeDocker:
         if verb in self.failing:
             return subprocess.CompletedProcess(cmd, 125, stdout="", stderr=self.failing[verb])
         stdout = self.listed.get(verb, "")
+        if verb == "image inspect" and self.images is not None:
+            if cmd[-1] not in self.images:
+                return subprocess.CompletedProcess(cmd, 1, stdout="[]", stderr=f"Error: No such image: {cmd[-1]}")
+            stdout = json.dumps([self.images[cmd[-1]]])
         if verb == "inspect":
             stdout = self.judge_state if "_judge_" in cmd[-1] else self.student_state
         return subprocess.CompletedProcess(cmd, 0, stdout=stdout + "\n", stderr="")

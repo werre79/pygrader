@@ -1,4 +1,8 @@
-"""Runs the judge and the student program as two plain local processes: the same code, no Docker."""
+"""Runs the judge and the student program as two plain local processes: the same code, no Docker.
+
+The tests in ``tests/in_image`` use it inside the image with the libraries, so it may import only
+the standard library and ``pygrader.sandbox_runtime``.
+"""
 
 from __future__ import annotations
 
@@ -11,18 +15,23 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from pygrader.sandbox_runtime import RUNTIME_DIR, judge_config
+from pygrader.sandbox_runtime import RUNTIME_DIR, judge_config, student_args
 
 
 def run_local(
-    submission: Path, suite: Path, *, contract: dict[str, Any] | None = None, budget_s: float = 10.0
+    submission: Path,
+    suite: Path,
+    *,
+    contract: dict[str, Any] | None = None,
+    budget_s: float = 10.0,
+    libraries: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     """The judge's report. Without ``contract`` this is a recording run, only for a reference."""
     run_dir = Path(tempfile.mkdtemp(prefix="pg_"))  # short: a socket path fits in 107 bytes
     files, judge_tmp = run_dir / "files", run_dir / "tmp"
     files.mkdir()
     judge_tmp.mkdir()
-    config = judge_config(submission, suite, contract) | {
+    config = judge_config(submission, suite, contract, libraries) | {
         "budget_s": budget_s,
         "socket": f"{files}/.judge",
         "files": str(files),
@@ -30,7 +39,8 @@ def run_local(
     }
     env = os.environ | {"PYTHONDONTWRITEBYTECODE": "1", "PYTHONHASHSEED": "0"}
     student = subprocess.Popen(
-        [sys.executable, str(RUNTIME_DIR / "pygrader_student.py"), config["socket"], str(submission)],
+        [sys.executable, str(RUNTIME_DIR / "pygrader_student.py"), config["socket"], str(submission)]
+        + student_args(libraries),
         cwd=files,
         env=env | {"TMPDIR": str(files)},
         stdout=subprocess.DEVNULL,
@@ -87,14 +97,18 @@ def grade_local(
     reference: dict[str, str] | str,
     suite: dict[str, str] | str,
     programs: dict[str, dict[str, str]] | dict[str, str],
+    *,
+    libraries: tuple[str, ...] = (),
 ) -> dict[str, dict[str, Any]]:
     """Record the reference, which must pass, and return the judge's report for every program."""
     tests = write_files(root / "suite", suite, "test_t.py")
-    trial = run_local(write_files(root / "reference", reference), tests)
+    trial = run_local(write_files(root / "reference", reference), tests, libraries=libraries)
     failed = {test["name"]: test["message"] for test in trial["tests"] if test["outcome"] != "passed"}
     assert trial["tests"] and not failed and not trial["errors"] and trial["state"] == "ok", (failed, trial)
     return {
-        name: run_local(write_files(root / f"program{number}", program), tests, contract=trial["contract"])
+        name: run_local(
+            write_files(root / f"program{number}", program), tests, contract=trial["contract"], libraries=libraries
+        )
         for number, (name, program) in enumerate(programs.items())
     }
 

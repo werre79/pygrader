@@ -23,6 +23,8 @@ from pygrader.sandbox import cleanup_orphan_run_dirs
 from pygrader.tasks import InfraConfigError, load_task
 
 TASKS = Path(__file__).resolve().parents[1] / "tasks"
+IMAGE = "sha256:image"
+Task = tuple[TaskSpec, Path, Settings, str]  # what ``ensure_contracts`` takes
 
 
 class FakeRecorder:
@@ -30,10 +32,14 @@ class FakeRecorder:
 
     def __init__(self) -> None:
         self.staged: list[list[str]] = []
+        self.ran_in: list[tuple[str, tuple[str, ...]]] = []
         self.folders: list[Path] = []
         self.failing: str | None = None
 
-    def __call__(self, reference: Path, suite: Path, *_args: Any, **_kwargs: Any) -> tuple[Any, None, dict[str, Any]]:
+    def __call__(
+        self, reference: Path, suite: Path, _limits: Any, image: str, *, libraries: tuple[str, ...], **_kwargs: Any
+    ) -> tuple[Any, None, dict[str, Any]]:
+        self.ran_in.append((image, libraries))
         files = sorted(p.relative_to(reference).as_posix() for p in reference.rglob("*") if p.is_file())
         self.staged.append(files)
         self.folders.append(reference.parent)
@@ -52,7 +58,7 @@ def recorder(monkeypatch: pytest.MonkeyPatch) -> FakeRecorder:
 
 
 @pytest.fixture
-def task(tmp_path: Path) -> tuple[TaskSpec, Path, Settings]:
+def task(tmp_path: Path) -> Task:
     root = tmp_path / "tasks" / "task_01_grade_stats"
     shutil.copytree(TASKS / "task_01_grade_stats", root)
     settings = Settings(
@@ -62,7 +68,7 @@ def task(tmp_path: Path) -> tuple[TaskSpec, Path, Settings]:
         db_path=tmp_path / "data/p.db",
         runs_dir=tmp_path / "data/runs",
     )
-    return load_task("task_01_grade_stats", tmp_path / "tasks"), root, settings
+    return load_task("task_01_grade_stats", tmp_path / "tasks"), root, settings, IMAGE
 
 
 def _stored(settings: Settings) -> list[Path]:
@@ -70,7 +76,7 @@ def _stored(settings: Settings) -> list[Path]:
 
 
 def test_recorded_once_and_then_read_from_disk(
-    task: tuple[TaskSpec, Path, Settings], recorder: FakeRecorder
+    task: Task, recorder: FakeRecorder
 ) -> None:
     first = ensure_contracts(*task)
     assert first == {
@@ -85,9 +91,9 @@ def test_recorded_once_and_then_read_from_disk(
 
 @pytest.mark.parametrize("changed", ["tests_visible/test_visible.py", "tests_hidden/test_hidden.py", "reference/solution.py"])
 def test_any_change_of_the_task_is_recorded_again(
-    task: tuple[TaskSpec, Path, Settings], recorder: FakeRecorder, changed: str
+    task: Task, recorder: FakeRecorder, changed: str
 ) -> None:
-    _spec, root, settings = task
+    _spec, root, settings, _image = task
     ensure_contracts(*task)
     path = root / changed
     path.write_bytes(path.read_bytes() + b"\n")
@@ -95,8 +101,17 @@ def test_any_change_of_the_task_is_recorded_again(
     assert len(recorder.staged) == 4 and len(_stored(settings)) == 2
 
 
+def test_another_image_or_other_libraries_are_recorded_again(task: Task, recorder: FakeRecorder) -> None:
+    spec, root, settings, image = task
+    ensure_contracts(*task)
+    ensure_contracts(spec, root, settings, "sha256:rebuilt")
+    ensure_contracts(spec.model_copy(update={"libraries": ("numpy",)}), root, settings, image)
+    assert recorder.ran_in[::2] == [(image, ()), ("sha256:rebuilt", ()), (image, ("numpy",))]
+    assert len(_stored(settings)) == 3
+
+
 def test_a_new_sandbox_runtime_is_recorded_again(
-    task: tuple[TaskSpec, Path, Settings],
+    task: Task,
     recorder: FakeRecorder,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -111,7 +126,7 @@ def test_a_new_sandbox_runtime_is_recorded_again(
 
 
 def test_bytecode_next_to_the_tests_changes_nothing(
-    task: tuple[TaskSpec, Path, Settings], recorder: FakeRecorder
+    task: Task, recorder: FakeRecorder
 ) -> None:
     ensure_contracts(*task)
     cache = task[1] / "tests_visible" / "__pycache__"
@@ -122,7 +137,7 @@ def test_bytecode_next_to_the_tests_changes_nothing(
 
 
 def test_reference_under_another_name_is_renamed_like_a_submission(
-    task: tuple[TaskSpec, Path, Settings], recorder: FakeRecorder
+    task: Task, recorder: FakeRecorder
 ) -> None:
     reference = task[1] / "reference"
     (reference / "solution.py").rename(reference / "my answer.py")
@@ -149,12 +164,12 @@ def test_package_reference(tmp_path: Path, recorder: FakeRecorder, packed: bool)
         db_path=tmp_path / "data/p.db",
         runs_dir=tmp_path / "data/runs",
     )
-    ensure_contracts(load_task("task_02_mini_package", tmp_path / "tasks"), root, settings)
+    ensure_contracts(load_task("task_02_mini_package", tmp_path / "tasks"), root, settings, IMAGE)
     assert recorder.staged[0] == ["calc/__init__.py", "calc/metrics.py", "calc/parser.py"]
 
 
 def test_failing_reference_stores_nothing_and_shows_where(
-    task: tuple[TaskSpec, Path, Settings], recorder: FakeRecorder
+    task: Task, recorder: FakeRecorder
 ) -> None:
     recorder.failing = "tests_hidden"
     with pytest.raises(ReferenceFailsError, match="does not pass the tests of this task$") as caught:
@@ -164,7 +179,7 @@ def test_failing_reference_stores_nothing_and_shows_where(
     assert not task[2].contracts_root.exists()
 
 
-def test_task_without_reference(task: tuple[TaskSpec, Path, Settings], recorder: FakeRecorder) -> None:
+def test_task_without_reference(task: Task, recorder: FakeRecorder) -> None:
     shutil.rmtree(task[1] / "reference")
     with pytest.raises(InfraConfigError, match="task_01_grade_stats has no reference solution"):
         ensure_contracts(*task)
@@ -172,7 +187,7 @@ def test_task_without_reference(task: tuple[TaskSpec, Path, Settings], recorder:
 
 
 def test_what_a_killed_recording_leaves_is_removed_at_the_next_start(
-    task: tuple[TaskSpec, Path, Settings], recorder: FakeRecorder, tmp_path: Path
+    task: Task, recorder: FakeRecorder, tmp_path: Path
 ) -> None:
     ensure_contracts(*task)
     assert not any(folder.exists() for folder in recorder.folders)
@@ -181,7 +196,7 @@ def test_what_a_killed_recording_leaves_is_removed_at_the_next_start(
 
 
 def test_reference_that_no_student_could_submit(
-    task: tuple[TaskSpec, Path, Settings], recorder: FakeRecorder
+    task: Task, recorder: FakeRecorder
 ) -> None:
     (task[1] / "reference" / "solution.py").rename(task[1] / "reference" / "solution.txt")
     with pytest.raises(InfraConfigError, match="is not accepted"):
@@ -190,7 +205,7 @@ def test_reference_that_no_student_could_submit(
 
 
 def test_damaged_file_is_an_error_not_a_free_pass(
-    task: tuple[TaskSpec, Path, Settings], recorder: FakeRecorder
+    task: Task, recorder: FakeRecorder
 ) -> None:
     ensure_contracts(*task)
     _stored(task[2])[0].write_text('{"tests_vis', encoding="utf-8")
@@ -199,7 +214,7 @@ def test_damaged_file_is_an_error_not_a_free_pass(
 
 
 def test_first_submissions_at_once_record_only_once(
-    task: tuple[TaskSpec, Path, Settings], recorder: FakeRecorder, monkeypatch: pytest.MonkeyPatch
+    task: Task, recorder: FakeRecorder, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     together = threading.Barrier(4)
 

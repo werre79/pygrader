@@ -30,6 +30,7 @@ import typing
 from collections.abc import Callable
 from typing import Any
 
+import pygrader_libraries as libraries
 import pygrader_wire as wire
 
 MAX_OUTPUT_BYTES = 1024 * 1024
@@ -624,8 +625,11 @@ def _connect(path: str) -> socket.socket:
 
 def main() -> None:
     global SUBMISSION_DIR
-    socket_path, SUBMISSION_DIR = sys.argv[1:3]
+    socket_path, SUBMISSION_DIR, allowed, hidden = sys.argv[1:5]
     del sys.argv[1:]  # they are not arguments for the submission
+    names = allowed.split(",") if allowed else []
+    # Before the connection: the time limit starts with the first question of the tests.
+    libraries.choose(names, hidden.split(","), names)
     side = StudentSide(_connect(socket_path))
     sys.path.insert(0, SUBMISSION_DIR)
     try:

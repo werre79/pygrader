@@ -23,6 +23,7 @@ from pygrader.models import (
     TaskSpec,
     VisibleSuiteResult,
 )
+from pygrader.sandbox import sandbox_image
 from pygrader.sandbox_runtime import Contract
 from pygrader.static_analysis import InfraToolError, analyze_submission
 from pygrader.storage import SubmissionNotFoundError, SubmissionStorage
@@ -394,8 +395,9 @@ def _run_phases(
     failed_trial: dict[str, tuple[VisibleSuiteResult, str | None]] = {}
     trial_details: str | None = None
     contracts: dict[str, Contract] = {}
+    image = sandbox_image(task.libraries, settings)
     try:
-        contracts = ensure_contracts(task, tests_root, settings, owner=owner)
+        contracts = ensure_contracts(task, tests_root, settings, image, owner=owner)
     except ReferenceFailsError as exc:
         if not trial:
             raise
@@ -410,9 +412,10 @@ def _run_phases(
             submission_dir,
             tests_root / suite,
             task.limits,
-            settings.cs1_image,
+            image,
             contract=contracts[suite],
             include_cases=visible,
+            libraries=task.libraries,
             owner=owner,
             docker_bin=settings.docker_bin,
         )

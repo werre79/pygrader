@@ -30,6 +30,16 @@ def _no_real_contracts(request: pytest.FixtureRequest, monkeypatch: pytest.Monke
         monkeypatch.setattr("pygrader.grader.ensure_contracts", lambda *_a, **_kw: contracts)
 
 
+@pytest.fixture(autouse=True)
+def _no_real_images(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Unit tests run on a computer without the images as well."""
+    if request.node.get_closest_marker("integration") is None:
+        monkeypatch.setattr(
+            "pygrader.grader.sandbox_image",
+            lambda libraries, settings: settings.libs_image if libraries else settings.cs1_image,
+        )
+
+
 @pytest.fixture(scope="session")
 def shared_contracts_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
     """Contracts of the built-in tasks, recorded once per test session."""

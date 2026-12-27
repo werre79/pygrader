@@ -3,18 +3,28 @@
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 from pathlib import Path
+from typing import Any
 
 import pytest
 from docker_fakes import FakeDocker
 
 import pygrader.sandbox as sandbox_mod
+from pygrader.config import Settings
+from pygrader.libraries import read_lock
 from pygrader.sandbox import (
+    ImageInfo,
     check_docker_health,
     cleanup_orphan_containers,
     cleanup_orphan_run_dirs,
+    inspect_image,
+    sandbox_image,
 )
+from pygrader.tasks import InfraConfigError
+
+ROOT = Path(__file__).resolve().parents[1]
 
 
 @pytest.fixture
@@ -38,6 +48,60 @@ def test_docker_health(fake_docker: FakeDocker) -> None:
     assert (health.available, health.image_present, health.cgroup_version) == (True, True, "2")
     fake_docker.failing["image inspect"] = "No such image"
     assert check_docker_health("docker", "img").image_present is False
+
+
+def _described(image_id: str, labels: dict[str, str] | None = None) -> dict[str, Any]:
+    return {"Id": image_id, "Config": {"Labels": labels}}
+
+
+def _settings(base_dir: Path) -> Settings:
+    data = base_dir / "data"
+    return Settings(base_dir, base_dir / "tasks", data, data / "pygrader.db", data / "runs")
+
+
+def test_inspect_image(fake_docker: FakeDocker) -> None:
+    fake_docker.images = {"plain": _described("sha256:1"), "libs": _described("sha256:2", {"pygrader.lock": "abc"})}
+    assert inspect_image("docker", "plain") == ImageInfo("sha256:1", None)
+    assert inspect_image("docker", "libs") == ImageInfo("sha256:2", "abc")
+    assert inspect_image("docker", "other") is None
+
+
+@pytest.mark.parametrize("lock", [None, "", "old"], ids=["no image", "no label", "another list"])
+def test_missing_or_stale_library_image(fake_docker: FakeDocker, lock: str | None) -> None:
+    fake_docker.images = {"pygrader-cs1:latest": _described("sha256:base")}
+    if lock is not None:
+        labels = {"pygrader.lock": lock} if lock else None
+        fake_docker.images["pygrader-libs:latest"] = _described("sha256:libs", labels)
+    text = "Образ з бібліотеками не зібрано. Виконайте `pygrader build-images`"
+    with pytest.raises(InfraConfigError, match=re.escape(text)):
+        sandbox_image(("numpy",), _settings(ROOT))
+    assert sandbox_image((), _settings(ROOT)) == "sha256:base"  # the other tasks do not need it
+
+
+def test_image_is_chosen_by_the_libraries_of_the_task(fake_docker: FakeDocker, tmp_path: Path) -> None:
+    lock = read_lock(ROOT)
+    assert lock is not None
+    fake_docker.images = {
+        "pygrader-cs1:latest": _described("sha256:base"),
+        "pygrader-libs:latest": _described("sha256:libs", {"pygrader.lock": lock.fingerprint}),
+    }
+    assert sandbox_image((), _settings(ROOT)) == "sha256:base"
+    assert sandbox_image(("numpy", "pandas"), _settings(ROOT)) == "sha256:libs"
+    # PyGrader installed without ``docker/`` has nothing to compare the image with
+    assert sandbox_image(("numpy",), _settings(tmp_path)) == "sha256:libs"
+
+
+def test_missing_base_image_names_the_command(fake_docker: FakeDocker) -> None:
+    fake_docker.images = {}
+    with pytest.raises(InfraConfigError, match=r"не зібрано\. Виконайте `pygrader build-images`"):
+        sandbox_image((), _settings(ROOT))
+
+
+def test_docker_that_does_not_answer_is_not_a_missing_image(fake_docker: FakeDocker) -> None:
+    fake_docker.failing["image inspect"] = "Cannot connect to the Docker daemon at unix:///var/run/docker.sock"
+    for libraries in ((), ("numpy",)):
+        with pytest.raises(InfraConfigError, match="Cannot connect to the Docker daemon"):
+            sandbox_image(libraries, _settings(ROOT))
 
 
 def test_cleanup_orphans_removes_containers_and_volumes_of_one_owner(fake_docker: FakeDocker) -> None:

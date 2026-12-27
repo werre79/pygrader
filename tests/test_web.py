@@ -186,6 +186,7 @@ def _fake_sandbox_all_pass(
     owner: str = "web",
     docker_bin: str = "docker",
     contract: dict[str, Any] | None = None,
+    libraries: tuple[str, ...] = (),
 ) -> tuple[VisibleSuiteResult | HiddenSuiteResult, str | None]:
     if include_cases:
         return (
@@ -486,6 +487,7 @@ def test_default_executor_runs_web_owner_and_oversized_upload_rejected(
         owner: str = "web",
         docker_bin: str = "docker",
         contract: dict[str, Any] | None = None,
+        libraries: tuple[str, ...] = (),
     ) -> tuple[VisibleSuiteResult | HiddenSuiteResult, str | None]:
         observed_owners.append(owner)
         if include_cases:

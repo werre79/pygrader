@@ -35,6 +35,7 @@ from itertools import chain  # by name: a test may replace ``itertools.chain``
 from pathlib import Path, PosixPath
 from typing import Any, NoReturn
 
+import pygrader_libraries as libraries
 import pygrader_wire as wire
 from pygrader_proxies import (
     Kept,
@@ -1173,6 +1174,9 @@ def main() -> None:
 
     import pytest  # after the socket exists, so the student process can already connect
 
+    names = config["libraries"]
+    libraries.choose(names, config["hidden"], [name for name in names if name != "matplotlib"])
+
     report: dict[str, Any] = {"state": "no_student", "detail": "the submission's container did not connect"}
     listener.settimeout(CONNECT_TIMEOUT_S)
     try:
@@ -1190,7 +1194,7 @@ def main() -> None:
         tests_dir=tests_dir,
         files=config["files"],
     )
-    sys.meta_path.append(StudentFinder(PEER))
+    sys.meta_path.insert(-1, StudentFinder(PEER))  # before the one that refuses
     _check_opened_files(tests_dir, config["files"])
     _give_builtins(tests_dir)
     _watch_modules(tests_dir)

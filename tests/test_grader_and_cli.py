@@ -444,6 +444,54 @@ def test_infra_error_from_sandbox_and_ruff(
     assert "ruff binary missing" in (res2.error_reason or "")
 
 
+def _library_task(settings: Settings, *libraries: str) -> str:
+    """The first built-in task under another id, which allows these libraries."""
+    root = settings.tasks_dir / "task_libs"
+    shutil.copytree(settings.tasks_dir / "task_01_grade_stats", root)
+    spec = json.loads((root / "task.json").read_text(encoding="utf-8"))
+    (root / "task.json").write_text(json.dumps(spec | {"id": root.name, "libraries": libraries}), encoding="utf-8")
+    return root.name
+
+
+def test_task_with_libraries_runs_in_their_image(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from pygrader import grader
+
+    settings = _make_settings(tmp_path)
+    task_id = _library_task(settings, "pandas")
+    ran: list[tuple[str, tuple[str, ...]]] = []
+
+    def fake_suite(_submission, _suite, _limits, image, *, libraries, include_cases, **_kwargs):
+        ran.append((image, libraries))
+        return _ok_visible() if include_cases else _ok_hidden()
+
+    monkeypatch.setattr(grader, "run_sandboxed_pytest", fake_suite)
+    for task in (task_id, "task_01_grade_stats"):
+        submission = grader.SubmissionInput(student_name="S", code_text=_valid_solution_code())
+        assert grader.grade_submission(task, submission, settings).status == "PASSED"
+    assert ran == [(settings.libs_image, ("numpy", "pandas"))] * 2 + [(settings.cs1_image, ())] * 2
+
+
+def test_missing_library_image_gives_no_score(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from pygrader import grader
+    from pygrader.tasks import InfraConfigError
+
+    settings = _make_settings(tmp_path)
+    task_id = _library_task(settings, "numpy")
+
+    def no_image(_libraries: object, _settings: Settings) -> str:
+        raise InfraConfigError("Образ з бібліотеками не зібрано. Виконайте `pygrader build-images`")
+
+    monkeypatch.setattr(grader, "sandbox_image", no_image)
+    submission = grader.SubmissionInput(student_name="S", code_text=_valid_solution_code())
+    result = grader.grade_submission(task_id, submission, settings)
+    assert (result.status, result.score) == ("INFRA_ERROR", None)
+    assert "pygrader build-images" in (result.error_reason or "")
+
+    # What needs no container is found without the image.
+    submission = grader.SubmissionInput(student_name="S", code_text="def broken(:\n")
+    assert grader.grade_submission(task_id, submission, settings).status == "SYNTAX_ERROR"
+
+
 def test_execute_grading_recovers_unexpected_exception_to_infra_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -610,10 +658,13 @@ def test_cli_benchmark_single_and_multi_run_isolated(
         lambda *a, include_cases, **kw: _ok_visible(3, 3) if include_cases else _ok_hidden(3, 3),
     )
 
+    images: list[str] = []
+
     def fake_subprocess_run(cmd, *args, **kwargs):
         if len(cmd) >= 2 and cmd[1] == "version":
             return subprocess.CompletedProcess(cmd, 0, stdout="29.1.3\n", stderr="")
         if len(cmd) >= 3 and cmd[1] == "image" and cmd[2] == "inspect":
+            images.append(cmd[-1])
             return subprocess.CompletedProcess(
                 cmd,
                 0,
@@ -670,6 +721,13 @@ def test_cli_benchmark_single_and_multi_run_isolated(
     assert b3["p95_ms"] >= b3["min_ms"]
     assert b3["docker_version"] == "29.1.3"
     assert "sha256:abc123" in b3["image_id"]
+
+    # The numbers belong to the image that the task needs.
+    assert (b3["image"], b3["image_id"]) == ("pygrader-cs1:latest", b1["image_id"])
+    task_id = _library_task(settings, "numpy")
+    assert cli.main(["benchmark", task_id, str(sol), "--runs", "1", "--json-out", str(bench1_json)]) == 0
+    assert json.loads(bench1_json.read_text(encoding="utf-8"))["image"] == "pygrader-libs:latest"
+    assert images[-1] == settings.libs_image
 
     # Benchmark MUST leave main demo DB clean for Step 6 web screenshots.
     assert not settings.db_path.exists()

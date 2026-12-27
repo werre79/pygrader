@@ -319,10 +319,11 @@ def _cmd_benchmark(args: argparse.Namespace, settings: Settings) -> int:
         return 2
 
     try:
-        TaskStore.from_settings(settings).resolve_published(args.task_id)
+        task = TaskStore.from_settings(settings).resolve_published(args.task_id).spec
     except (TaskNotFoundError, InfraConfigError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
+    image = settings.libs_image if task.libraries else settings.cs1_image
 
     warmup_ms: list[float] = []
     measured_ms: list[float] = []
@@ -339,6 +340,7 @@ def _cmd_benchmark(args: argparse.Namespace, settings: Settings) -> int:
             db_path=bench_dir / "pygrader.db",
             runs_dir=bench_dir / "runs",
             cs1_image=settings.cs1_image,
+            libs_image=settings.libs_image,
             ruff_bin=settings.ruff_bin,
             docker_bin=settings.docker_bin,
             max_workers=settings.max_workers,
@@ -373,9 +375,7 @@ def _cmd_benchmark(args: argparse.Namespace, settings: Settings) -> int:
     max_ms = round(sorted_ms[-1], 2)
     stdev_ms = round(statistics.stdev(measured_ms), 2) if len(measured_ms) >= 2 else 0.0
     p95_ms = round(_percentile(sorted_ms, 95.0), 2)
-    docker_version, image_id, repo_digests = _inspect_docker_metadata(
-        settings.docker_bin, settings.cs1_image
-    )
+    docker_version, image_id, repo_digests = _inspect_docker_metadata(settings.docker_bin, image)
 
     payload = {
         "task_id": args.task_id,
@@ -392,7 +392,7 @@ def _cmd_benchmark(args: argparse.Namespace, settings: Settings) -> int:
         "measured_ms": measured_ms,
         "statuses": statuses,
         "docker_version": docker_version,
-        "image": settings.cs1_image,
+        "image": image,
         "image_id": image_id,
         "repo_digests": repo_digests,
     }

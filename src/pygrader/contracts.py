@@ -59,7 +59,7 @@ def _files_below(root: Path) -> list[Path]:
 
 
 def _key(tests_root: Path, spec: TaskSpec, image: str) -> str:
-    digest = hashlib.sha256(json.dumps([image, spec.entry_file]).encode())
+    digest = hashlib.sha256(json.dumps([image, spec.entry_file, spec.libraries]).encode())
     for root in (RUNTIME_DIR, *(tests_root / name for name in (*SUITES, "reference"))):
         for path in _files_below(root):
             data = path.read_bytes()
@@ -86,7 +86,9 @@ def _stage_reference(reference_dir: Path, spec: TaskSpec, target: Path) -> None:
         raise InfraConfigError(f"The reference solution of {spec.id} is not accepted: {exc}") from exc
 
 
-def _record(spec: TaskSpec, tests_root: Path, settings: Settings, owner: str) -> dict[str, Contract]:
+def _record(
+    spec: TaskSpec, tests_root: Path, settings: Settings, image: str, owner: str
+) -> dict[str, Contract]:
     staged = Path(tempfile.mkdtemp(prefix=f"{RUN_DIR_PREFIX}{os.getpid()}_reference_"))
     try:
         _stage_reference(tests_root / "reference", spec, staged / "submission")
@@ -96,7 +98,8 @@ def _record(spec: TaskSpec, tests_root: Path, settings: Settings, owner: str) ->
                 staged / "submission",
                 tests_root / suite,
                 spec.limits,
-                settings.cs1_image,
+                image,
+                libraries=spec.libraries,
                 owner=owner,
                 docker_bin=settings.docker_bin,
             )
@@ -112,14 +115,17 @@ def _record(spec: TaskSpec, tests_root: Path, settings: Settings, owner: str) ->
 
 
 def ensure_contracts(
-    spec: TaskSpec, tests_root: Path, settings: Settings, *, owner: str = "cli"
+    spec: TaskSpec, tests_root: Path, settings: Settings, image: str, *, owner: str = "cli"
 ) -> dict[str, Contract]:
-    """The contract of each suite: read from disk, or recorded now if this version has none yet."""
-    path = settings.contracts_root / f"{_key(tests_root, spec, settings.cs1_image)}.json"
+    """The contract of each suite: read from disk, or recorded now if this version has none yet.
+
+    ``image`` is an id: after a new build the libraries may return something else.
+    """
+    path = settings.contracts_root / f"{_key(tests_root, spec, image)}.json"
     if not path.is_file():
         with _RECORDING:
             if not path.is_file():
-                contracts = _record(spec, tests_root, settings, owner)
+                contracts = _record(spec, tests_root, settings, image, owner)
                 path.parent.mkdir(parents=True, exist_ok=True)
                 tmp = path.with_name(f".{uuid.uuid4().hex}.tmp")
                 tmp.write_text(json.dumps(contracts), encoding="ascii")

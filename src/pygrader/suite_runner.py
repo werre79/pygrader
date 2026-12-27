@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -81,6 +82,7 @@ def _run(
     image: str,
     contract: Contract | None,
     *,
+    libraries: Sequence[str],
     owner: str,
     docker_bin: str,
 ) -> tuple[VisibleSuiteResult, str | None, Contract | None]:
@@ -89,11 +91,13 @@ def _run(
     pair = PairResult()
     try:
         expected = discover_tests(tests_dir)
-        config = judge_config(submission_dir, tests_dir, contract)
+        config = judge_config(submission_dir, tests_dir, contract, libraries)
     except (ValueError, OSError, SyntaxError) as exc:
         outcome = _Outcome("INFRA_ERROR", f"Test suite validation failed: {exc}")
     else:
-        pair = run_pair(submission_dir, config, limits, image, owner=owner, docker_bin=docker_bin)
+        pair = run_pair(
+            submission_dir, config, limits, image, libraries=libraries, owner=owner, docker_bin=docker_bin
+        )
         outcome = _judge_outcome(pair, expected, limits)
     result = VisibleSuiteResult(
         verdict=outcome.verdict,
@@ -120,12 +124,20 @@ def run_sandboxed_pytest(
     *,
     contract: Contract,
     include_cases: bool,
+    libraries: Sequence[str] = (),
     owner: str = "cli",
     docker_bin: str = "docker",
 ) -> tuple[VisibleSuiteResult | HiddenSuiteResult, str | None]:
     """Grade a submission on one suite; ``contract`` is what the reference may hand to the tests."""
     result, error, _recorded = _run(
-        submission_dir, tests_dir, limits, image, contract, owner=owner, docker_bin=docker_bin
+        submission_dir,
+        tests_dir,
+        limits,
+        image,
+        contract,
+        libraries=libraries,
+        owner=owner,
+        docker_bin=docker_bin,
     )
     return (result if include_cases else hide_cases(result)), error
 
@@ -136,6 +148,7 @@ def record_contract(
     limits: TaskLimits,
     image: str,
     *,
+    libraries: Sequence[str] = (),
     owner: str = "cli",
     docker_bin: str = "docker",
 ) -> tuple[VisibleSuiteResult, str | None, Contract | None]:
@@ -143,4 +156,6 @@ def record_contract(
 
     Never call this with a student's submission: nothing it returns to the tests is refused.
     """
-    return _run(reference_dir, tests_dir, limits, image, None, owner=owner, docker_bin=docker_bin)
+    return _run(
+        reference_dir, tests_dir, limits, image, None, libraries=libraries, owner=owner, docker_bin=docker_bin
+    )

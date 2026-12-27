@@ -14,13 +14,15 @@ import subprocess
 import tempfile
 import threading
 import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import IO, Any
 
+from pygrader.libraries import hidden_folders
 from pygrader.models import TaskLimits
 from pygrader.sandbox import RUN_DIR_PREFIX, SANDBOX_UID, SANDBOX_USER, run_docker
-from pygrader.sandbox_runtime import RUNTIME_DIR, RUNTIME_FILES
+from pygrader.sandbox_runtime import RUNTIME_DIR, RUNTIME_FILES, student_args
 from pygrader.utils import cleanup_tree
 
 MAX_STREAM_BYTES = 64 * 1024
@@ -35,6 +37,7 @@ SHARED_VOLUME_MB = 32
 _SHARED_DIR = "/workspace/files"
 _SOCKET = f"{_SHARED_DIR}/.judge"
 _REPORT = "/workspace/report.json"
+_PACKAGES = "/usr/local/lib/python3.14/site-packages"  # in the image
 
 
 @dataclass(frozen=True, slots=True)
@@ -114,6 +117,23 @@ def _container_flags(
     ]
 
 
+def library_flags(libraries: Sequence[str]) -> list[str]:
+    """What the libraries need, and an empty folder in place of each one that the task does not allow."""
+    if not libraries:
+        return []  # the base image has none of them
+    flags = [
+        "-e",
+        "OPENBLAS_NUM_THREADS=1",  # otherwise numpy starts a thread for each core of the computer
+        "-e",
+        "MPLBACKEND=Agg",  # there is no screen
+        "-e",
+        "MPLCONFIGDIR=/tmp/matplotlib",
+    ]
+    for folder in hidden_folders(libraries):
+        flags += ["--tmpfs", f"{_PACKAGES}/{folder}:ro,size=4k"]
+    return flags
+
+
 def _create_volume(docker_bin: str, name: str, owner: str) -> str | None:
     """Create the shared in-memory volume; return an error message on failure."""
     options = (
@@ -185,6 +205,7 @@ def run_pair(
     limits: TaskLimits,
     image: str,
     *,
+    libraries: Sequence[str] = (),
     owner: str,
     docker_bin: str,
 ) -> PairResult:
@@ -221,6 +242,8 @@ def run_pair(
             cpus=limits.cpus,
             pids_limit=limits.pids_limit,
         )
+        judge_flags += library_flags(libraries)
+        student_flags += library_flags(libraries)
         config = {
             **judge_config,
             "budget_s": limits.timeout_s,
@@ -258,6 +281,7 @@ def run_pair(
             "/opt/pygrader/pygrader_student.py",
             _SOCKET,
             "/workspace/submission",
+            *student_args(libraries),
             timeout_s=CONTAINER_START_GRACE_S,
         )
         if started is None or started.returncode != 0:

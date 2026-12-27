@@ -20,6 +20,7 @@ from pygrader.config import Settings, resolve_ruff_bin
 from pygrader.contracts import ensure_contracts
 from pygrader.grader import SubmissionInput, grade_submission
 from pygrader.models import HiddenSuiteResult, TaskLimits, VisibleSuiteResult
+from pygrader.sandbox import sandbox_image
 from pygrader.suite_runner import run_sandboxed_pytest
 from pygrader.tasks import load_task
 
@@ -678,7 +679,8 @@ def test_5d_zip_slip_and_zip_symlink_rejected(integration_settings: Settings) ->
 def test_6a_dos_infinite_loop_timeout(fast_timeout_settings: Settings) -> None:
     # The first check of a task also runs its reference; that time is not measured here.
     tasks_root, task_id = fast_timeout_settings.tasks_dir, "task_01_grade_stats"
-    ensure_contracts(load_task(task_id, tasks_root), tasks_root / task_id, fast_timeout_settings)
+    image = sandbox_image((), fast_timeout_settings)
+    ensure_contracts(load_task(task_id, tasks_root), tasks_root / task_id, fast_timeout_settings, image)
     started = time.monotonic()
     res = grade_submission(
         "task_01_grade_stats",
