@@ -79,7 +79,11 @@ VALUES = [
 @pytest.mark.parametrize("value", VALUES, ids=repr)
 def test_a_value_arrives_with_its_type(value: Any) -> None:
     copy = Ends().send(value)
-    assert type(copy) is type(value) and repr(copy) == repr(value)
+    assert type(copy) is type(value)
+    if type(value) is set:  # a string in it changes the order from run to run
+        assert sorted(map(repr, copy)) == sorted(map(repr, value))
+    else:
+        assert repr(copy) == repr(value)
 
 
 def test_only_a_plain_default_travels() -> None:
