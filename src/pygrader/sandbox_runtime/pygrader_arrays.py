@@ -295,6 +295,9 @@ def _read_dtype(data: Any, depth: int = 0) -> Any:
 # ---- random generators --------------------------------------------------------------------------
 
 
+_MAX_POOL = 64  # numbers, usually 4; numpy mixes each of them with all the others
+
+
 class _Random(wire.Kind):
     """Both sides go on from the same state, so they get the same numbers as in one process."""
 
@@ -302,12 +305,16 @@ class _Random(wire.Kind):
         state = self._state(value)
         if state["bit_generator"] not in _BIT_GENERATORS:
             raise wire.NotPlainError(f"cannot transfer a random generator of type {state['bit_generator']}")
+        if state["seeds"] and state["seeds"][2] > _MAX_POOL:
+            raise wire.NotPlainError("cannot transfer a random generator with so big a pool of its seeds")
         return {"t": "rng", "v": state, "c": "new" if isinstance(value, np.random.Generator) else "old"}
 
     def make(self, codec: wire.Codec, v: Any, data: dict[str, Any], depth: int) -> Any:
         if v["bit_generator"] not in _BIT_GENERATORS:
             raise wire.ProtocolError("unknown random generator")
         entropy, key, size, children = v["seeds"] or (0, (), 4, 0)
+        if size > _MAX_POOL:
+            raise wire.ProtocolError("pool of seeds is too big")
         seeds = np.random.SeedSequence(
             entropy, spawn_key=tuple(key), pool_size=size, n_children_spawned=children
         )

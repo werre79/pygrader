@@ -10,12 +10,13 @@ import contextlib
 import gc
 import weakref
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pygrader_answers as answers
 import pygrader_proxies as proxies
 import pytest
-from local_pair import grade_local, passed, run_local, write_files
+from local_pair import everywhere, grade_local, passed, run_local, write_files
 
 NUMPY = ("numpy",)
 pytestmark = pytest.mark.filterwarnings("ignore")  # numpy warns about some of these values
@@ -434,6 +435,18 @@ np.array([1.0, complex(np.nan, 1)]) | n
 def test_outline(line: str) -> None:
     text, _, expected = (part.strip() for part in line.rpartition("|"))
     assert answers.outline(eval(text, {"np": np, "collections": collections})) == expected
+
+
+def test_list_and_array_inside_itself(tmp_path: Path) -> None:
+    """The trial run must not look for the shape forever. numpy makes no array of such a list."""
+    program = "def ring():\n    a = []\n    a.append(a)\n    return a\n"
+    everywhere(tmp_path, program, "import solution\ndef test_ring(): r = solution.ring(); assert r[0] is r\n", libraries=NUMPY)
+    endless: list[Any] = []
+    endless.append(endless)
+    assert answers.outline(endless) == "1" * 64 + "-"
+    array = np.array([None, 1])
+    array[0] = array
+    assert answers.outline(array) == "n"
 
 
 DATA = """

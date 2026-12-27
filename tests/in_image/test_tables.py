@@ -15,8 +15,7 @@ import kinds
 import numpy as np
 import pandas as pd
 import pygrader_answers as answers
-import pygrader_arrays
-import pygrader_tables
+import pygrader_libraries as libraries
 import pygrader_wire as wire
 import pytest
 import random_programs
@@ -30,8 +29,7 @@ from local_pair import (
 )
 
 PANDAS = ("numpy", "pandas")
-pygrader_arrays.register()
-pygrader_tables.register()
+libraries.choose(("numpy", "pandas"), (), plots=False)  # as in the judge
 
 
 def test_every_kind_of_value(tmp_path: Path) -> None:
@@ -42,6 +40,29 @@ def test_every_kind_of_value(tmp_path: Path) -> None:
 def test_random_programs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     program, suite = random_programs.write(range(100), monkeypatch, tables=True)
     everywhere(tmp_path, program, suite, libraries=PANDAS, budget_s=40)
+
+
+def test_long_range_and_ancient_year(tmp_path: Path) -> None:
+    """The judge looks at all that passes: it neither makes an array of the range nor writes the year down."""
+    program = """
+import pandas as pd
+
+def rows(n): return pd.RangeIndex(n)
+def year(moment): return moment.year
+def ordered(days): return bool(days.is_monotonic_increasing)
+"""
+    suite = """
+import numpy as np
+import pandas as pd
+import solution
+
+def test_rows(): assert solution.rows(2**31 - 1)[-1] == 2**31 - 2
+def test_year(): assert solution.year(pd.Timestamp(np.datetime64("-5000-01-01", "s"))) == -5000
+def test_years():
+    days = pd.Series(np.array(["-5000-01-01"], "M8[s]")).dt.tz_localize("UTC")
+    assert solution.ordered(days) is True
+"""
+    everywhere(tmp_path, program, suite, libraries=PANDAS)
 
 
 # ---- what a test usually does -------------------------------------------------------------------

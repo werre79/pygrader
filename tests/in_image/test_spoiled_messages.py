@@ -22,14 +22,13 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
-import pygrader_arrays
-import pygrader_tables
+import pygrader_answers as answers
+import pygrader_libraries as libraries
 import pygrader_wire as wire
 import pytest
 from local_pair import passed, run_local, write_files
 
-pygrader_arrays.register()
-pygrader_tables.register()
+libraries.choose(("numpy", "pandas"), (), plots=False)  # as in the judge
 
 ARRAYS: list[Any] = [
     np.arange(12.0).reshape(3, 4),
@@ -152,6 +151,19 @@ def _spoil_bytes(r: random.Random, raw: bytearray) -> bytearray:
     return raw
 
 
+def _look(value: Any) -> None:
+    """What the judge itself does with every answer. An error here would cost the submission the whole suite."""
+    answers.outline(value)
+    answers.outline(value, whole=False)
+    answers.sketch(value)
+
+
+def _is_inside_itself(value: Any, outer: tuple[Any, ...] = ()) -> bool:
+    if not (isinstance(value, np.ndarray) and value.dtype == object):
+        return False
+    return any(value is one for one in outer) or any(_is_inside_itself(item, (*outer, value)) for item in value.flat)
+
+
 def _use(value: Any, depth: int = 0) -> None:
     """What a test could do with it."""
     if isinstance(value, list):
@@ -159,6 +171,8 @@ def _use(value: Any, depth: int = 0) -> None:
             _use(item, depth + 1)
         return
     if max(getattr(value, "shape", ()), default=0) > 10**6:
+        return
+    if _is_inside_itself(value):  # adding to it ends the process, in plain Python too
         return
     uses: list[Callable[[Any], Any]] = [
         repr, str, hash, lambda x: x == x.copy(), lambda x: x + 1, lambda x: x.sum(), lambda x: x.max(), lambda x: x.mean(), lambda x: x[0],
@@ -215,6 +229,7 @@ def _spoiled_values(samples: list[Any], seeds: range) -> str:
         except BaseException as exc:  # noqa: BLE001
             return f"seed {seed}: {type(exc).__name__}: {exc} from {json.dumps(tree)[:500]}"
         read += 1
+        _look(got)
         _use(got)
     return f"{read} read, {_memory_mb() - before} MB"
 
@@ -263,6 +278,7 @@ def _spoiled_changes(samples: list[Any], seeds: range) -> str:
         except BaseException as exc:  # noqa: BLE001
             return f"seed {seed}: {type(exc).__name__}: {exc} from {json.dumps(changes)[:500]}"
         read += 1
+        _look(held)
         _use(held)
     return f"{read} read, {_memory_mb() - before} MB"
 
@@ -290,6 +306,10 @@ def _table(column: dict[str, Any], rows: int) -> dict[str, Any]:
     return {"t": "table", "i": [_names(1), _names(rows)], "v": [column]}
 
 
+def _pool(size: int) -> dict[str, Any]:
+    return _GENERATOR | {"v": _GENERATOR["v"] | {"seeds": [3, [], size, 0]}}
+
+
 _GENERATOR = _split(wire.Codec().message(np.random.Generator(np.random.MT19937(3))))[0]["v"]
 _NUMBER = {"k": "numpy", "v": _array([], "<f8", 8)}
 _CODES = {"k": "category", "v": _array([1], "|i1", 1), "o": 0}
@@ -303,6 +323,11 @@ SHORT: dict[str, tuple[Any, int]] = {  # the value of a message, and how many by
     "the same bytes again and again": ([{"t": "nd", "v": _array([10**6], "<f8", 8 * 10**6)}] * 1000, 8 * 10**6),
     "a million digits": ({"t": "ns", "v": {"s": [], "g": [["9" * 10**6]]}}, 0),
     "many generators": ([_GENERATOR] * 1500, 0),
+    "a generator with a big pool": (_pool(2**31 - 1), 0),
+    "a generator with a pool that takes long to mix": (_pool(100_000), 0),
+    "a long range": ({"t": "index", "v": _names(2**31 - 1)}, 0),
+    "a range longer than Python counts": ({"t": "index", "v": _names(2**70)}, 0),
+    "a table with a long range and no columns": ({"t": "table", "i": [_names(0), _names(2**31 - 1)], "v": []}, 0),
     "one number for a long column": (_table(_NUMBER, 2**31 - 1), 8),
     "one item for a long column": (_table({"k": "numpy", "v": _array([1], "<f8", 8)}, 2**31 - 1), 8),
     "one number for a long row": ({"t": "series", "i": [_names(2**31 - 1)], "n": [None], "v": [_NUMBER]}, 8),
@@ -323,7 +348,7 @@ def test_short_message_costs_little(name: str) -> None:
     def read() -> str:
         before, started = _memory_mb(), time.perf_counter()
         try:
-            wire.Codec().unpack({"v": value, "raw": bytes(size)})
+            _look(wire.Codec().unpack({"v": value, "raw": bytes(size)}))
             how = "read"
         except wire.ProtocolError:
             how = "refused"

@@ -136,6 +136,8 @@ np.unique_all(np.array([1, 1]))
 np.finfo(float)
 np.iinfo(int)
 np.random.SeedSequence(1)
+np.random.default_rng(np.random.SeedSequence(3, pool_size=8))
+np.random.default_rng(np.random.SeedSequence(3, pool_size=100))
 np.random.PCG64(1)
 np.random.rand
 np.mean
@@ -257,6 +259,7 @@ pd.Index([1, 2], dtype="uint8")
 pd.Index([decimal.Decimal("1.5")])
 pd.RangeIndex(3)
 pd.RangeIndex(5, 0, -2, name="r")
+pd.RangeIndex(2**70)
 pd.CategoricalIndex(["a", "b"], ordered=True)
 pd.MultiIndex.from_tuples([("a", 1), (None, 2)])
 pd.MultiIndex.from_product([D[:2], ["x"]], names=["d", None])
@@ -386,6 +389,7 @@ DIFFERENT = {
     '[np.void(b"abc")] * 20': ("cannot transfer an array of type |V3",) * 2,
     'np.array(["a", None], np.dtypes.StringDType(na_object=None))': ("cannot transfer an array of type StringDType(",) * 2,
     'np.dtype([("a", "i4"), ("b", "f8")], align=True)': ("cannot transfer the type {",) * 2,
+    "np.random.default_rng(np.random.SeedSequence(3, pool_size=100))": ("cannot transfer a random generator with so big",) * 2,
     # The same numbers or letters in the usual class.
     'np.zeros(2, np.dtype([("a", "i1"), ("b", "f8")], align=True))': ("dtype=[('a', 'i1'), ('b', '<f8')]",) * 2,
     'np.char.array(["a", "b"])': ("numpy.ndarray: array(['a', 'b']",) * 2,
@@ -416,6 +420,7 @@ DIFFERENT_TABLES = {
     'pd.date_range("2020", periods=3).tz_localize(dateutil.tz.gettz("Europe/Kyiv"))': ("cannot transfer the time zone tzfile(",) * 2,
     'pd.Timestamp("2020-01-01", tz=dateutil.tz.gettz("Europe/Kyiv"))': ("cannot transfer the time zone tzfile(",) * 2,
     "pd.CategoricalDtype()": ("cannot transfer the type category",) * 2,
+    "pd.RangeIndex(2**70)": ("cannot transfer an object of type RangeIndex (OverflowError)",) * 2,
     # The same dates. Such a step has no short name, so it is left out.
     'pd.date_range("2020", periods=3, freq=pd.DateOffset(months=1))': ("dtype='datetime64[us]', freq=None)",) * 2,
     'F.groupby("a")': _OF_PANDAS,

@@ -152,7 +152,8 @@ def _read_zone(data: Any) -> Any:
 
 def _write_index(codec: wire.Codec, index: Any, depth: int, *, inside: bool = False) -> dict[str, Any]:
     data = {"n": codec.enc_all(list(index.names), depth)}
-    if isinstance(index, pd.RangeIndex) and not (inside and len(index) > wire.MAX_CONTAINERS):
+    # The length first: it is an error to have more than Python can count, in the reader too.
+    if isinstance(index, pd.RangeIndex) and not (len(index) > wire.MAX_CONTAINERS and inside):
         return data | {"r": [index.start, index.stop, index.step]}
     if isinstance(index, pd.MultiIndex):
         levels = [_write_index(codec, level, depth, inside=True) for level in index.levels]
@@ -182,7 +183,7 @@ def _read_index(codec: wire.Codec, data: dict[str, Any], depth: int, *, inside: 
     (name,) = names
     if "r" in data:
         index = pd.RangeIndex(*data["r"], name=name)
-        if inside and len(index) > wire.MAX_CONTAINERS:  # a few bytes of a message, and gigabytes of names
+        if len(index) > wire.MAX_CONTAINERS and inside:  # a few bytes of a message, and gigabytes of names
             raise wire.ProtocolError("index is too long")
         return index
     values = _read_column(codec, data["v"], depth)

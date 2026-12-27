@@ -29,6 +29,7 @@ MAX_FACTS = 50_000
 MAX_COLUMNS = 100  # of a table: the others are known only all together
 SAMPLE = 32  # of a long list or array only so many items at each end tell it from another one
 MAX_SKETCH = 400
+MAX_AXES = 64  # numpy has no more
 
 _ROWS = (list, tuple, collections.deque, range, bytearray)  # numpy makes arrays of them
 _COLLECTIONS = (*_ROWS, dict, set, frozenset, str, bytes)
@@ -42,7 +43,8 @@ _WRONG = {
     "?": ("missing values", "all the values"),
     "j": ("complex numbers", "real ones"),
 }
-_DATES = (datetime.date, datetime.time, datetime.timedelta)
+# In a sketch these are as they are printed.
+_SHORT = np.generic | bool | complex | range | None | numbers.Number | datetime.date | datetime.time | datetime.timedelta
 
 
 class Answers:
@@ -192,13 +194,14 @@ def _columns(value: Any, *, every: bool) -> Iterator[tuple[str, Any]]:
                 yield key_text(name), column
 
 
-def outline(value: Any, *, whole: bool = True) -> str:
+def outline(value: Any, *, whole: bool = True, axes: int = 0) -> str:
     """How numpy sees a value: a letter for each axis, ``"n1"`` for a column and ``""`` for a number.
 
     "0" is an axis without items, "1" the one of a single item. At the end stands "-" for something
     else than a number, "*" for masked items, "+" for an array without them that may have some, "?"
     for missing values, "j" for complex numbers. The trial run wants the ``whole`` outline: also what
     is inside a list, and NaN or None as missing values, for which another program may have ``pd.NA``.
+    ``axes`` are those before this one: a list may contain itself.
     """
     pd = _pandas()
     if isinstance(value, Remote | Missing):
@@ -208,20 +211,22 @@ def outline(value: Any, *, whole: bool = True) -> str:
     if pd and isinstance(value, pd.DataFrame):
         letters = {letter for _, column in _columns(value, every=True) for letter in _letters(column, True)} if whole else ()
         return "".join(map(_axis, value.shape)) + "".join(letter for letter in _FLAGS if letter in letters)
+    if pd and isinstance(value, pd.RangeIndex | pd.MultiIndex):
+        return _axis(len(value))  # it has no array of its items, and would make one
     if pd and isinstance(value, pd.Series | pd.Index | pd.api.extensions.ExtensionArray):
         return _axis(len(value)) + _letters(getattr(value, "_values", value), whole)
     if pd and value is pd.NA:
         return "?"
     if isinstance(value, numbers.Number | datetime.date | datetime.timedelta):  # ``pd.Timestamp`` is one of them
         return "?" if pd and whole and pd.isna(value) else _complex(value)
-    if not isinstance(value, _COLLECTIONS) or (isinstance(value, str | bytes) and value):
+    if not isinstance(value, _COLLECTIONS) or (isinstance(value, str | bytes) and value) or axes == MAX_AXES:
         return "-"
     first = len(list(itertools.islice(value, 2)))
     if not first or not whole:
         return _axis(first)
     inside = "-"
     for item in value if isinstance(value, _ROWS) else ():
-        inside = outline(item).rstrip("*+?j")
+        inside = outline(item, axes=axes + 1).rstrip("*+?j")
         if "0" not in inside:
             break
     return _axis(first) + inside
@@ -239,7 +244,8 @@ def _letters(a: Any, whole: bool) -> str:
     if not isinstance(a, np.ndarray):
         other = "-" if kind not in "biufcmM" else ""
     elif kind == "O":
-        other = "-" if whole and any(outline(x)[:1] == "-" for x in a.reshape(-1)[:SAMPLE].tolist()) else ""
+        items = a.reshape(-1)[:SAMPLE].tolist() if whole else ()
+        other = "-" if any(outline(x, whole=False)[:1] == "-" for x in items) else ""
     else:
         other = "-" if kind in "SUT" else ""
     return other + _gaps(a, whole) + _complex(a)
@@ -287,31 +293,37 @@ def _ends(a: Any, some: int) -> list[Any]:
 def sketch(data: Any) -> str:
     """A short text about data: one for the same data, almost surely another one for other data."""
     texts: list[str] = []
-    queue, pd = [data], _pandas()
-    by_text = (np.generic, bool, complex, range, type(None), *_DATES, numbers.Number, *((pd.Period, pd.Interval) if pd else ()))
+    queue = [data]
     while queue and len(texts) < MAX_SKETCH:
         one = queue.pop()
-        if isinstance(one, Remote | Missing):
-            texts.append("object")
-        elif isinstance(one, np.ndarray):
-            texts.append(f"{one.shape}{one.dtype}")
-            items = np.asarray(one).flat
-            queue += items[:SAMPLE].tolist()
-            queue += items[-SAMPLE:].tolist()
-        elif isinstance(one, float | np.floating):
-            texts.append(f"{one:.6g}{type(one).__name__}")
-        elif isinstance(one, int) and not isinstance(one, bool):
-            texts.append(f"{one.bit_length()}:{one & 2**99 - 1}")
-        elif isinstance(one, str | bytes | bytearray):
-            texts.append(f"{len(one)}{one[:100]!r}")
-        elif isinstance(one, list | tuple | collections.deque | dict | set | frozenset):
-            texts.append(f"{type(one).__name__}{len(one)}")
-            queue += itertools.islice(one.items() if isinstance(one, dict) else one, SAMPLE)
-        elif isinstance(one, by_text):
-            texts.append(f"{one!r}"[:100])
-        elif (parts := _parts(one)) is not None:
-            texts.append(f"{type(one).__name__}{one.shape}")
-            queue += parts
-        else:
-            texts.append(getattr(one, "__name__", None) or type(one).__name__)
+        try:
+            texts.append(_sketch_one(one, queue))
+        except Exception:  # noqa: BLE001 - ``pd.Timestamp`` cannot write down a year such as -5000
+            texts.append(type(one).__name__)
     return ",".join(texts)
+
+
+def _sketch_one(one: Any, queue: list[Any]) -> str:
+    """The text about ``one`` itself; what is inside goes into the queue."""
+    if isinstance(one, Remote | Missing):
+        return "object"
+    if isinstance(one, np.ndarray):
+        items = np.asarray(one).flat
+        queue += items[:SAMPLE].tolist()
+        queue += items[-SAMPLE:].tolist()
+        return f"{one.shape}{one.dtype}"
+    if isinstance(one, float | np.floating):
+        return f"{one:.6g}{type(one).__name__}"
+    if isinstance(one, int) and not isinstance(one, bool):
+        return f"{one.bit_length()}:{one & 2**99 - 1}"
+    if isinstance(one, str | bytes | bytearray):
+        return f"{len(one)}{one[:100]!r}"
+    if isinstance(one, list | tuple | collections.deque | dict | set | frozenset):
+        queue += itertools.islice(one.items() if isinstance(one, dict) else one, SAMPLE)
+        return f"{type(one).__name__}{len(one)}"
+    if isinstance(one, _SHORT) or ((pd := _pandas()) and isinstance(one, pd.Period | pd.Interval)):
+        return f"{one!r}"[:100]
+    if (parts := _parts(one)) is not None:
+        queue += parts
+        return f"{type(one).__name__}{one.shape}"
+    return getattr(one, "__name__", None) or type(one).__name__
