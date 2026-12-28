@@ -60,7 +60,7 @@ from pygrader.web.admin import (
 )
 from pygrader.web.middleware import MAX_HTTP_BODY_BYTES, MaxBodySizeMiddleware
 from pygrader.web.works import build_works_router, outdated
-from pygrader.works import Works
+from pygrader.works import Works, disk_is_full
 
 MAX_CODE_TEXT_BYTES = 512 * 1024
 TRIALS_DB_NAME = "trials.db"
@@ -119,6 +119,9 @@ def _library_image_problem(settings: Settings) -> str | None:
 
 QUEUE_FULL_RETRY_AFTER_S = 30
 QUEUE_FULL_MESSAGE = "Черга перевірок переповнена. Спробуйте надіслати розв’язок за хвилину."
+DISK_FULL_MESSAGE = (
+    "На комп’ютері викладача закінчується місце, тому роботу не прийнято. Скажіть про це викладачеві."
+)
 
 
 class _GradingSlots:
@@ -141,8 +144,21 @@ class _GradingSlots:
             self._in_use = max(0, self._in_use - 1)
 
 
-class _QueueFullError(Exception):
-    """Raised when no grading slot is free; nothing has been staged or recorded."""
+class _RefusedError(Exception):
+    """Raised when a submission cannot be taken now; nothing has been staged or recorded."""
+
+    def __init__(self, status: int, title: str, message: str, retry_after_s: int | None = None) -> None:
+        super().__init__(message)
+        self.status, self.title, self.message = status, title, message
+        self.headers = {"Retry-After": str(retry_after_s)} if retry_after_s else None
+
+    def page(self, back: str, link: str) -> HTMLResponse:
+        return HTMLResponse(
+            f"<!doctype html><html lang=\"uk\"><meta charset=\"utf-8\"><title>{self.title} — PyGrader</title>"
+            f"<p>{self.message}</p><p><a href=\"{back}\">{link}</a></p></html>",
+            status_code=self.status,
+            headers=self.headers,
+        )
 
 
 class ApiSubmissionRequest(BaseModel):
@@ -274,6 +290,8 @@ def create_app(
     @asynccontextmanager
     async def lifespan(fastapi_app: FastAPI) -> AsyncIterator[None]:
         storage.init_db()
+        # Without this folder nobody knows whether the code of a work is gone.
+        active_settings.runs_dir.mkdir(parents=True, exist_ok=True)
         # Runs owned by another live process (a concurrent CLI check) stay as they are.
         storage.recover_interrupted_runs(runs_dir=active_settings.runs_dir)
         works.finish_deleting()
@@ -359,15 +377,8 @@ def create_app(
         )
         try:
             result = await run_in_threadpool(_stage_and_enqueue, resolved, sub_input, trial_storage)
-        except _QueueFullError:
-            return HTMLResponse(
-                "<!doctype html><html lang=\"uk\"><meta charset=\"utf-8\">"
-                "<title>Черга переповнена — PyGrader</title>"
-                f"<p>{QUEUE_FULL_MESSAGE}</p>"
-                f"<p><a href=\"/admin/tasks/{task_id}/versions/{version}\">Повернутися</a></p></html>",
-                status_code=503,
-                headers={"Retry-After": str(QUEUE_FULL_RETRY_AFTER_S)},
-            )
+        except _RefusedError as refused:
+            return refused.page(f"/admin/tasks/{task_id}/versions/{version}", "Повернутися")
         await run_in_threadpool(store.write_trial, task_id, version, result.submission_id)
         return RedirectResponse(f"/admin/tasks/{task_id}/versions/{version}", status_code=303)
 
@@ -434,8 +445,10 @@ def create_app(
         pool = _active_executor()
         task = resolved.spec
         storage_ = target_storage if target_storage is not None else storage
+        if target_storage is None and disk_is_full(active_settings):
+            raise _RefusedError(507, "Немає місця", DISK_FULL_MESSAGE)
         if not grading_slots.try_acquire():
-            raise _QueueFullError
+            raise _RefusedError(503, "Черга переповнена", QUEUE_FULL_MESSAGE, QUEUE_FULL_RETRY_AFTER_S)
         try:
             staged, sub_dir = prepare_submission(
                 task, sub_input, active_settings, storage_, task_version=resolved.version
@@ -545,15 +558,8 @@ def create_app(
         else:
             try:
                 result = await run_in_threadpool(_stage_and_enqueue, resolved, sub_input)
-            except _QueueFullError:
-                return HTMLResponse(
-                    "<!doctype html><html lang=\"uk\"><meta charset=\"utf-8\">"
-                    "<title>Черга переповнена — PyGrader</title>"
-                    f"<p>{QUEUE_FULL_MESSAGE}</p>"
-                    f"<p><a href=\"/tasks/{task.id}\">Повернутися до задачі</a></p></html>",
-                    status_code=503,
-                    headers={"Retry-After": str(QUEUE_FULL_RETRY_AFTER_S)},
-                )
+            except _RefusedError as refused:
+                return refused.page(f"/tasks/{task.id}", "Повернутися до задачі")
 
         return RedirectResponse(url=f"/submissions/{result.submission_id}", status_code=303)
 
@@ -684,12 +690,8 @@ def create_app(
 
         try:
             result = _stage_and_enqueue(resolved, sub_input)
-        except _QueueFullError as exc:
-            raise HTTPException(
-                status_code=503,
-                detail=QUEUE_FULL_MESSAGE,
-                headers={"Retry-After": str(QUEUE_FULL_RETRY_AFTER_S)},
-            ) from exc
+        except _RefusedError as refused:
+            raise HTTPException(refused.status, refused.message, refused.headers) from refused
         if result.status == "INVALID_SUBMISSION":
             raise HTTPException(status_code=422, detail=result.error_reason)
         if result.status != "PENDING":

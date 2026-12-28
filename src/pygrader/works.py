@@ -5,6 +5,7 @@ And the code that students share with permission: the teacher keeps it in ``data
 
 from __future__ import annotations
 
+import shutil
 import sqlite3
 import threading
 import unicodedata
@@ -18,6 +19,7 @@ from pygrader.similarity import Unreadable, symbols
 from pygrader.storage import SubmissionStorage
 from pygrader.utils import cleanup_tree, sanitize_display_filename
 
+LEAST_FREE = 200 * 1024 * 1024  # bytes of the disk that are left for the database and for grading
 MAX_SHARED_FILES = 20
 _LONGEST_NAME = 255  # bytes, a limit of the file system
 _APOSTROPHES = dict.fromkeys(map(ord, "`\u00b4\u02b9\u02bc\u02bd\u2018\u2019\u201b\u2032\uff07"), "'")
@@ -47,6 +49,11 @@ def read_code(settings: Settings, submission_id: str) -> dict[str, bytes]:
         return {name: paths[name].read_bytes() for name in sorted(paths)}
     except FileNotFoundError:
         return {}  # it is being deleted right now
+
+
+def disk_is_full(settings: Settings) -> bool:
+    """Whether there is no room for new works; one student could take the whole disk."""
+    return shutil.disk_usage(settings.data_dir).free < LEAST_FREE
 
 
 def _shared_dir(settings: Settings, task_id: str) -> Path:
@@ -89,6 +96,17 @@ def remove_shared(settings: Settings, task_id: str, file_name: str) -> None:
     """Remove a file of shared code; any other name does nothing."""
     if file_name in shared_code(settings, task_id):
         (_shared_dir(settings, task_id) / file_name).unlink(missing_ok=True)
+
+
+def _is_gone(folder: Path) -> bool:
+    """Not the same as ``not folder.exists()``: that is also true of a folder that cannot be seen."""
+    try:
+        folder.lstat()
+    except FileNotFoundError:
+        return folder.parent.is_dir()  # otherwise its disk may be not connected
+    except OSError:
+        return False
+    return False
 
 
 @dataclass(frozen=True, slots=True)
@@ -141,7 +159,7 @@ class Works:
                 self._marker.touch()
                 folder = self._settings.runs_dir / submission_id
                 cleanup_tree(folder)
-                if folder.exists():
+                if not _is_gone(folder):
                     stuck.append(submission_id)
                     continue
                 try:

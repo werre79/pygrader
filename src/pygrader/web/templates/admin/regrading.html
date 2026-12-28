@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% from "_status.html" import pill %}
 {% from "admin/_code.html" import reason %}
 {% block head_extra %}{% if run and run.state == "running" %}<meta http-equiv="refresh" content="3">{% endif %}{% endblock %}
 {% block title %}Повторна перевірка — PyGrader{% endblock %}
@@ -31,7 +32,7 @@
   <h2 id="changed-heading">Бал змінився: {{ changed | length | plural("робота", "роботи", "робіт") }}</h2>
   <ul>
     {% for work, step in changed %}
-    <li><a href="/admin/submissions/{{ work.submission_id }}">{{ work.student_name | visible }}</a>: {% if step.before is none %}бала не було{% else %}було {{ points(step.before) }}{% endif %}, стало {{ points(step.after) }}</li>
+    <li><a href="/admin/submissions/{{ work.submission_id }}">{{ work.student_name | visible }}</a>: {% if step.before is none %}бала не було{% else %}було {{ points(step.before) }}{% endif %}, стало {{ points(step.after) }}{% if work.status == "SANDBOX_ERROR" %} {{ pill(work.status) }}{% endif %}</li>
     {% endfor %}
   </ul>
 </section>

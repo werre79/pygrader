@@ -27,11 +27,14 @@
   <ul>
     {% for fragment in view.fragments %}
     <li>Фрагмент {{ fragment.number }}: рядки {{ lines(fragment.places[0], "a" ~ fragment.number) }} і {{ lines(fragment.places[1], "b" ~ fragment.number) }}
-      {%- if fragment.others %}, є ще в {{ fragment.others | plural("роботі", "роботах", "роботах") }}{% elif view.complete %}, більше ні в кого немає{% endif %}</li>
+      {%- if fragment.others %}, є ще в {{ fragment.others | plural("роботі", "роботах", "роботах") }}{% elif view.complete and not_searched %}, серед решти прочитаних робіт немає{% elif view.complete %}, більше ні в кого немає{% endif %}</li>
     {% endfor %}
   </ul>
 </div>
-<p class="hint">Однакові фрагменти мають той самий номер і те саме тло. Номер біля рядка веде до цього фрагмента в сусідній роботі.</p>
+<p class="hint">Однакові фрагменти мають той самий номер і те саме тло. Номер біля рядка веде до цього фрагмента в сусідній роботі. «Є ще» - у скількох роботах інших студентів є майже весь фрагмент, хай і частинами.</p>
+{% if view.complete and not_searched %}
+<p class="hint">{{ not_searched | plural("роботу", "роботи", "робіт") }} інших студентів прочитати не вдалося, однакові фрагменти можуть бути й там. Причини є внизу сторінки <a href="/admin/works/{{ task_id }}/similarity">«Схожість»</a>.</p>
+{% endif %}
 {% else %}
 <p class="empty">Однакових фрагментів немає.</p>
 {% endif %}

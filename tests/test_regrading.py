@@ -22,7 +22,7 @@ from pygrader.models import (
     TaskSpec,
     VisibleSuiteResult,
 )
-from pygrader.regrading import STOPPED, Regrader, Run, Step
+from pygrader.regrading import STOPPED, STOPPED_BY_FAILURES, Regrader, Run, Step
 from pygrader.storage import SubmissionStorage
 from pygrader.task_store import TaskStore
 from pygrader.works import Works, code_dir, read_code
@@ -276,6 +276,26 @@ def test_lost_container_is_tried_once_more(lab: Lab, attempts: list[Any], score:
     assert lab.score(submission_id) == score
     assert [result.score for result in lab.storage.earlier_results(submission_id)] == earlier
     assert lab.seen == [{"solution.py": CODE}] * 2
+
+
+def test_lost_containers_stop_the_run(lab: Lab) -> None:
+    """Two losses in a row make a result valid, but a whole class must not lose its scores that way."""
+    works = [lab.hand_in() for _ in range(6)]
+    lab.outcomes["v1"] = "SANDBOX_ERROR"
+    run = lab.grade_again(*works)
+    assert (run.state, run.reason) == ("stopped", STOPPED_BY_FAILURES)
+    assert [lab.score(work) for work in works] == [0.0] * 3 + [60.0] * 3
+
+
+def test_work_that_always_loses_its_container(lab: Lab) -> None:
+    """It says nothing about the computer: neither that something is wrong nor that all is well."""
+    good = [lab.hand_in() for _ in range(4)]
+    lab.outcomes["v1"] = "SANDBOX_ERROR"
+    bad = [lab.hand_in() for _ in range(4)]
+    run = lab.grade_again(*bad)
+    assert (run.state, [step.kind for step in run.steps]) == ("done", ["same"] * 4)
+    run = lab.grade_again(good[0], bad[0], good[1], bad[1], good[2], bad[2], good[3])
+    assert (run.state, len(run.steps), lab.score(good[3])) == ("stopped", 5, 60.0)
 
 
 def test_busy_database_keeps_the_score(lab: Lab, monkeypatch: pytest.MonkeyPatch) -> None:

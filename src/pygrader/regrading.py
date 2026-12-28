@@ -124,23 +124,24 @@ class Regrader:
             submission_id = self._waiting.popleft()
             self._grading = True
         try:
-            step, failed = self._grade(submission_id)
+            step, healthy = self._grade(submission_id)
         except Exception as exc:  # noqa: BLE001 - the run must not hang because of one work
-            step, failed = Step(submission_id, "kept", None, None, f"{type(exc).__name__}: {exc}"), True
+            step, healthy = Step(submission_id, "kept", None, None, f"{type(exc).__name__}: {exc}"), False
         with self._lock:
             assert self._run is not None
             self._run = replace(self._run, steps=(*self._run.steps, step))
             self._grading = False
-            if failed:
-                self._failures += 1
-            elif step.kind in ("changed", "same"):
-                self._failures = 0
+            if healthy is not None:
+                self._failures = 0 if healthy else self._failures + 1
             if self._failures == MAX_FAILURES:
                 self._stop_reason = STOPPED_BY_FAILURES
         self._go_on(token)
 
-    def _grade(self, submission_id: str) -> tuple[Step, bool]:
-        """Grade one work; the second value says whether the grading itself is out of order."""
+    def _grade(self, submission_id: str) -> tuple[Step, bool | None]:
+        """Grade one work.
+
+        The second value says whether the grading itself is in order; ``None`` if this work does not tell.
+        """
 
         def left(kind: Literal["kept", "skipped"], reason: str | None) -> Step:
             return Step(submission_id, kind, current.score if current else None, None, reason)
@@ -148,23 +149,27 @@ class Regrader:
         with self._works.hold(submission_id):
             current = self._storage.get_submission(submission_id)
             if current is None:
-                return left("skipped", "Роботу видалено"), False
+                return left("skipped", "Роботу видалено"), None
             if current.status in ("PENDING", "RUNNING"):
-                return left("skipped", "Робота ще чекає на першу перевірку"), False
+                return left("skipped", "Робота ще чекає на першу перевірку"), None
             files = read_code(self._settings, submission_id)
             if not files:
-                return left("skipped", "Код не збережено"), False
+                return left("skipped", "Код не збережено"), None
             store = TaskStore.from_settings(self._settings)
             try:
                 resolved = store.resolve_published(current.task_id, even_hidden=True)
             except TaskNotFoundError:
-                return left("kept", "Завдання вилучено"), False
+                return left("kept", "Завдання вилучено"), None
             result = grade_again(current, files, resolved, self._settings)
             if result.status in ("INFRA_ERROR", "INVALID_SUBMISSION"):
-                return left("kept", result.error_reason), result.status == "INFRA_ERROR"
+                return left("kept", result.error_reason), None if result.status == "INVALID_SUBMISSION" else False
             if not self._storage.replace_result(result):
-                return left("skipped", "Роботу видалено"), False
+                return left("skipped", "Роботу видалено"), None
             with contextlib.suppress(OSError):  # the database has it already
                 write_results_json(self._settings.runs_dir / submission_id, result)
         kind = "same" if result.score == current.score else "changed"
-        return Step(submission_id, kind, current.score, result.score, None), False
+        # A container that was lost twice makes the result valid. But if this never happened to the work before,
+        # the computer itself may be out of order, and then the other works have to keep their scores.
+        lost = result.status == "SANDBOX_ERROR"
+        healthy = None if lost and current.status == "SANDBOX_ERROR" else not lost
+        return Step(submission_id, kind, current.score, result.score, None), healthy

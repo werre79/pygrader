@@ -3,6 +3,9 @@
 {% block content %}
 <a class="back-link" href="/admin">← Завдання викладача</a>
 <h1>Роботи студентів</h1>
+{% if disk_is_full %}
+<p class="notice notice-bad" role="alert">Нові роботи не приймаються: на диску закінчується місце. Звільніть його або видаліть давні роботи.</p>
+{% endif %}
 {% if run %}
 <p class="notice notice-wait"><a href="/admin/regrading">{% if run.state == "running" %}Триває повторна перевірка{% else %}Остання повторна перевірка{% endif %}</a>:
 {{ run.title }}, {{ run.steps | length }} з {{ run.total }}</p>

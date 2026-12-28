@@ -11,7 +11,7 @@
 {% endif %}
 {% if stuck %}
 <section class="notice notice-bad" role="alert">
-  <p>Не вдалося видалити: тека або база зайняті іншою програмою. Закрийте її й спробуйте ще раз:</p>
+  <p>Не вдалося видалити, ці роботи лишилися в списку. Можливо, базу тримає інша програма або теку зараз не можна прочитати чи стерти. Перевірте й спробуйте ще раз:</p>
   <ul>{% for work, folder in stuck %}<li><a href="/admin/submissions/{{ work.submission_id }}">{{ work.student_name | visible }}</a>, тека <code class="path">{{ folder }}</code></li>{% endfor %}</ul>
 </section>
 {% endif %}

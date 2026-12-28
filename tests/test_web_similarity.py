@@ -305,6 +305,28 @@ def test_pair_of_archives(group: Group) -> None:
     assert re.findall(r'<h3 class="file-name"><code>(.*?)</code>', page) == ["solution.py", "tools.py", "solution.py"]
 
 
+def test_pair_says_what_was_not_searched(group: Group) -> None:
+    """A work with a mistake in it may have the same code, and so may one whose code was not kept."""
+    code = PROGRAMS["Олена Коваль"]
+    path = _link(group.add("Олена Коваль", code), group.add("Марко Лис", code))
+    group.add("Тарас Швець", PROGRAMS["Тарас Швець"])
+    group.add("Марко Лис", "def f(:\n")
+    shutil.rmtree(code_dir(group.settings, group.add("Олена Коваль", code)))
+    refused = grader.SubmissionInput(student_name="Не Той Файл", file_name="work.txt", file_bytes=b"x")
+    grader.grade_submission("lab", refused, group.settings, group.storage)
+    text = plain(group.page(path))
+    assert "Фрагмент 1: рядки 4-39 і 4-39, більше ні в кого немає" in text and "не вдалося" not in text
+
+    group.add("Лев Рак", code + "def f(:\n")
+    shutil.rmtree(code_dir(group.settings, group.add("Стара Робота", code)))
+    text = plain(group.page(path))
+    assert "Фрагмент 1: рядки 4-39 і 4-39, серед решти прочитаних робіт немає" in text
+    assert "2 роботи інших студентів прочитати не вдалося" in text and "ні в кого немає" not in text
+
+    group.add("Юлія Кос", code.replace("==", "!=").replace("> 0", ">= 0"))
+    assert "Фрагмент 1: рядки 4-39 і 4-39, є ще в 1 роботі" in plain(group.page(path))
+
+
 def test_pair_while_works_are_still_read(group: Group, monkeypatch: pytest.MonkeyPatch) -> None:
     works = list(group.everybody().values())
     copy = group.add("Марко Лис", PROGRAMS["Олена Коваль"])

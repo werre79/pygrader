@@ -7,6 +7,7 @@ import contextlib
 import io
 import json
 import os
+import shutil
 import sqlite3
 import zipfile
 from collections.abc import Callable, Iterator
@@ -29,7 +30,7 @@ from pygrader.models import GradingResult, HiddenSuiteResult, VisibleSuiteResult
 from pygrader.storage import SubmissionStorage
 from pygrader.task_store import TaskStore
 from pygrader.web.app import TRIALS_DB_NAME, create_app
-from pygrader.works import Deleted, Works, code_dir, read_code
+from pygrader.works import LEAST_FREE, Deleted, Works, code_dir, read_code
 
 TASK = "task_01_grade_stats"
 PACKAGE_TASK = "task_02_mini_package"
@@ -147,6 +148,23 @@ def test_refused_file_leaves_no_code(site: SimpleNamespace, name: str, data: byt
 
 
 # --- the trial run of the reference -----------------------------------------------------------
+
+
+def test_nothing_is_taken_when_the_disk_is_full(site: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The rest of the disk is for the database and for works that are being graded."""
+    before = _finished(site)
+    with monkeypatch.context() as patch:
+        patch.setattr("pygrader.works.shutil.disk_usage", lambda _path: SimpleNamespace(free=LEAST_FREE - 1))
+        page = site.client.post(f"/tasks/{TASK}/submit", data={"student_name": NAME, "code_text": CODE})
+        api = site.client.post(
+            f"/api/v1/tasks/{TASK}/submissions", json={"student_name": NAME, "code_text": CODE}
+        )
+        assert _start_trial(site)  # it leaves nothing on the disk
+    assert (page.status_code, api.status_code) == (507, 507)
+    assert "закінчується місце" in page.text and "закінчується місце" in api.json()["detail"]
+    assert f'href="/tasks/{TASK}"' in page.text
+    assert [work.submission_id for work in site.storage.all_submissions()] == [before]
+    assert _hand_in(site, "page", "work.py", CODE.encode())
 
 
 def _start_trial(site: SimpleNamespace) -> str:
@@ -392,14 +410,22 @@ def test_work_in_use_is_not_deleted(site: SimpleNamespace, use: str) -> None:
         assert works.delete([submission_id]).removed == [submission_id]
 
 
-def test_folder_that_cannot_be_removed(site: SimpleNamespace) -> None:
+@pytest.mark.parametrize("trouble", ["read-only", "closed", "not there"])
+def test_folder_that_cannot_be_removed(site: SimpleNamespace, trouble: str) -> None:
+    """A folder that cannot be seen is not a folder that is gone."""
     submission_id = _finished(site)
     works = Works(site.settings, site.storage)
-    site.settings.runs_dir.chmod(0o500)
+    runs, elsewhere = site.settings.runs_dir, site.settings.data_dir / "elsewhere"
+    if trouble == "not there":  # its disk is not connected, for example
+        runs.rename(elsewhere)
+    else:
+        runs.chmod(0o500 if trouble == "read-only" else 0)
     try:
         deleted = works.delete([submission_id])
     finally:
-        site.settings.runs_dir.chmod(0o700)
+        if trouble == "not there":
+            elsewhere.rename(runs)
+        runs.chmod(0o700)
     assert (deleted.removed, deleted.busy, deleted.stuck) == ([], [], [submission_id])
     assert site.storage.get_submission(submission_id).student_name == NAME
     assert works.delete([submission_id]).removed == [submission_id]
@@ -420,6 +446,14 @@ def test_locked_database_stops_the_deletion(site: SimpleNamespace, monkeypatch: 
     assert (deleted.removed, deleted.busy, deleted.stuck) == ([], [], [first, second])
     assert read_code(site.settings, second) == {"solution.py": SECRET_CODE.encode()}
     assert works.delete([first, second]).removed == [first, second]
+
+
+def test_folders_that_somebody_removed(site: SimpleNamespace) -> None:
+    """The rows can be deleted after the next start."""
+    submission_id = _finished(site)
+    shutil.rmtree(site.settings.runs_dir)
+    with TestClient(create_app(settings=site.settings, executor=_DeferredExecutor())):
+        assert Works(site.settings, site.storage).delete([submission_id]).removed == [submission_id]
 
 
 @pytest.mark.parametrize("other", ["reads", "writes"])

@@ -43,6 +43,7 @@ from pygrader.works import (
     Works,
     add_shared,
     code_dir,
+    disk_is_full,
     person_key,
     read_code,
     remove_shared,
@@ -60,7 +61,10 @@ _HEADERS = {
     "Cache-Control": "no-store",
 }
 _UNFINISHED = ("PENDING", "RUNNING")
-_BLANKS = "\u115f\u1160\u2800\u3164\uffa0"  # letters and signs that are drawn as nothing
+# Letters and signs that Python calls printable, but that are drawn as nothing.
+_BLANKS = re.compile(
+    "[\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180d\u180f\u2800\u3164\ufe00-\ufe0f\uffa0\U000e0100-\U000e01ef]"
+)
 _LINE_END = re.compile(r"\r\n|\r|\n")
 
 
@@ -69,11 +73,11 @@ _LINE_END = re.compile(r"\r\n|\r|\n")
 
 def visible(text: str) -> Markup:
     """Text of a student for a page: escaped, and what cannot be seen stands as its code."""
-    if text.isprintable() and not any(blank in text for blank in _BLANKS):
+    if text.isprintable() and not _BLANKS.search(text):
         return escape(text)
     return Markup("").join(
         char
-        if char == "\t" or (char.isprintable() and char not in _BLANKS)
+        if char == "\t" or (char.isprintable() and not _BLANKS.match(char))
         else Markup("<mark>U+{:04X}</mark>").format(ord(char))
         for char in text
     )
@@ -299,6 +303,12 @@ def _entries(settings: Settings, works: Sequence[GradingResult]) -> list[Entry]:
     ]
 
 
+def _without_code(works: Iterable[GradingResult], entries: Iterable[Entry]) -> list[GradingResult]:
+    """Works whose code was not kept; a file that was refused at once is not a work."""
+    kept = {entry.id for entry in entries}
+    return [work for work in works if work.submission_id not in kept and work.status != "INVALID_SUBMISSION"]
+
+
 def _sides(works: Sequence[GradingResult], codes: Sequence[Mapping[str, bytes]], view: PairView) -> list[Side]:
     sides = []
     for index, (work, files) in enumerate(zip(works, codes, strict=True)):
@@ -328,6 +338,9 @@ def build_works_router(templates: Jinja2Templates, works: Works, regrader: Regra
     # What is counted about the works of a task, as long as its shared code stays the same.
     comparisons: dict[str, tuple[dict[str, bytes], Comparison]] = {}
     opening = threading.Lock()
+    # The last deletion, by what its form had seen: a button may be pressed twice.
+    finished: dict[str, Deleted] = {}
+    deleting = threading.Lock()
 
     def render(request: Request, name: str, status: int = 200, **context: object) -> HTMLResponse:
         base = {"active_nav": "admin", "csrf_token": csrf_token(request)}
@@ -365,7 +378,8 @@ def build_works_router(templates: Jinja2Templates, works: Works, regrader: Regra
         for work in _storage(request).all_submissions():
             by_task.setdefault(work.task_id, []).append(work)
         tasks = [_task(request, task_id, by_task[task_id]) for task_id in sorted(by_task)]
-        return render(request, "admin/works.html", tasks=tasks, run=regrader.run())
+        full = disk_is_full(_settings(request))
+        return render(request, "admin/works.html", tasks=tasks, run=regrader.run(), disk_is_full=full)
 
     @router.get("/admin/works/{task_id}", response_class=HTMLResponse)
     def task_works(request: Request, task_id: str) -> HTMLResponse:
@@ -433,7 +447,6 @@ def build_works_router(templates: Jinja2Templates, works: Works, regrader: Regra
             entries, lambda work: read_code(settings, work), longest_first=longest, fresh=fresh, budget_s=MAX_SECONDS
         )
         left_out = {*board.small, *board.unread}
-        with_code = {entry.id for entry in entries}
         return render(
             request,
             "admin/similarity.html",
@@ -441,9 +454,7 @@ def build_works_router(templates: Jinja2Templates, works: Works, regrader: Regra
             board=board,
             names={work.submission_id: work.student_name for work in task.works},
             few=len({entry.person for entry in entries if entry.id not in left_out}) < LEAST_PEOPLE,
-            without_code=sum(
-                work.submission_id not in with_code and work.status != "INVALID_SUBMISSION" for work in task.works
-            ),
+            without_code=len(_without_code(task.works, entries)),
             shared=shared,
             longest=longest,
             since=first_day,
@@ -457,26 +468,30 @@ def build_works_router(templates: Jinja2Templates, works: Works, regrader: Regra
         if a == b or len(both) < 2:
             return no_such_work(request)
         codes = {work: read_code(settings, work) for work in (a, b)}
+        entries = _entries(settings, works)
         try:
             if not all(codes.values()):
                 raise Unreadable("код не збережено")
             view = comparison(settings, task_id)[0].pair(
-                a,
-                b,
-                _entries(settings, works),
-                lambda work: codes.get(work) or read_code(settings, work),
-                budget_s=MAX_SECONDS,
+                a, b, entries, lambda work: codes.get(work) or read_code(settings, work), budget_s=MAX_SECONDS
             )
         except Unreadable as error:
             back = f"/admin/works/{task_id}/similarity", "Схожість"
             return message(request, 422, "Порівняти не можна", f"Причина: {error}.", back)
         sides = _sides(both, [codes[a], codes[b]], view)
+        people = {person_key(work.student_name, work.submission_id) for work in both}
+        lost = [
+            work
+            for work in _without_code(works, entries)
+            if person_key(work.student_name, work.submission_id) not in people
+        ]
         return render(
             request,
             "admin/pair.html",
             task_id=task_id,
             view=view,
             sides=sides,
+            not_searched=view.unread + len(lost),
             several_files=any(len(side.files) > 1 for side in sides),
             given=any(0 in side.marks.values() for side in sides),
         )
@@ -598,19 +613,26 @@ def build_works_router(templates: Jinja2Templates, works: Works, regrader: Regra
         fields = await _form(request)
 
         def delete() -> Response:
-            choice = _choice(_storage(request), fields)
+            storage, seen = _storage(request), fields.get("seen", "")
+            choice = _choice(storage, fields)
             if choice is None:
                 return RedirectResponse("/admin/works", status_code=303)
-            if choice.field == "submission" and not choice.works:
-                return no_such_work(request)
-            if fields.get("seen") != choice.seen:
+            if choice.works and seen == choice.seen:
+                finished.clear()
+                finished[seen] = works.delete(work.submission_id for work in choice.works)
+                with opening:
+                    comparisons.clear()  # nothing of the works stays in memory either
+            elif seen not in finished:
+                if choice.field == "submission" and not choice.works:
+                    return no_such_work(request)
                 return question(request, choice, changed=True)
-            deleted = works.delete(work.submission_id for work in choice.works)
-            with opening:
-                comparisons.clear()  # nothing of the works stays in memory either
-            return render(request, "admin/deleted.html", **_remains(_settings(request), choice, deleted))
+            return render(request, "admin/deleted.html", **_remains(_settings(request), storage, finished[seen]))
 
-        return await run_in_threadpool(delete)
+        def one_at_a_time() -> Response:
+            with deleting:
+                return delete()
+
+        return await run_in_threadpool(one_at_a_time)
 
     return router
 
@@ -633,14 +655,15 @@ def _outcome(storage: SubmissionStorage, run: Run | None) -> dict[str, object]:
     return {"changed": changed, "left": left, "same": same, "deleted": deleted}
 
 
-def _remains(settings: Settings, choice: Choice, deleted: Deleted) -> dict[str, object]:
-    """How many works are gone and which could not be removed."""
-    by_id = {work.submission_id: work for work in choice.works}
+def _remains(settings: Settings, storage: SubmissionStorage, deleted: Deleted) -> dict[str, object]:
+    """How many works are gone and which are still there. Names are read anew here too."""
+
+    def still_there(submission_ids: Iterable[str]) -> list[GradingResult]:
+        return [work for submission_id in submission_ids if (work := storage.get_submission(submission_id))]
+
     return {
         "removed": len(deleted.removed),
-        "busy": [by_id[submission_id] for submission_id in deleted.busy],
-        "stuck": [
-            (by_id[submission_id], settings.runs_dir / submission_id) for submission_id in deleted.stuck
-        ],
+        "busy": still_there(deleted.busy),
+        "stuck": [(work, settings.runs_dir / work.submission_id) for work in still_there(deleted.stuck)],
         "clean": deleted.clean,
     }

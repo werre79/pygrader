@@ -7,10 +7,12 @@ import html
 import re
 import shutil
 import sqlite3
+import threading
 import time
 from collections.abc import Iterator
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -21,9 +23,10 @@ from test_regrading import CODE, HUNDRED, Lab, _zip
 from test_web import _DeferredExecutor, _healthy
 
 from pygrader import grader
+from pygrader.utils import cleanup_tree
 from pygrader.web.app import create_app
 from pygrader.web.works import plural, visible
-from pygrader.works import code_dir, person_key
+from pygrader.works import LEAST_FREE, code_dir, person_key
 
 UNKNOWN = "99999999-9999-4999-8999-999999999999"
 ADDRESSES = {
@@ -316,7 +319,10 @@ def test_hostile_text(site: Site, monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_visible() -> None:
     assert str(visible("a\tb <b> 'ї' 日本 👍")) == "a\tb &lt;b&gt; &#39;ї&#39; 日本 👍"
-    for char in "\x00\x07\n\x7f\x85\xa0\xad\u061c\u115f\u1160\u2028\u2029\u2066\u2800\u3000\u3164\ufeff\uffa0":
+    for char in (
+        "\x00\x07\n\x7f\x85\xa0\xad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b\u180d\u180f\u2028\u2029\u2066\u2800"
+        "\u3000\u3164\ufe00\ufe0f\ufeff\uffa0\U000e0100\U000e01ef"
+    ):
         assert f"U+{ord(char):04X}" in visible(f"a{char}b"), hex(ord(char))
         assert char not in visible(f"a{char}b")
 
@@ -395,6 +401,47 @@ def test_delete_one_work(site: Site) -> None:
     assert "Олена Коваль" in text and "Марко" not in text
     site.press("/admin/delete", 200, **site.deletion_form(f"/admin/delete?submission={first}"))
     assert [work.submission_id for work in site.storage.all_submissions()] == [second]
+
+
+def test_button_pressed_twice(site: Site, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A browser shows the answer to the second press, so it has to tell what the first one did."""
+    for student in ("Анна Гнатюк", "Олена Коваль", "Марко Лис"):
+        site.work(student)
+    form = site.deletion_form("/admin/delete?task=lab")
+    answers: list[str] = []
+    second = threading.Thread(target=lambda: answers.append(site.press("/admin/delete", 200, **form).text))
+
+    def slowly(folder: Path) -> None:
+        if second.ident is None:
+            second.start()
+            second.join(0.3)
+        cleanup_tree(folder)
+
+    monkeypatch.setattr("pygrader.works.cleanup_tree", slowly)
+    answers.append(site.press("/admin/delete", 200, **form).text)
+    second.join(10)
+    answers.append(site.press("/admin/delete", 200, **form).text)
+    assert len(answers) == 3 and all("Видалено 3 роботи" in plain(answer) for answer in answers)
+
+    work = site.work("Юлія Кос")
+    one = site.deletion_form(f"/admin/delete?submission={work}")
+    for _press in range(2):
+        assert "Видалено 1 роботу" in plain(site.press("/admin/delete", 200, **one).text)
+    assert "Нічого не видалено" in plain(site.press("/admin/delete", 409, **form).text)  # long ago
+    site.press("/admin/delete", 404, submission=UNKNOWN, seen="")
+
+
+def test_deletion_is_tried_again(site: Site) -> None:
+    """The same form means the same works, also when the first attempt left them."""
+    work = site.work()
+    form = site.deletion_form(f"/admin/delete?submission={work}")
+    site.settings.runs_dir.chmod(0o500)
+    try:
+        text = plain(site.press("/admin/delete", 200, **form).text)
+    finally:
+        site.settings.runs_dir.chmod(0o700)
+    assert "Видалено 0 робіт" in text and "лишилися в списку" in text and work in text
+    assert "Видалено 1 роботу" in plain(site.press("/admin/delete", 200, **form).text)
 
 
 def test_forged_deletion_form(site: Site) -> None:
@@ -558,6 +605,17 @@ def test_failures_are_explained(site: Site) -> None:
     assert "Три технічні збої поспіль" in text and "3 з 5" in text and "reason of INFRA_ERROR" in text
 
 
+def test_lost_containers_are_explained(site: Site) -> None:
+    for _ in range(5):
+        site.work()
+    site.outcomes["v1"] = "SANDBOX_ERROR"
+    site.press("/admin/works/lab/regrade", scope="all")
+    site.executor.run_all()
+    text = plain(site.page("/admin/regrading"))
+    assert "Три технічні збої поспіль. Решта робіт зберегла свої бали" in text and "3 з 5" in text
+    assert text.count("було 60, стало 0 Помилка ізоляції") == 3
+
+
 def test_version_page_reminds(site: Site) -> None:
     works = [site.work() for _ in range(5)]
     before = site.storage.all_submissions()
@@ -577,6 +635,12 @@ def test_version_page_reminds(site: Site) -> None:
 # --- two windows ------------------------------------------------------------------------------
 
 
+def test_teacher_sees_that_the_disk_is_full(site: Site, monkeypatch: pytest.MonkeyPatch) -> None:
+    for free, told in ((LEAST_FREE - 1, True), (LEAST_FREE, False)):
+        monkeypatch.setattr("pygrader.works.shutil.disk_usage", lambda _path, free=free: SimpleNamespace(free=free))
+        assert ("Нові роботи не приймаються" in plain(site.page("/admin/works"))) is told
+
+
 def test_deleted_work_disappears_everywhere(site: Site) -> None:
     submission_id = site.work("Унікальне Ім'я")
     site.publish(base=1)
@@ -584,13 +648,13 @@ def test_deleted_work_disappears_everywhere(site: Site) -> None:
     site.press("/admin/works/lab/regrade", scope="all")
     site.executor.run_all()
     assert "Унікальне" in plain(site.page("/admin/regrading"))
-    site.press("/admin/delete", 200, **form)
+    for _press in range(2):
+        assert "Унікальне" not in site.press("/admin/delete", 200, **form).text
 
     site.page(f"/admin/submissions/{submission_id}", status=404)
     site.page(f"/submissions/{submission_id}", status=404)
     site.page(f"/admin/delete?submission={submission_id}", status=404)
     site.press(f"/admin/submissions/{submission_id}/regrade", 404)
-    site.press("/admin/delete", 404, **form)
     for path in ("/admin/regrading", "/admin/works", "/admin/works/lab", "/submissions"):
         assert "Унікальне" not in plain(site.page(path)), path
 
