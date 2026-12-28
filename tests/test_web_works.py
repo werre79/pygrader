@@ -36,12 +36,17 @@ ADDRESSES = {
     ("post", "/admin/regrading/stop"),
     ("get", "/admin/delete"),
     ("post", "/admin/delete"),
+    ("get", "/admin/works/{task_id}/similarity"),
+    ("get", "/admin/works/{task_id}/similarity/{a}/{b}"),
+    ("post", "/admin/works/{task_id}/shared"),
+    ("post", "/admin/works/{task_id}/shared/remove"),
 }
 
 
 def plain(page: str) -> str:
     """The text of a page as a reader sees it, in one line."""
-    return " ".join(html.unescape(re.sub(r"<[^>]*>", " ", page)).split())
+    text = " ".join(html.unescape(re.sub(r"<[^>]*>", " ", page)).split())
+    return re.sub(r"(?<=\() | (?=[,.:;)]+(?: |$))", "", text)  # around a link in brackets or before a comma
 
 
 class Site(Lab):
@@ -99,7 +104,7 @@ def _teacher_addresses(app: FastAPI, submission_id: str) -> set[tuple[str, str, 
     The schema knows them all; ``app.routes`` does not show those of included routers.
     """
     return {
-        (method, pattern, pattern.format(task_id="lab", submission_id=submission_id, version=1))
+        (method, pattern, pattern.format(task_id="lab", submission_id=submission_id, version=1, a="1", b="2"))
         for pattern, methods in app.openapi()["paths"].items()
         if pattern.startswith("/admin")
         for method in methods
@@ -114,7 +119,7 @@ def test_every_teacher_address_needs_the_password(site: Site, tmp_path: Path) ->
     submission_id = site.work("Унікальне Ім'я")
     addresses = _teacher_addresses(site.app, submission_id)
     assert {(method, pattern) for method, pattern, _path in addresses} >= ADDRESSES
-    assert len(addresses) >= 20
+    assert len(addresses) >= 24
 
     stranger = TestClient(site.app, follow_redirects=False)
     without_password = TestClient(

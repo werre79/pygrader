@@ -1,0 +1,110 @@
+{% extends "base.html" %}
+{% block title %}Схожість: {{ task.title }} — PyGrader{% endblock %}
+{% macro person(work) %}<a href="/admin/submissions/{{ work }}">{{ names[work] | visible }}</a>{% endmacro %}
+{% macro people(works) -%}
+{% for work in works[:20] %}{{ person(work) }}{% if caller %}{{ caller(work) }}{% endif %}{% if not loop.last %}, {% endif %}{% endfor %}
+{%- if works | length > 20 %} і ще {{ works | length - 20 }}{% endif %}
+{%- endmacro %}
+{% block content %}
+{% set home = "/admin/works/" ~ task.task_id %}
+<a class="back-link" href="{{ home }}">← Роботи: {{ task.title }}</a>
+<h1>Схожість: {{ task.title }}</h1>
+<p>{{ task.works | length | plural("робота", "роботи", "робіт") }} {{ task.students | plural("студента", "студентів", "студентів") }}. Відсоток не доводить списування, рішення за вами.</p>
+
+{% if board.done < board.total %}
+<p class="notice notice-wait">Порівняно {{ board.done | grouped }} з {{ board.total | plural("пари", "пар", "пар") }}. Оновіть сторінку, щоб продовжити. Доки пораховано не все, позначок немає.</p>
+{% elif board.crowd %}
+<p class="notice notice-wait">Більшість робіт тут схожі між собою. Або завдання має один природний розв’язок, або всі взяли той самий.</p>
+{% elif few and board.total %}
+<p class="notice notice-wait">Позначки з’являються, коли є роботи щонайменше п’ятьох студентів, кожна приблизно від 15 рядків.</p>
+{% endif %}
+{% for group in board.groups %}
+<p>Група з {{ group | length | plural("роботи", "робіт", "робіт") }}: {{ people(group) }}</p>
+{% endfor %}
+
+{% if board.total %}
+<form class="filters by-date" method="get" action="{{ home }}/similarity">
+  <div class="field">
+    <label for="order">Спершу</label>
+    <select id="order" name="order">
+      <option value="">найбільша схожість</option>
+      <option value="longest"{% if longest %} selected{% endif %}>найдовший фрагмент</option>
+    </select>
+  </div>
+  <div class="field">
+    <label for="since">Є робота, здана від</label>
+    <input type="date" id="since" name="since" value="{{ since or "" }}">
+  </div>
+  <button class="btn" type="submit">Показати</button>
+</form>
+{% endif %}
+
+{% if board.pairs %}
+<div class="table-wrap works-table" role="region" aria-label="Пари робіт" tabindex="0">
+  <table class="list">
+    <thead>
+      <tr><th scope="col">Студенти</th><th scope="col" class="num">Схожість</th><th scope="col" class="num">З рештою робіт</th><th scope="col" class="num">Найдовший фрагмент</th></tr>
+    </thead>
+    <tbody>
+      {% for pair in board.pairs %}
+      <tr>
+        <td>
+          <a href="{{ home }}/similarity/{{ pair.a }}/{{ pair.b }}">{{ names[pair.a] | visible }} - {{ names[pair.b] | visible }}</a>
+          {% if pair.marked %}<br><span class="pill pill-warn">варто глянути</span>{% endif %}
+        </td>
+        <td class="num">{{ pair.percent }} %</td>
+        <td class="num">{% if pair.a in board.small or pair.b in board.small %}замало коду{% elif pair.usual is none %}—{% else %}до {{ pair.usual }} %{% endif %}</td>
+        <td class="num">{% if pair.lines %}{{ pair.lines | plural("рядок", "рядки", "рядків") }}{% else %}—{% endif %}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% if board.more %}<p class="hint">Показано початок списку, далі ще {{ board.more | plural("пара", "пари", "пар") }}.</p>{% endif %}
+<p class="hint">Схожість - яка частка однієї роботи є в іншій, якщо не зважати на імена, числа й порядок. «З рештою робіт» - наскільки ці двоє схожі на інших студентів.</p>
+{% elif not board.total %}
+<div class="empty"><p>Порівнювати ще нічого: потрібні роботи хоча б двох студентів.</p></div>
+{% elif since %}
+<div class="empty"><p>Таких пар немає.</p></div>
+{% endif %}
+
+<div class="left-out">
+{% if board.own %}<p>Не показано {{ board.own | plural("пару", "пари", "пар") }} робіт того самого студента.</p>{% endif %}
+{% if board.small %}
+<p>У {{ board.small | length | plural("роботі", "роботах", "роботах") }} замало коду для висновків: {{ people(board.small) }}.</p>
+{% endif %}
+{% if board.unread or without_code %}
+<p>Не порівняно:
+  {% call(work) people(board.unread | list) %} ({{ board.unread[work] }}){% endcall %}
+  {%- if board.unread and without_code %}, {% endif %}
+  {%- if without_code %}{{ without_code | plural("робота", "роботи", "робіт") }} (код не збережено){% endif %}.</p>
+{% endif %}
+</div>
+
+<section class="submit" aria-labelledby="shared-heading">
+  <h2 id="shared-heading">Спільний код</h2>
+  <p>Заготовка, функція з лекції чи клас із підручника, які студенти мають із дозволу. Такого коду PyGrader не рахує ні у схожість, ні в розмір роботи.</p>
+  {% if shared %}
+  <ul class="shared">
+    {% for name in shared %}
+    <li>
+      <code>{{ name | visible }}</code>
+      <form method="post" action="{{ home }}/shared/remove" class="inline-form">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="hidden" name="file" value="{{ name }}">
+        <button class="link-btn" type="submit">прибрати</button>
+      </form>
+    </li>
+    {% endfor %}
+  </ul>
+  {% endif %}
+  <form method="post" action="{{ home }}/shared" enctype="multipart/form-data" class="filters by-date">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <div class="field">
+      <label for="shared-file">Файл .py</label>
+      <input type="file" id="shared-file" name="file" accept=".py" required>
+    </div>
+    <button class="btn" type="submit">Додати файл</button>
+  </form>
+</section>
+{% endblock %}

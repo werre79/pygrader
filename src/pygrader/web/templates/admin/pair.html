@@ -1,0 +1,49 @@
+{% extends "base.html" %}
+{% from "admin/_code.html" import code_lines %}
+{% block title %}Дві роботи поруч — PyGrader{% endblock %}
+{% block main_class %} page-wide{% endblock %}
+{% macro lines(place, link) -%}
+<a href="#{{ link }}">{{ place.first }}{% if place.last > place.first %}-{{ place.last }}{% endif %}</a>
+{%- if several_files %} (<code>{{ place.file | visible }}</code>){% endif %}
+{%- endmacro %}
+{% block content %}
+<a class="back-link" href="/admin/works/{{ task_id }}/similarity">← Схожість</a>
+<h1>Дві роботи поруч</h1>
+<div class="pair">
+  {% for side in sides %}
+  <div>
+    <p><a href="/admin/submissions/{{ side.work.submission_id }}">{{ side.work.student_name | visible }}</a>, {{ side.work.created_at | local_time }}<br>
+    <strong>{{ side.percent }} %</strong> цієї роботи є в сусідній</p>
+  </div>
+  {% endfor %}
+</div>
+<p>Разом з іменами, числами й текстами збігається {{ view.with_names }} %.</p>
+{% if not view.complete %}
+<p class="notice notice-wait">Прочитано ще не всі роботи, тому однакові фрагменти можуть бути ще в когось. Оновіть сторінку, щоб продовжити.</p>
+{% endif %}
+
+{% if view.fragments %}
+<div class="fragments" role="region" aria-label="Однакові фрагменти" tabindex="0">
+  <ul>
+    {% for fragment in view.fragments %}
+    <li>Фрагмент {{ fragment.number }}: рядки {{ lines(fragment.places[0], "a" ~ fragment.number) }} і {{ lines(fragment.places[1], "b" ~ fragment.number) }}
+      {%- if fragment.others %}, є ще в {{ fragment.others | plural("роботі", "роботах", "роботах") }}{% elif view.complete %}, більше ні в кого немає{% endif %}</li>
+    {% endfor %}
+  </ul>
+</div>
+<p class="hint">Однакові фрагменти мають той самий номер і те саме тло. Номер біля рядка веде до цього фрагмента в сусідній роботі.</p>
+{% else %}
+<p class="empty">Однакових фрагментів немає.</p>
+{% endif %}
+{% if given %}<p class="hint">Сірим позначено спільний код, він не рахується.</p>{% endif %}
+
+<div class="pair">
+  {% for side in sides %}
+  <section class="side" aria-labelledby="work-{{ side.here }}">
+    <h2 id="work-{{ side.here }}">{{ side.work.student_name | visible }}</h2>
+    {% if side.rest %}<p class="notice notice-wait">Показано лише початок, ще {{ side.rest | plural("рядок", "рядки", "рядків") }} не вмістилося.</p>{% endif %}
+    <div class="side-code" role="region" aria-label="Код роботи" tabindex="0">{{ code_lines(side.files, side) }}</div>
+  </section>
+  {% endfor %}
+</div>
+{% endblock %}

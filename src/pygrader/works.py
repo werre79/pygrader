@@ -1,4 +1,7 @@
-"""The code of submissions: it stays in ``data/runs/<id>/submission/`` until the teacher deletes it."""
+"""The code of submissions: it stays in ``data/runs/<id>/submission/`` until the teacher deletes it.
+
+And the code that students share with permission: the teacher keeps it in ``data/shared/<task_id>/``.
+"""
 
 from __future__ import annotations
 
@@ -6,14 +9,17 @@ import sqlite3
 import threading
 import unicodedata
 from collections.abc import Iterable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from pygrader.config import Settings
+from pygrader.similarity import Unreadable, symbols
 from pygrader.storage import SubmissionStorage
-from pygrader.utils import cleanup_tree
+from pygrader.utils import cleanup_tree, sanitize_display_filename
 
+MAX_SHARED_FILES = 20
+_LONGEST_NAME = 255  # bytes, a limit of the file system
 _APOSTROPHES = dict.fromkeys(map(ord, "`\u00b4\u02b9\u02bc\u02bd\u2018\u2019\u201b\u2032\uff07"), "'")
 _NOBODY = ("", "anonymous", "cli student")  # the last one signs what ``pygrader check`` was given
 
@@ -41,6 +47,48 @@ def read_code(settings: Settings, submission_id: str) -> dict[str, bytes]:
         return {name: paths[name].read_bytes() for name in sorted(paths)}
     except FileNotFoundError:
         return {}  # it is being deleted right now
+
+
+def _shared_dir(settings: Settings, task_id: str) -> Path:
+    return settings.data_dir / "shared" / task_id
+
+
+def shared_code(settings: Settings, task_id: str) -> dict[str, bytes]:
+    """The files that the teacher gave to everybody, sorted by their names."""
+    files: dict[str, bytes] = {}
+    for path in sorted(_shared_dir(settings, task_id).glob("*.py")):
+        with suppress(OSError):  # it is being removed right now
+            files[path.name] = path.read_bytes()
+    return files
+
+
+def add_shared(settings: Settings, task_id: str, file_name: str, data: bytes) -> None:
+    """Keep a file of shared code, also in place of one with the same name; ``ValueError`` says why not."""
+    given = PurePosixPath(sanitize_display_filename(file_name, "-"))
+    if given.suffix.lower() != ".py":
+        raise ValueError("Потрібен файл .py.")
+    name = f"{given.stem}.py"
+    if len(name.encode()) > _LONGEST_NAME:
+        raise ValueError("Назва файлу задовга.")
+    try:
+        data.decode()
+        symbols({name: data})
+    except UnicodeDecodeError:
+        raise ValueError("Файл має бути в кодуванні UTF-8.") from None
+    except Unreadable as error:
+        raise ValueError(f"Його не можна порівнювати з роботами: {error}.") from None
+    kept = shared_code(settings, task_id)
+    if name not in kept and len(kept) >= MAX_SHARED_FILES:
+        raise ValueError(f"Уже є {MAX_SHARED_FILES} файлів, це найбільше. Спершу приберіть зайвий.")
+    folder = _shared_dir(settings, task_id)
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / name).write_bytes(data)
+
+
+def remove_shared(settings: Settings, task_id: str, file_name: str) -> None:
+    """Remove a file of shared code; any other name does nothing."""
+    if file_name in shared_code(settings, task_id):
+        (_shared_dir(settings, task_id) / file_name).unlink(missing_ok=True)
 
 
 @dataclass(frozen=True, slots=True)

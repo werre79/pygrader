@@ -25,6 +25,7 @@
 <div class="trial-actions">
   {% if gradable %}{{ regrade("all", "Перевірити всі (" ~ gradable ~ ")") }}{% endif %}
   {% if outdated %}{{ regrade("older", "Лише зі старішою версією (" ~ outdated ~ ")") }}{% endif %}
+  <a class="btn" href="/admin/works/{{ task.task_id }}/similarity">Схожість</a>
   <a class="btn" href="/admin/delete?task={{ task.task_id }}">Видалити всі</a>
 </div>
 {% if gradable %}<p class="hint">Повторна перевірка ставить бали за чинними тестами, старий бал лишається видимим.</p>{% endif %}

@@ -229,3 +229,32 @@ p { margin: 0 0 1rem; }
 .code .line { white-space: pre; tab-size: 4; }
 @media (max-width: 600px) { .works-table th, .works-table td { padding: 0.5rem 0.6rem; } }
 mark { background: var(--warn-bg); color: var(--warn); border-radius: 3px; padding: 0 0.15rem; font-family: var(--mono); font-size: 0.8em; }
+
+/* Similar works */
+.left-out { margin-top: 1.25rem; }
+.shared { margin: 0 0 1.25rem; padding-left: 1.25rem; }
+.shared code { overflow-wrap: anywhere; }
+.page-wide { max-width: 100rem; }
+.pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 1rem; }
+.side h2 { margin-top: 1.25rem; font-size: 1.05rem; overflow-wrap: anywhere; }
+.side-code { max-height: 85vh; overflow: auto; }  /* each work scrolls on its own: a number moves only the other one */
+.side-code .table-wrap { overflow: visible; }
+.side-code .file-name:first-child { margin-top: 0; }
+.fragments { max-height: 14rem; overflow: auto; padding: 0.75rem 1rem; background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); }
+.fragments ul { margin: 0; padding: 0; list-style: none; }
+.code .fragment { width: 1%; padding: 0 0.25rem; white-space: nowrap; text-align: right; }
+.fragment a { scroll-margin: 6rem; padding: 0 0.3rem; border-radius: 3px; font-weight: 700; }
+.fragment a:target { background: var(--accent); color: var(--accent-ink); }
+.tone-1 { background: #dbe8ff; }
+.tone-2 { background: #ffe6c7; }
+.tone-3 { background: #d6f2dd; }
+.tone-4 { background: #f7dbf1; }
+.tone-5 { background: #fff2ae; }
+.tone-6 { background: #cff0f3; }
+.tone-7 { background: #e5defb; }
+.tone-8 { background: #fcdad4; }
+.given { background: var(--wait-bg); color: var(--muted); }
+@media (max-width: 900px) {
+  .pair { grid-template-columns: minmax(0, 1fr); }
+  .side-code { max-height: none; }
+}

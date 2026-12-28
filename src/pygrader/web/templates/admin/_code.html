@@ -1,12 +1,18 @@
-{# Files of a work with the numbers of their lines; everything in them is written by a student. #}
-{%- macro code_lines(files) -%}
+{# Files of a work with the numbers of their lines; everything in them is written by a student.
+   Next to another work there is a ``side`` as well: it knows the fragments. #}
+{%- macro code_lines(files, side=none) -%}
 {% for file in files %}
 <h3 class="file-name"><code>{{ file.name | visible }}</code></h3>
 {% if file.lines %}
 <div class="table-wrap" role="region" aria-label="Код" tabindex="0">
 <table class="code">
 {% for line in file.lines %}
-<tr><td class="line-number">{{ loop.index }}</td><td class="line">{{ line | visible }}</td></tr>
+{% set tone = side.tone(file.name, loop.index) if side else none %}
+<tr{% if tone %} class="{{ tone }}"{% endif %}>
+{%- if side %}<td class="fragment">
+{%- for number in side.begins(file.name, loop.index) %}<a id="{{ side.here }}{{ number }}" href="#{{ side.there }}{{ number }}">{{ number }}</a>{% endfor -%}
+</td>{% endif -%}
+<td class="line-number">{{ loop.index }}</td><td class="line">{{ line | visible }}</td></tr>
 {% endfor %}
 </table>
 </div>
