@@ -14,7 +14,7 @@ import threading
 import warnings
 from array import array
 from collections import Counter, defaultdict
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from heapq import heapify, heappop, heappush
@@ -26,7 +26,8 @@ MAX_BYTES = 256 * 1024
 MAX_SYMBOLS = 10_000
 
 RUN = 8  # symbols; a shorter equal piece is a coincidence
-MOST_PLACES = 40  # of equal code in a program: a guard against long repetitions
+MOST_PLACES = 40  # where equal code is looked for in a program: a guard against long repetitions
+MOST_TRIES = 50_000  # and in two programs together: large ones get fewer places
 MOST_ROWS = 100
 MOST_KEPT = 500_000  # symbols of programs whose places are remembered while pairs are counted, about 120 MB
 
@@ -35,6 +36,8 @@ FLOOR = 70  # percent
 GAP = 30  # points above the usual similarity of the two to the others
 LEAST_SIZE = 100  # symbols in each of the two works
 LEAST_PEOPLE = 5  # with works of this size
+
+ALMOST_ALL = 80  # percent of a piece; who has that much of it has the same code
 
 _PROGRAM = "<program of a student>"  # its file name for the parser
 _END = "end"  # of a block: a symbol of its own that the reader does not see
@@ -131,14 +134,47 @@ def _tidy(statement: ast.stmt) -> ast.stmt:
     return ast.copy_location(plain, statement)
 
 
+def _never_runs(node: ast.AST) -> bool:
+    """``if False``: neither its code nor the names in it mean anything."""
+    match node:
+        case ast.If(test=ast.Constant(value=value), orelse=[]):
+            return not value
+    return False
+
+
 class _Reader:
     """Turns the trees of one work into symbols."""
 
-    def __init__(self, trees: Iterable[ast.Module]) -> None:
-        self._own: set[str] = set()  # names that the work gives to its own things
+    def __init__(self, trees: Collection[ast.Module]) -> None:
+        # Names that the work gives to its own things. What stands after a dot is apart: a variable
+        # ``count`` says nothing about ``text.count()``.
+        self._own: set[str] = set()
+        self._own_after_dot: set[str] = set()
         self._used: set[str] = set()  # variables whose value is read somewhere
-        for node in itertools.chain.from_iterable(map(ast.walk, trees)):
-            self._note_names(node)
+        if len(trees) > 1:  # the files use each other: ``tools.total()``
+            for tree in trees:
+                self._note_members(tree)
+        waiting: list[ast.AST] = list(trees)
+        while waiting:
+            node = waiting.pop()
+            if not _never_runs(node):
+                self._note_names(node)
+                waiting += ast.iter_child_nodes(node)
+
+    def _note_members(self, home: ast.Module | ast.ClassDef) -> None:
+        """What a file or a class defines, but not what its functions keep to themselves."""
+        waiting: list[ast.AST] = list(home.body)
+        while waiting:
+            match waiting.pop():
+                case (
+                    ast.FunctionDef(name=name)
+                    | ast.AsyncFunctionDef(name=name)
+                    | ast.ClassDef(name=name)
+                    | ast.Name(id=name, ctx=ast.Store())
+                ):
+                    self._own_after_dot.add(name)
+                case node if not _never_runs(node):
+                    waiting += ast.iter_child_nodes(node)
 
     def _note_names(self, node: ast.AST) -> None:
         match node:
@@ -146,13 +182,16 @@ class _Reader:
                 self._used.add(name)
             case ast.alias(name=module, asname=alias):
                 self._own.add((alias or module).split(".")[0])
+            case ast.Attribute(attr=name, ctx=ast.Store() | ast.Del()):
+                self._own_after_dot.add(name)
+            case ast.ClassDef(name=name):
+                self._own.add(name)
+                self._note_members(node)
             case (
                 ast.Name(id=name)
-                | ast.Attribute(attr=name, ctx=ast.Store() | ast.Del())
                 | ast.arg(arg=name)
                 | ast.FunctionDef(name=name)
                 | ast.AsyncFunctionDef(name=name)
-                | ast.ClassDef(name=name)
                 | ast.ExceptHandler(name=str(name))
                 | ast.MatchAs(name=str(name))
                 | ast.MatchStar(name=str(name))
@@ -165,13 +204,11 @@ class _Reader:
         match statement:
             case ast.Pass() | ast.Expr(value=ast.Constant()) | ast.AnnAssign() | ast.TypeAlias():
                 return True
-            case ast.If(test=ast.Constant(value=value), orelse=[]):
-                return not value
             case ast.Assign(targets=targets, value=value):
                 return all(
                     isinstance(target, ast.Name) and target.id not in self._used for target in targets
                 ) and not any(isinstance(node, _ACTIONS) for node in ast.walk(value))
-        return False
+        return _never_runs(statement)
 
     def block(self, statements: Iterable[ast.stmt]) -> list[_Part]:
         """Statements that follow one another, without the useless ones."""
@@ -204,7 +241,7 @@ class _Reader:
             case ast.Constant(value=value):
                 return [(*_constant(value), line)]
             case ast.Attribute(value=value, attr=attr):
-                last = (".name", attr) if attr in self._own else (f".{attr}", "")
+                last = (".name", attr) if attr in self._own_after_dot else (f".{attr}", "")
                 return [*self._walk(value, line), (*last, node.end_lineno or line)]
             case ast.arg(arg=name):
                 return [("arg", name, line)]
@@ -319,11 +356,20 @@ def _pieces(
 ) -> list[_Piece]:
     """Equal pieces of two programs, the longest first; every symbol is taken once."""
     other = other.replace(WALL, _OTHER_WALL)  # two walls are never equal
-    found: list[_Piece] = []  # the length comes first, with a minus: the heap gives the longest
-    for run in places.keys() & places_in_other.keys():
-        for start, place in itertools.product(places[run], places_in_other[run][:MOST_PLACES]):
-            if not (start and place and one[start - 1] == other[place - 1]):  # else the piece began earlier
-                found.append((-_equal(one, other, start, place), start, place))
+    back, back_in_other = one[::-1], other[::-1]
+    runs = places.keys() & places_in_other.keys()
+    most = min(MOST_PLACES, max(1, MOST_TRIES // len(one))) if runs else 0
+    not_tried = {place for run in runs for place in places_in_other[run][most:]}
+    whole: set[_Piece] = set()  # the length comes first, with a minus: the heap gives the longest
+    for run in runs:
+        for start, place in itertools.product(places[run], places_in_other[run][:most]):
+            before = 0
+            if start and place and one[start - 1] == other[place - 1]:  # the piece begins earlier
+                if place - 1 not in not_tried:
+                    continue  # and is found from there
+                before = _equal(back, back_in_other, len(one) - start - RUN, len(other) - place - RUN) - RUN
+            whole.add((-_equal(one, other, start, place) - before, start - before, place - before))
+    found = list(whole)
     heapify(found)
     free, free_in_other = bytearray(b"\1") * len(one), bytearray(b"\1") * len(other)
     pieces: list[_Piece] = []
@@ -353,6 +399,19 @@ def _equal(one: str, other: str, start: int, place: int) -> int:
             grow = False
         step = step * 2 if grow else step // 2
     return length
+
+
+def _has_almost_all(text: str, pieces: Sequence[str]) -> list[bool]:
+    """Which pieces a program has: the parts may stand in any order, as in the percentage."""
+    runs = {text[at : at + RUN] for at in range(len(text) - RUN + 1)}
+    answers = []
+    for piece in pieces:
+        found = bytearray(len(piece))
+        for at in range(len(piece) - RUN + 1):
+            if piece[at : at + RUN] in runs:
+                found[at : at + RUN] = b"\1" * RUN
+        answers.append(_percent(found.count(1), len(piece)) >= ALMOST_ALL)
+    return answers
 
 
 def _match(one: str, other: str) -> list[_Piece]:
@@ -495,7 +554,7 @@ class Fragment:
     number: int
     places: tuple[Place, Place]
     symbols: int
-    others: int  # works of other people that have all of it
+    others: int  # works of other people that have almost all of it, if only in parts
 
 
 type Marks = dict[tuple[str, int], int]  # file and line -> number of the fragment, 0 for the code of the teacher
@@ -507,6 +566,7 @@ class PairView:
     with_names: int  # the same when names, numbers and texts have to be equal too
     fragments: list[Fragment]
     marks: tuple[Marks, Marks]
+    unread: int  # works of other people that cannot be compared, so nobody knows what they have
     complete: bool  # ``False``: some works were not read in time, so more people may have the same pieces
 
 
@@ -723,11 +783,9 @@ class Comparison:
         ]
         self._load(entries, read, monotonic() + budget_s)
         authors = {entry.person for entry in entries if entry.id in (a, b)}
-        others = [
-            program.text
-            for entry in entries
-            if entry.person not in authors and isinstance(program := self._programs.get(entry.id), _Program)
-        ]
+        others = [self._programs.get(entry.id) for entry in entries if entry.person not in authors]
+        parts = [texts[0][start : start + length] for start, _, length in pieces]
+        having = [_has_almost_all(program.text, parts) for program in others if isinstance(program, _Program)]
         return PairView(
             percents=(_percent(common, sizes[0]), _percent(common, sizes[1])),
             with_names=_percent(sum(length for *_, length in _match(*named)), min(sizes)),
@@ -736,7 +794,7 @@ class Comparison:
                     number,
                     (_place(chains[0][start : start + length]), _place(chains[1][place : place + length])),
                     length,
-                    others=sum(texts[0][start : start + length] in text for text in others),
+                    others=sum(answers[number - 1] for answers in having),
                 )
                 for number, (start, place, length) in enumerate(pieces, 1)
             ],
@@ -744,6 +802,7 @@ class Comparison:
                 _marks(chains[0], texts[0], [(start, length) for start, _, length in pieces]),
                 _marks(chains[1], texts[1], [(place, length) for _, place, length in pieces]),
             ),
+            unread=sum(isinstance(program, str) for program in others),
             complete=all(entry.id in self._programs for entry in entries),
         )
 

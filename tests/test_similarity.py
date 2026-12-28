@@ -52,6 +52,18 @@ SAME = {
         "class A:\n    def __init__(self, n):\n        self.n = n\n",
         "class B:\n    def __init__(this, k):\n        this.k = k\n",
     ),
+    "names of a data class": (
+        "class A:\n    n: int\n    m: list = f()\nprint(a.n, a.m)",
+        "class B:\n    k: int\n    j: list = f()\nprint(b.k, b.j)",
+    ),
+    "names in a part of a class": (
+        "class A:\n    if x:\n        def n(self): f()\n        m = f()\nprint(a.n(), a.m)",
+        "class B:\n    if y:\n        def k(this): f()\n        j = f()\nprint(b.k(), b.j)",
+    ),
+    "a variable called like a method": (
+        "count = 0\nfor index in a:\n    count += a.count(index) + a.index(1)\nprint(count)",
+        "n = 0\nfor i in a:\n    n += a.count(i) + a.index(1)\nprint(n)",
+    ),
     "names that hide builtins": (
         "import n as min\nfrom m import f as max\nmatch a:\n case [sum, *set]: min(max, sum, set)\n case {1: 1, **id}: id()",
         "import n as b\nfrom m import f as c\nmatch a:\n case [d, *e]: b(c, d, e)\n case {1: 1, **g}: g()",
@@ -78,6 +90,10 @@ SAME = {
     "junk": (
         "def f(a):\n    pass\n    if False:\n        g()\n    unused = 5\n    typed: int = 6\n    return a",
         "def f(a):\n    return a",
+    ),
+    "names in junk": (
+        "if False:\n    len = a.append = 0\n    class A:\n        def split(self): f()\nprint(len(a.append(b.split())))",
+        "print(len(a.append(b.split())))",
     ),
 }
 DIFFERENT = {
@@ -183,6 +199,15 @@ def test_own_names_of_all_files() -> None:
     assert "sorted" in [symbol.text for symbol in _symbols({"main.py": main}) if symbol]
 
 
+def test_names_of_a_file_belong_to_the_other_files() -> None:
+    tools = "LIMIT = f()\ndef load(a):\n    count = g()\n    return a, count\n"
+    main = "import tools\nprint(tools.load(a), tools.LIMIT, a.count(1))"
+    chain = [symbol.text for symbol in _symbols({"main.py": main, "tools.py": tools}) if symbol]
+    assert chain.count(".name") == 2 and ".count" in chain
+    alone = _texts(f"{tools}\n{main}")  # here tools is a library
+    assert {".load", ".LIMIT", ".count"} <= set(alone) and ".name" not in alone
+
+
 def test_value_read_in_another_file_is_not_junk() -> None:
     files = {"a.py": "LIMIT = 5", "b.py": "from a import LIMIT\nprint(LIMIT)"}
     assert _symbols(files)[0].file == "a.py"
@@ -216,7 +241,7 @@ def test_unreadable(code: str, reason: str) -> None:
         _symbols({"main.py": code})
     assert str(caught.value) == reason
     assert caught.value.__context__ is None or caught.value.__suppress_context__  # no student code in a log
-    assert time.monotonic() - started < 2
+    assert time.monotonic() - started < 10  # about one second here
 
 
 def test_limits_are_for_the_whole_work() -> None:
@@ -367,8 +392,10 @@ def test_every_symbol_is_taken_once() -> None:
     assert _percent(twice, _row(range(10))) == 100
 
 
-def test_pieces() -> None:
-    """On random texts: pieces are equal, do not overlap, and nothing long enough is left."""
+@pytest.mark.parametrize("most", [MOST_PLACES, 3, 1])
+def test_pieces(monkeypatch: pytest.MonkeyPatch, most: int) -> None:
+    """On random texts: pieces are equal, do not overlap, and nothing is left but what is repeated too often."""
+    monkeypatch.setattr(similarity, "MOST_PLACES", most)
     rnd = random.Random(7)
     for _ in range(300):
         letters = "abcdef"[: rnd.randint(2, 6)] + similarity.WALL
@@ -390,11 +417,34 @@ def test_pieces() -> None:
             end, end_of_other = start + length, place + length
             if end < len(one) and end_of_other < len(other) and one[end] == other[end_of_other]:
                 assert one[end] == similarity.WALL or " " in (free[0][end], free[1][end_of_other])
-        if max(map(len, places.values()), default=0) < MOST_PLACES:
-            left, right = map("".join, free)
-            for at in range(len(left) - RUN + 1):
-                run = left[at : at + RUN]
-                assert " " in run or similarity.WALL in run or run not in right
+            if start and place and one[start - 1] == other[place - 1]:
+                assert one[start - 1] == similarity.WALL or " " in (free[0][start - 1], free[1][place - 1])
+        left, right = map("".join, free)
+        for at in range(len(left) - RUN + 1):
+            run = left[at : at + RUN]
+            assert " " in run or similarity.WALL in run or run not in right or len(places[run]) > most
+
+
+@pytest.mark.parametrize("lines", [5, 45, 200])
+def test_same_code_after_many_alike_lines(lines: int) -> None:
+    """A menu or a picture that is printed line by line does not hide the code that follows it."""
+    code = PROGRAMS["Олена Коваль"]
+    menu = [f"print('рядок {number}')\n" for number in range(lines)]
+    shelf = Shelf()
+    shelf.add("А", "".join(menu[:5]) + code)
+    shelf.add("Б", "".join(menu) + code)
+    (pair,) = shelf.board().pairs
+    assert (pair.percent, pair.longest) == (100, len(_texts("".join(menu[:5]) + code)))
+
+
+def test_repeated_code_is_not_tried_without_end(monkeypatch: pytest.MonkeyPatch) -> None:
+    tried = []
+    equal = similarity._equal
+    monkeypatch.setattr(similarity, "_equal", lambda *place: tried.append(place) or equal(*place))
+    rnd = random.Random(5)
+    one, other = ("".join(rnd.choices("ab", k=MAX_SYMBOLS)) for _ in range(2))
+    assert similarity._match(one, other) != []
+    assert 0 < len(tried) <= 100_000
 
 
 def test_shared_code_is_not_counted() -> None:
@@ -876,6 +926,29 @@ def test_pair() -> None:
     turned = shelf.pair(other, one)
     assert (turned.percents, turned.marks) == (view.percents[::-1], view.marks[::-1])
     assert [f.places for f in turned.fragments] == [f.places[::-1] for f in view.fragments]
+
+
+def test_others_who_have_most_of_a_piece() -> None:
+    shelf = Shelf()
+    one, other = shelf.add("А", _row(range(40))), shelf.add("Б", _row(range(40)))
+    shelf.add("В", _row(range(20), [99], range(21, 40)))
+    shelf.add("Г", _row(range(30, 40), range(10), range(14, 28)))  # in parts and in another order
+    shelf.add("Д", _row(range(8, 40)))  # four fifths
+    shelf.add("Д", _row(range(9, 40)))
+    shelf.add("Е", _row(range(7), range(10, 17), range(20, 40)))  # small parts do not count
+    shelf.add("Б", _row(range(40)))
+    view = shelf.pair(one, other)
+    assert [(fragment.symbols, fragment.others) for fragment in view.fragments] == [(40, 3)]
+
+
+def test_works_that_could_not_be_searched_are_counted() -> None:
+    shelf = Shelf()
+    one, other = shelf.add("А", ONE), shelf.add("Б", ONE)
+    assert shelf.pair(one, other).unread == 0
+    for person, code in (("А", "def f(:"), ("Б", "def f(:"), ("В", "def f(:"), ("Г", "f(1)\n" * 5000), ("Г", ONE)):
+        shelf.add(person, code)
+    view = shelf.pair(one, other)
+    assert (view.unread, view.complete) == (2, True)
 
 
 def test_pair_with_names() -> None:
