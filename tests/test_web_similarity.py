@@ -90,6 +90,7 @@ def test_similarity_page(group: Group) -> None:
     assert not any("варто глянути" in row for row in rows[1:])
     text = plain(page)
     assert "7 робіт 7 студентів" in text and "Відсоток не доводить списування, рішення за вами" in text
+    assert "наскільки схожий на інших студентів той із двох, хто схожий на них менше" in text
     assert "плагіат" not in text.lower()
     assert "Група з" not in text and "замало коду" not in text and "Не порівняно" not in text
 

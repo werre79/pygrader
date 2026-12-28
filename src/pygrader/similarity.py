@@ -33,7 +33,7 @@ MOST_KEPT = 500_000  # symbols of programs whose places are remembered while pai
 
 # A pair is marked when all of this is true; the numbers were chosen on programs of real students.
 FLOOR = 70  # percent
-GAP = 30  # points above the usual similarity of the two to the others
+GAP = 30  # points above the usual similarity of one of the two to the others
 LEAST_SIZE = 100  # symbols in each of the two works
 LEAST_PEOPLE = 5  # with works of this size
 
@@ -445,7 +445,7 @@ class Entry:
 
 
 class Verdict(NamedTuple):
-    usual: int | None  # how similar the two are to the others; None when there is not enough code to say
+    usual: int | None  # how similar to the others the less similar of the two is; None: not enough code to say
     marked: bool
     crowd: bool  # most of the others are similar to both, so nothing can be said
 
@@ -454,8 +454,9 @@ _NO_VERDICT = Verdict(None, marked=False, crowd=False)
 
 
 class Group:
-    """The rule of the mark: a similarity is unusual against the similarity of the two to everybody else.
+    """The rule of the mark: a similarity is unusual against the similarity of one of the two to everybody else.
 
+    The other one may have a common solution that is like many.
     ``percents`` holds every pair of works of different people.
     """
 
@@ -494,7 +495,7 @@ class Group:
         if crowd:
             companions = 0
         rest = others - companions.bit_count()
-        usual = max(self._usual(work, pair | companions, rest) for work in (a, b))
+        usual = min(self._usual(work, pair | companions, rest) for work in (a, b))
         percent = self._percents[(a, b) if (a, b) in self._percents else (b, a)]
         unusual = percent >= FLOOR and percent - usual >= GAP
         return Verdict(usual, marked=unusual and not crowd and len(self._people) >= LEAST_PEOPLE, crowd=crowd)

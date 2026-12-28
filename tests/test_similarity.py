@@ -538,17 +538,19 @@ def test_mark_rule(percent: int, usual: int, size: int, people: int, marked: boo
     assert group.verdict("0", "1") == group.verdict("1", "0") == expected
 
 
-def test_usual_is_the_larger_side() -> None:
-    group = _group(12, {(0, 1): 90, **{(1, n): 50 for n in range(2, 12)}}, usual=10)
-    assert group.verdict("0", "1") == Verdict(usual=50, marked=True, crowd=False)
+@pytest.mark.parametrize("common", [0, 1])
+def test_one_of_the_two_may_be_like_many(common: int) -> None:
+    """A common solution next to an unusual one: who is less like the others decides."""
+    group = _group(12, {(0, 1): 90, **{(common, n): 65 for n in range(2, 12)}}, usual=10)
+    assert group.verdict("0", "1") == group.verdict("1", "0") == Verdict(usual=10, marked=True, crowd=False)
 
 
 def test_nine_of_ten_do_not_pass_the_usual() -> None:
     """Of eleven others one may be more alike than the line says, of twenty one two."""
     for others, more_alike in ((10, 0), (11, 1), (20, 1), (21, 2)):
-        near = {(0, n): 60 for n in range(2, 2 + more_alike)}
+        near = {(side, n): 60 for side in (0, 1) for n in range(2, 2 + more_alike)}
         assert _group(others + 2, {(0, 1): 90, **near}, usual=20).verdict("0", "1").usual == 20
-        near = {(0, n): 60 for n in range(2, 3 + more_alike)}
+        near = {(side, n): 60 for side in (0, 1) for n in range(2, 3 + more_alike)}
         assert _group(others + 2, {(0, 1): 90, **near}, usual=20).verdict("0", "1").usual == 60
 
 
@@ -597,7 +599,7 @@ def _plain_verdict(entries: list[Entry], sizes: dict, percents: dict, one: Entry
     companions = {q for q in others if likeness[0][q] >= 70 and likeness[1][q] >= 70}
     crowd = 2 * len(companions) > len(others)
     rest = others if crowd else others - companions
-    usual = max(sorted(side[q] for q in rest)[min(len(rest) - 1, int(0.9 * len(rest)))] for side in likeness)
+    usual = min(sorted(side[q] for q in rest)[min(len(rest) - 1, int(0.9 * len(rest)))] for side in likeness)
     percent = percents[one.id, other.id]
     marked = not crowd and len(others) >= 3 and percent >= 70 and percent - usual >= 30
     return Verdict(usual, marked, crowd)
