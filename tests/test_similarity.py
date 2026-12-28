@@ -91,6 +91,14 @@ SAME = {
         "def f(a):\n    pass\n    if False:\n        g()\n    unused = 5\n    typed: int = 6\n    return a",
         "def f(a):\n    return a",
     ),
+    "names in junk of a class": (
+        "class A:\n    if False:\n        append = 0\n    def n(self): f()\na.append(1)",
+        "class B:\n    def k(this): f()\na.append(1)",
+    ),
+    "a class called like a built-in one": (
+        "class filter:\n    def n(self): f()\nprint(filter().n())",
+        "class Sieve:\n    def k(this): f()\nprint(Sieve().k())",
+    ),
     "names in junk": (
         "if False:\n    len = a.append = 0\n    class A:\n        def split(self): f()\nprint(len(a.append(b.split())))",
         "print(len(a.append(b.split())))",

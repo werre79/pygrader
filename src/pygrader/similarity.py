@@ -358,7 +358,7 @@ def _pieces(
     other = other.replace(WALL, _OTHER_WALL)  # two walls are never equal
     back, back_in_other = one[::-1], other[::-1]
     runs = places.keys() & places_in_other.keys()
-    most = min(MOST_PLACES, max(1, MOST_TRIES // len(one))) if runs else 0
+    most = min(MOST_PLACES, MOST_TRIES // len(one)) if runs else 0
     not_tried = {place for run in runs for place in places_in_other[run][most:]}
     whole: set[_Piece] = set()  # the length comes first, with a minus: the heap gives the longest
     for run in runs:

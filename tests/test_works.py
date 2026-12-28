@@ -160,7 +160,7 @@ def test_nothing_is_taken_when_the_disk_is_full(site: SimpleNamespace, monkeypat
             f"/api/v1/tasks/{TASK}/submissions", json={"student_name": NAME, "code_text": CODE}
         )
         assert _start_trial(site)  # it leaves nothing on the disk
-    assert (page.status_code, api.status_code) == (507, 507)
+    assert (page.status_code, api.status_code) == (507, 507) and "retry-after" not in page.headers
     assert "закінчується місце" in page.text and "закінчується місце" in api.json()["detail"]
     assert f'href="/tasks/{TASK}"' in page.text
     assert [work.submission_id for work in site.storage.all_submissions()] == [before]

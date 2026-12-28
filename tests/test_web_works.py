@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import hashlib
 import html
 import re
 import shutil
@@ -428,7 +429,7 @@ def test_button_pressed_twice(site: Site, monkeypatch: pytest.MonkeyPatch) -> No
     for _press in range(2):
         assert "Видалено 1 роботу" in plain(site.press("/admin/delete", 200, **one).text)
     assert "Нічого не видалено" in plain(site.press("/admin/delete", 409, **form).text)  # long ago
-    site.press("/admin/delete", 404, submission=UNKNOWN, seen="")
+    site.press("/admin/delete", 404, submission=UNKNOWN, seen=hashlib.sha256(b"").hexdigest())
 
 
 def test_deletion_is_tried_again(site: Site) -> None:
