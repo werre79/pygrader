@@ -29,6 +29,7 @@ from pygrader_random import (
     Rule,
     _asks,
     _compare,
+    _measured,
     agree,
     ask,
     case_size,
@@ -289,6 +290,8 @@ def test_printed_numbers() -> None:
     assert same("5", "5.0") and same("5.0", "5") and same("x = 3.46", "x=3.47") and same("a, b", "a,b") and same("| 1 |", "|1|\n")
     assert not same("5", "6", 1e12) and not same("3.46", "3.48") and not same("ab", "a b") and not same("a", "A") and not same("-5", "5")
     assert same("1e-05", "0.00001") and same("0.3333333333333333", "0.33333333333333337") and not same("0.33", "0.3333")
+    where_it_read = [6, 90]
+    assert _measured([("ok", ("printed", "n = \nСума: 5", "", where_it_read))]) == [5.0]
 
 
 def test_object_never_agrees() -> None:
@@ -384,6 +387,7 @@ PROMPTS = {
     "print": ASKED,
     "print, on one line": ASKED.replace("print(text)", "print(text, end=' ')"),
     "print, a title": "print('Сума чисел')\nprint('-' * 10)\n" + ASKED,
+    "print, only words of the answer": "print('Сума')\n" + ASKED.replace("'n = '", "'Сума:'").replace("Число {i + 1}:", "{i + 1}:"),
     "print, with the data": ASKED.replace("s = 0", "s = 0\nprint(f'Введіть {n} чисел')").replace("{i + 1}:", "{i + 1} з {n}, зараз {s}:"),
     "print, another way to read": "import sys\n" + ASKED.replace("input()", "sys.stdin.readline()"),
     "print, everything is read at once": "import sys\nprint('Введіть числа')\nprint('Сума:', sum(map(int, sys.stdin.read().split()[1:])))",
@@ -401,7 +405,8 @@ def test_words_that_ask_for_a_line_are_not_compared(typed: Callable[..., Any], t
     assert {title: compare(code)["wrong"] for title, code in PROMPTS.items()} == dict.fromkeys(PROMPTS, 0)
     wrong = {
         "in the loop": ASKED.replace("\nprint('Сума:', s)", "\n    print('Сума:', s)"),
-        "in the loop, no words": "s = 0\nfor _ in range(int(input())):\n    s += int(input())\n    print(s)\nprint('Сума:', s)",
+        "in the loop, no words": "s = 0\nfor _ in range(int(input())):\n    print(s)\n    s += int(input())\nprint('Сума:', s)",
+        "in the loop, two numbers": "s = 0\nfor i in range(int(input())):\n    print(i, s)\n    s += int(input())\nprint('Сума:', s)",
         "says nothing": ASKED.replace("\nprint('Сума:', s)", ""),
         "another word at the end": ASKED + "print('Кінець')",
         "without the last number": ASKED.replace("range(n)", "range(n - 1)"),
@@ -439,8 +444,30 @@ def test_answers_between_two_lines_are_compared(typed: Callable[..., Any], text:
         assert compare("print('Числа')\n" + wrong + end)["wrong"], wrong
 
 
+@pytest.mark.parametrize(("text", "asks"), [
+    ("keyboard(4, 7, 2, 0)", "'парне чи непарне?'"), ("keyboard(4, integers(1, 9), 0)", "'парне чи непарне?'"), ("keyboard(integers(1, 9), integers(1, 9), 0)", "k"),
+])
+def test_two_answers_between_two_lines_may_stand_in_one(typed: Callable[..., Any], text: str, asks: str) -> None:
+    """Whether the words of the answer ask for a line, or only its number, the same in all examples."""
+    answers = "    even, big = 'парне' if n % 2 == 0 else 'непарне', 'велике' if n > 4 else 'мале'\n"
+    compare = typed(text, "import sys\nfor n in map(int, sys.stdin.read().split()[:-1]):\n" + answers + "    print(even)\n    print(big)\n")
+    ask = f"k = 0\ndef ask():\n    global k\n    k += 1\n    print({asks})\n    return input()\nwhile n := int(ask()):\n{answers}"
+    assert compare(ask + "    print(even, big)")["wrong"] == 0 and compare(ask + "    print(big, even)")["wrong"]
+
+
+def test_answer_that_is_the_same_in_all_examples(typed: Callable[..., Any]) -> None:
+    """The program gives it before it reads the next line, and the reference reads everything first."""
+    at_once = "import sys\nfor n in map(int, sys.stdin.read().split()[:-1]):\n    print('парне' if n % 2 == 0 else 'непарне')\n"
+    compare = typed("keyboard(4, integers(1, 9), 0)", at_once)
+    ask = "def ask():\n    print('Число:')\n    return input()\n"
+    assert compare(ask + DIALOGUE.format("", 0).replace("input('')", "ask()"))["wrong"] == 0
+    assert compare(ask + DIALOGUE.format("", 1).replace("input('')", "ask()"))["wrong"] == 9
+
+
 def test_program_has_no_two_ways_to_be_right(typed: Callable[..., Any]) -> None:
     """Whether a line asks for something is decided once for all examples, or a program would hide its guesses so."""
+    compare = typed("keyboard(integers(0, 19))", "print('так' if int(input()) % 2 else 'ні')")
+    assert compare("print('ні')\nif int(input()) % 2: print('так')")["wrong"] == 10
     compare = typed("keyboard(integers(0, 19))", "n = int(input())\nprint(n)\nif n % 2: print(n)")
     guess = "import sys\nn = int(input())\nfor _ in range(n): sys.stdin.read()\nprint(n)\nsys.stdin.read()\nprint(n)"
     assert compare(guess)["wrong"] == 10
@@ -491,6 +518,14 @@ def test_wrong_answers_before_the_program_is_gone(typed: Callable[..., Any]) -> 
     result = compare(dies.format(3))
     assert (result["example"], result["got"], result["expected"], result["broke_on"]) == ("2", "Квадрат: 8", "Квадрат: 4", "10")
     assert 0 < result["wrong"] < 9
+
+
+def test_nothing_was_expected_before_the_program_is_gone(typed: Callable[..., Any]) -> None:
+    compare = typed("keyboard(integers(0, 19))", "n = int(input())\nif n > 9: print('багато')")
+    dies = "from pygrader_proxies import StudentGoneError\nn = int(input())\nif n > 3: raise StudentGoneError('it hangs')\nprint({})"
+    result = compare(dies.format("'мало'"))
+    assert (result["wrong"], result["example"], result["got"], result["expected"]) == (4, "0", "мало", "нічого не надруковано")
+    assert (result := compare(dies.format("")))["wrong"] == 0 and result["broke_on"] == "4"
 
 
 def test_gone_program_is_no_answer() -> None:
@@ -937,6 +972,7 @@ SQUARES = "import math\ndef f(x): return {}math.sqrt(max(0, sum(i * i for i in x
 
 @pytest.mark.parametrize(("text", "one", "other", "wrong"), [
     ("f(lists(floats(150, 200), 1, 15))", DEVIATION.format(""), SQUARES.format(""), DEVIATION.replace("/ len(x))", "/ max(1, len(x) - 1))").format("")),
+    ("f(lists(floats(169, 171), 1, 15))", DEVIATION.format(""), SQUARES.format(""), DEVIATION.format("1.0001 * ")),
     ("f(lists(floats(-9, 9), 1, 15))", DEVIATION.format("m, "), SQUARES.format("sum(x) / len(x), "), DEVIATION.format("m, 0 * ")),
     ("f((integers(1, 9), integers(-9, 9)), (integers(1, 9), integers(-9, 9)))", ANGLE, COSINE, ANGLE.replace("abs(", "0.99999 * abs(")),
     ("f((floats(1, 9), floats(-9, 9)), (floats(1, 9), floats(-9, 9)))", ANGLE, COSINE, ANGLE.replace("abs(", "1e-4 + abs(")),
@@ -948,6 +984,60 @@ def test_root_of_what_rounding_leaves(text: str, one: str, other: str, wrong: st
             record = _record(text, reference, seed=f"root {seed}")
             assert len(record.examples) > 80 and _wrong(record, program) == 0, (seed, reference)
             assert _wrong(record, wrong) > 0
+
+
+def test_big_numbers_beside_a_root_do_not_hide_a_mistake() -> None:
+    record = _record("f(lists(floats(0, 9), 1, 4))", DEVIATION.format("1e9 * len(x), "))
+    equal = [xs for xs in _given(record) if len(set(xs)) == 1]
+    assert len(equal) > 5 and _wrong(record, DEVIATION.format("1e9 * len(x), 1e-4 if len(set(x)) == 1 else ")) == len(equal)
+
+
+@pytest.mark.parametrize("answer", ["s, s / m", "s / m, s", "[s / m, s, m]", "{'m': m, 's': s, 'part': s / m}", "s, sum(i - m for i in x)"])
+def test_roots_of_two_sizes(answer: str) -> None:
+    """The deviation of measurements near a thousand and what part of them it is: both are nothing at the same time.
+
+    The sum in the last answer is always nothing.
+    """
+    long, short = (
+        f"import math\ndef f(x):\n    m, n = sum(x) / len(x), len(x)\n    s = math.sqrt({square})\n    return {answer}"
+        for square in ("sum((i - m) ** 2 for i in x) / n", "max(0, sum(i * i for i in x) / n - m * m)")
+    )
+    line = "f(lists(floats(990, 1010), 1, 15))"
+    record = _record(line, long)
+    assert _wrong(record, short) == 0 == _wrong(_record(line, short), long)
+    equal = [xs for xs in _given(record) if len(set(xs)) == 1]
+    assert len(equal) > 5 and _wrong(record, long.replace("return ", "s = s if len(set(x)) > 1 else 0.001\n    return ")) == len(equal)
+
+
+def test_small_number_beside_a_root_is_still_compared() -> None:
+    record = _record("f(lists(floats(1000, 10**6), 0, 20))", "def f(x): return sum(x, 0.0), sum(i > 9e5 for i in x) / max(1, len(x))")
+    assert _given(record)[0] == [] and _wrong(record, "def f(x): return sum(x, 0.0), sum(i > 9e5 for i in x) / len(x) if x else 1.0") == 1
+    record = _record("f(lists(floats(1000, 10**6), 0, 20))", "def f(x): return sum(x, 0.0), float(max(x, default=0) > 999_990)")  # seldom 1.0
+    assert 0 < sum(one.answers[0][1][1][1] for one in record.examples) < 10
+    assert _wrong(record, "def f(x): return sum(x, 0.0), float(max(x, default=10**6) > 999_990)") == 1
+    small = DEVIATION.format("1e-5 * len(x), ")
+    record = _record("f(lists(floats(-9, 9), 1, 15))", small)
+    equal = [xs for xs in _given(record) if len(set(xs)) == 1]
+    assert len(equal) > 5 and _wrong(record, small.replace("1e-5", "(1.2e-5 if len(set(x)) == 1 else 1e-5)")) == len(equal)
+
+
+def test_root_is_much_less_than_other_answers() -> None:
+    """Of numbers near a million the short formula leaves 0.01, but the answer is 0.03 and not nothing."""
+    record = _record("f(lists(floats(10**6, 10**6 + 0.1), 2, 9))", DEVIATION.format(""))
+    assert record.examples and _wrong(record, DEVIATION.format("1.1 * ")) > len(record.examples) / 2
+    record = _record("f(one_of(0, 1, 2, 10**7))", "def f(n): return n * 1e-4")
+    assert _wrong(record, "def f(n): return n * 1e-4 or 1e-9") == 0 and _wrong(record, "def f(n): return n * 1e-4 or 5e-5") == 1
+    record = _record("f(integers(1, 30))", "def f(n): return 1 / 3 ** n")  # from 0.3 to 5e-15
+    assert _wrong(record, "def f(n): return (1.3 if n == 15 else 1) / 3 ** n") == 1
+
+
+def test_close_numbers_among_others() -> None:
+    """The short formula leaves as much of two close numbers as of any others, though a trifle changes their variance less."""
+    long = "def f(x):\n    m = sum(x) / len(x)\n    return sum((i - m) ** 2 for i in x) / len(x)"
+    short = "def f(x): return sum(i * i for i in x) / len(x) - (sum(x) / len(x)) ** 2"
+    record = _record("x = floats(10**6, 2 * 10**6)\nf([x, x + one_of(0.01, 500.0)])", long)
+    assert len(record.examples) > 90 and _wrong(record, short) == 0
+    assert _wrong(record, long.replace("(i - m) ** 2", "abs(i - m)")) == len(record.examples)
 
 
 def test_empty_cells_are_not_huge() -> None:
@@ -1077,11 +1167,11 @@ def test_record_of_many_lists() -> None:
 
 
 def test_record_names_only_known_modules() -> None:
-    record = _record("f(one_of(math.sin))", "def f(function): return 1")
+    record = _record("f(one_of(datetime.time))", "def f(function): return 1")
     data = base64.b64decode(store(record))
-    assert data.count(b'"math"') == 1 and restore(base64.b64encode(data).decode())[0][0].case["steps"][0][1]["_1"] is math.sin
-    with pytest.raises(ProtocolError):
-        restore(base64.b64encode(data.replace(b'"math"', b'"os"  ')).decode())
+    assert data.count(b'"datetime"') == 1 and restore(base64.b64encode(data).decode())[0][0].case["steps"][0][1]["_1"] is datetime.time
+    with pytest.raises(ProtocolError):  # though there is such a function: ``time.time``
+        restore(base64.b64encode(data.replace(b'"datetime"', b'"time"    ')).decode())
 
 
 @pytest.mark.parametrize(("text", "line", "words"), [

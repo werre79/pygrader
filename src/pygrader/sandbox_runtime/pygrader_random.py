@@ -1160,11 +1160,11 @@ def _take_prompts(pieces: list[list[list[str]]]) -> list[str]:
     return asked
 
 
-def _without_prompts(given: Sequence[Answers], *, alike: bool, words: AbstractSet[str] | None = None) -> list[Answers]:
+def _without_prompts(given: Sequence[Answers], *, alike: bool, answer: Callable[[tuple[str, ...]], bool] = lambda _: True) -> list[Answers]:
     """What a program prints without the words with which it asks for a line.
 
-    Before it reads, these are the lines that are the same in all examples (``alike``), and those with a word that is
-    in no answer of the reference (``words``).
+    Before it reads, these are the lines that are the same in all examples (``alike``), and those whose words cannot
+    be a part of an ``answer``.
     """
     pieces = _pieces(given)
     if alike:
@@ -1172,14 +1172,16 @@ def _without_prompts(given: Sequence[Answers], *, alike: bool, words: AbstractSe
     bare: list[Answers] = []
     for [(kind, value)], (*before, last) in zip(given, pieces, strict=True):
         if _mark(value) == "printed":
-            lines = [line for line in itertools.chain(*before) if words is None or words.issuperset(_words([line]))]
+            lines = [line for line in itertools.chain(*before) if answer(_words(line))]
             value = ("printed", "\n".join(lines + last), "нічого, крім запрошень до вводу" if value[1].strip() else "", [])
         bare.append([(kind, value)])
     return bare
 
 
-def _words(texts: Iterable[str]) -> set[str]:
-    return {word for text in texts for word in _PRINTED.findall(text) if not _NUMBER.fullmatch(word)}
+def _words(line: str) -> tuple[str, ...]:
+    """With nothing in place of a number, or of several numbers."""
+    words = ("" if _NUMBER.fullmatch(word) else word for word in _PRINTED.findall(line))
+    return tuple(word for word, _ in itertools.groupby(words))
 
 
 def _texts(given: Sequence[Answers]) -> list[str]:
@@ -1216,8 +1218,9 @@ def _shortened(got: Answers, one: Example, rule: Rule) -> Answers:
 def _as_it_asks(typed: Sequence[Answers], recorded: Sequence[Example], rule: Rule) -> Iterator[tuple[Example, Answers, Answers]]:
     """What is compared when a program reads lines: a statement seldom says how it has to ask for them.
 
-    So the answers may agree without the prompts of the program and those of the reference. But all examples are
-    looked at in the same way: with another one for each of them a program could have two guesses.
+    So the answers may agree without the prompts of the program and those of the reference. A prompt has a word that is
+    in no right answer, or it is like none of their lines. But all examples are looked at in the same way: with another
+    one for each of them a program could have two guesses.
     """
     right = [one.answers for one in recorded[: len(typed)]]
 
@@ -1228,10 +1231,12 @@ def _as_it_asks(typed: Sequence[Answers], recorded: Sequence[Example], rule: Rul
     if typed and wrong(best):
         ways = []
         for answers in (_without_prompts(right, alike=True), right):
-            if any(map(str.strip, _texts(answers))):
-                words = _words(_texts(answers))
-                ways += [(_without_prompts(typed, alike=alike, words=words), answers) for alike in (len(typed) > 1, False)]
-        best = min(*ways, best, key=wrong)
+            if any(map(str.strip, texts := _texts(answers))):
+                lines = {("",), *(_words(line) for text in texts for line in text.splitlines())}  # numbers alone too
+                known = set(itertools.chain(*lines)).issuperset
+                rules = (len(typed) > 1, known), (False, known), (False, lines.__contains__)
+                ways += [(_without_prompts(typed, alike=alike, answer=answer), answers) for alike, answer in rules]
+        best = min([*ways, best], key=wrong)
     return zip(recorded, *best, strict=False)
 
 
@@ -2174,19 +2179,26 @@ class Record:
 
         That is the 8th digit and not the 16th one: the deviation of five equal numbers near 170 is 0.0 or 0.0000019,
         the angle between (1, 1) and (4, 4) is 0.0 or 0.0000012 of a degree. So a millionth of the usual answer is
-        nothing there too, when no other answer is that small.
+        nothing there too, when no other answer is that small. Of several numbers that are nothing together the biggest
+        root counts, but at most a tenth of the biggest number in the place of each, unless that one is only rounding.
         """
         pairs = [[(number, one.change) for number in some] for one, some in zip(self.examples, numbers, strict=True)]
-        roots: list[float] = []
+        places: list[tuple[float, float]] = []
         for place in zip(*pairs, strict=True) if even else [[*itertools.chain(*pairs)]]:
-            usual = _nearly_biggest([number for number, _ in place])
+            usual, biggest = _nearly_biggest([number for number, _ in place]), max((number for number, _ in place), default=0.0)
             root = min(1e-3 * usual, max(1e-6 * usual, 1e-7 * change / TINY))
-            roots.append(min([root, *(number / 10 for number, moved in place if not _is_nothing(number, moved, root))]))
+            root = min([root, *(number / 10 for number, moved in place if not _is_nothing(number, moved, root))])
+            places.append((root, biggest / 10 if biggest > change else math.inf))
         for one, some in zip(self.examples, numbers, strict=True):
-            least = [(root, _is_nothing(number, one.change, root), number) for number, root in zip(some, roots if even else roots * len(some), strict=True)]
-            if any(nothing for _, nothing, _ in least):
-                allowed = min(root if nothing else number / 100 for root, nothing, number in least)
-                one.scale = max(one.scale, 1e3 / self._rule.near * allowed)
+            roots, limits = [], []
+            for number, (root, limit) in zip(some, places if even else places * len(some), strict=True):
+                if _is_nothing(number, one.change, root):
+                    roots.append(root)
+                    limits.append(limit)
+                else:
+                    limits.append(number / 100)
+            if roots:
+                one.scale = max(one.scale, 1e3 / self._rule.near * min(max(roots), *limits))
 
 
 def _is_nothing(number: float, change: float, root: float) -> bool:

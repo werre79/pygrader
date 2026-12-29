@@ -33,6 +33,12 @@ def test_ten_examples_are_shown(tmp_path: Path) -> None:
     assert len(long) <= 2000 and long.startswith("f([") and " ... " in long and long.endswith("])")
 
 
+def test_example_on_the_edge_is_told_in_one_line(tmp_path: Path) -> None:
+    trial = Trial(tmp_path, "xs = one_of([0.1, 0.2], [1.5, 2.5])\nf(xs, xs)", "def f(xs, ys): return xs[0] + ys[1] >= 0.3")
+    [check] = trial.checks
+    assert check["dropped"] == {"edge": 1} and check["edge"] == "xs = [0.1, 0.2]; f(xs, xs)" and check["examples"] == 1
+
+
 def test_the_first_different_answer_of_several_actions(tmp_path: Path) -> None:
     stack = """
 class Stack:
