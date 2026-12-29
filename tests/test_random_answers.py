@@ -762,6 +762,14 @@ def test_condition_that_a_matrix_without_an_inverse_breaks() -> None:
         _record(text.format(f"{broken}, {SEEN}, {USUAL}"), SOLVE.format(no="raise ValueError").replace("return [m", "return [0.1 + m"))
 
 
+def test_condition_that_a_hidden_corner_breaks() -> None:
+    """The refused matrix has no inverse at all. What breaks the condition tells that a corner is enough."""
+    text = "a = one_of({})\nL, U = lu(a)\nall(abs(sum(L[i][k] * U[k][j] for k in range(3)) - a[i][j]) < 1e-6 for i in range(3) for j in range(3))"
+    seen, hidden, usual = "[[1, 1, 1], [1, 1, 2], [1, 1, 3]]", "[[49, 1, 1], [49, 1, 2], [3, 4, 5]]", "[[2, 1, 1], [1, 3, 2], [1, 0, 4]]"
+    record = _record(text.format(f"{seen}, {hidden}, {usual}"), LU)
+    assert record.dropped == {"refused:ValueError": 1, "hidden": 1} and len(record.examples) == 1
+
+
 def test_empty_cells_are_not_huge() -> None:
     record = _record("f(lists(one_of(1.5, float('nan')), 1, 3))", "def f(xs): return xs + [max(xs)]")
     assert record.examples and not record.dropped["infinite"] and not record.dropped["huge"]

@@ -1947,15 +1947,17 @@ class Record:
         refused = [_zeros(case) for case in self._refused]
         refused += [_zeros(one.case) for one in self.examples if _is_without_numbers(one.answers)]
         some = refused and len(refused) < len(self._refused) + len(self.examples) + len(self._broken)
-        needed = next((zero for zero in ("inverse", "corner", "any corner") if some and all(zero in zeros for zeros in refused)), "")
-        if needed:
+        told = [zero for zero in ("inverse", "corner", "any corner") if some and all(zero in zeros for zeros in refused)]
+        for case, error in self._broken:
+            told = [zero for zero in told if zero in _zeros(case)]
+            if not told:
+                raise error
+        if told:
+            needed = told[0]
             good = [one for one in self.examples if _is_without_numbers(one.answers) or needed not in _zeros(one.case) or self._is_firm(one)]
             if len(good) < len(self.examples):
                 self.dropped["hidden"] += len(self.examples) - len(good)
                 self.examples = good
-        for case, error in self._broken:
-            if needed not in _zeros(case):
-                raise error
 
     def _is_firm(self, one: Example) -> bool:
         """Whether the answer does not depend on that zero: it stays the same when all numbers of the rows are a trifle bigger."""
