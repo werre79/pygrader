@@ -1,11 +1,12 @@
 """Runs the judge and the student program as two plain local processes: the same code, no Docker.
 
 The tests in ``tests/in_image`` use it inside the image with the libraries, so it may import only
-the standard library and ``pygrader.sandbox_runtime``.
+the standard library and those modules of PyGrader that need nothing else.
 """
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import shutil
@@ -16,7 +17,13 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
-from pygrader.sandbox_runtime import RUNTIME_DIR, judge_config, student_args
+from pygrader.random_data import names_of, parse
+from pygrader.sandbox_runtime import (
+    RUNTIME_DIR,
+    judge_config,
+    random_config,
+    student_args,
+)
 
 
 def run_local(
@@ -28,11 +35,31 @@ def run_local(
     libraries: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     """The judge's report. Without ``contract`` this is a recording run, only for a reference."""
+    return _run_pair(submission, judge_config(submission, suite, contract, libraries), budget_s, libraries)
+
+
+def run_random(
+    submission: Path,
+    job: dict[str, Any],
+    *,
+    entry_file: str = "solution.py",
+    contract: dict[str, Any] | None = None,
+    budget_s: float = 10.0,
+    hash_seed: int = 0,
+    libraries: tuple[str, ...] = (),
+) -> dict[str, Any]:
+    """The judge's report about the checks with random data."""
+    return _run_pair(submission, random_config(submission, entry_file, job, contract, libraries), budget_s, libraries, hash_seed)
+
+
+def _run_pair(
+    submission: Path, config: dict[str, Any], budget_s: float, libraries: tuple[str, ...], hash_seed: int = 0
+) -> dict[str, Any]:
     run_dir = Path(tempfile.mkdtemp(prefix="pg_"))  # short: a socket path fits in 107 bytes
     files, judge_tmp = run_dir / "files", run_dir / "tmp"
     files.mkdir()
     judge_tmp.mkdir()
-    config = judge_config(submission, suite, contract, libraries) | {
+    config |= {
         "budget_s": budget_s,
         "socket": f"{files}/.judge",
         "files": str(files),
@@ -43,7 +70,7 @@ def run_local(
         [sys.executable, str(RUNTIME_DIR / "pygrader_student.py"), config["socket"], str(submission)]
         + student_args(libraries),
         cwd=files,
-        env=env | {"TMPDIR": str(files)},
+        env=env | {"TMPDIR": str(files), "PYTHONHASHSEED": str(hash_seed)},
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
@@ -150,3 +177,37 @@ def plain_pytest(submission: Path, suite: Path) -> dict[str, str]:
                 verdicts[name] = words[word]
     assert verdicts, run.stdout
     return verdicts
+
+
+class Trial:
+    """The trial run: the examples of the reference, and then its rule, with another order of sets."""
+
+    def __init__(self, root: Path, text: str, reference: str | dict[str, str], *, entry_file: str = "solution.py", libraries: tuple[str, ...] = ()) -> None:
+        self.root, self.entry_file, self.programs, self.libraries = root, entry_file, 0, libraries
+        folder = write_files(root / "reference", reference, entry_file)
+        checks, errors = parse(text, names_of(folder, entry_file), libraries)
+        assert not errors, errors
+        self.checks: list[dict[str, Any]] = [dataclasses.asdict(check) for check in checks]
+        self.made = self._run(folder, "make", seed="task 1", count=100, budget_ms=500)
+        assert self.made["state"] == "ok", self.made
+        for number, check in enumerate(self.checks):
+            check |= self.made["random"][str(number)]
+        self.checks = json.loads(json.dumps(self.checks))  # as it lies in a file
+        self.again = self._run(folder, "check", hash_seed=1) if all("data" in check for check in self.checks) else {}
+
+    def _run(self, folder: Path, mode: str, only: list[int] | None = None, **options: Any) -> dict[str, Any]:
+        job = {"mode": mode, "checks": self.checks, "only": list(range(len(self.checks))) if only is None else only}
+        job |= {name: options.pop(name) for name in ("seed", "count", "budget_ms") if name in options}
+        return run_random(folder, job, entry_file=self.entry_file, libraries=self.libraries, **options)
+
+    def grade(self, program: str | dict[str, str], only: list[int] | None = None, **options: Any) -> dict[str, Any]:
+        self.programs += 1
+        folder = write_files(self.root / f"program{self.programs}", program, self.entry_file)
+        return self._run(folder, "check", only, contract=self.again["contract"], **options)
+
+    def results(self, program: str | dict[str, str], **options: Any) -> list[dict[str, Any]]:
+        report = self.grade(program, **options)
+        found = [report["random"][name] for name in sorted(report["random"], key=int)]
+        for test, result in zip(report["tests"], found, strict=True):
+            assert test["outcome"] == ("failed" if result["wrong"] else "passed"), report
+        return found

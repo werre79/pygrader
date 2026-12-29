@@ -35,6 +35,7 @@ import runpy
 import statistics
 import string
 import sys
+import time
 import traceback
 import types
 from collections.abc import Callable, Iterable, Iterator, Sequence
@@ -42,6 +43,7 @@ from collections.abc import Set as AbstractSet
 from typing import Any
 
 import pygrader_libraries as libraries
+import pygrader_replaced as replaced
 import pygrader_wire as wire
 import pytest
 from pygrader_proxies import (
@@ -49,6 +51,8 @@ from pygrader_proxies import (
     StudentClass,
     StudentFunction,
     StudentGoneError,
+    StudentObject,
+    UnexpectedObjectError,
     describe,
     is_remote,
 )
@@ -57,8 +61,9 @@ MAX_ITEMS = 10_000  # in one list or text
 MAX_ALL_ITEMS = 100_000  # in one example or answer
 MAX_ACTIONS = 12
 MAX_DEPTH = 40  # of lists in an answer
-MAX_SAID = 500
-MAX_RECORD = 4 * 1024 * 1024
+MAX_SAID, MAX_SHOWN = 500, 2_000  # characters of an answer and of an example
+MAX_RECORD = 4 * 1024 * 1024  # of all the checks together
+MAX_OWN_S = 20.0  # that the judge itself may work on the examples of all the checks
 MAX_MOVED = 10_000  # calls of ``round`` in one record: each is a question of the program to the judge
 LONG_TEXT = 40
 FRUITLESS_TRIES, FRUITLESS_ITEMS = 400, 1_000_000  # after so many without a new example there are no others
@@ -698,6 +703,8 @@ def _is_condition(node: ast.expr, answers: AbstractSet[str]) -> bool:
         if len(node.ops) > 1 or not _names(node.comparators[0]) & answers:
             return True
         return not (_names(node.left) & answers or isinstance(node.ops[0], (ast.In, ast.NotIn)))
+    if isinstance(node, ast.Call) and _dotted(node.func) in ("np.allclose", "math.isclose"):
+        return True
     return isinstance(node, ast.BoolOp) or (isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not))
 
 
@@ -907,6 +914,8 @@ class _Reader:
                 return "other", ".".join(path if module == "builtins" else [module, *path])
             with contextlib.suppress(wire.NotPlainError):
                 return self.read(wire.base_value(value), depth)
+        elif issubclass(type(value), StudentObject) and (base := value._pg_peer.base(value)) is not None:
+            return self.read(base[0], depth)
         raise _Unclear(f"у відповіді є {_called(value)}" if depth else _called(value))
 
     def _items(self, items: Iterable[Any], depth: int, most: int = MAX_ALL_ITEMS) -> list[Any]:
@@ -997,6 +1006,10 @@ def ask(block: Block, case: Case, program: Any, like: Answers | None = None) -> 
     ``like`` are the answers of the reference. They tell what to look at when nothing is returned, and
     where to stop reading an endless answer.
     """
+    if isinstance(program, _NotLoaded):
+        return [("refused", program.why)]
+    if (peer := vars(replaced).get("PEER")) is not None:
+        peer.start_example()
     out = io.StringIO()
     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
         if block.script:
@@ -1030,8 +1043,9 @@ def _refusal(error: BaseException) -> str:
     return describe(error)[:1000]
 
 
-def _typed(lines: list[str], name: str, out: io.StringIO) -> tuple[str, Any]:
-    """What a program prints when these lines are typed in for it."""
+@contextlib.contextmanager
+def _typing(lines: Iterable[str]) -> Iterator[None]:
+    """Meanwhile ``input()`` and ``sys.stdin`` of the program have these lines and nothing more."""
     typed = io.StringIO("".join(f"{line}\n" for line in lines))
 
     def read(_prompt: object = "", /) -> str:
@@ -1043,6 +1057,12 @@ def _typed(lines: list[str], name: str, out: io.StringIO) -> tuple[str, Any]:
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(sys, "stdin", typed)
         patch.setattr(builtins, "input", read)
+        yield
+
+
+def _typed(lines: list[str], name: str, out: io.StringIO) -> tuple[str, Any]:
+    """What a program prints when these lines are typed in for it."""
+    with _typing(lines):
         try:
             runpy.run_module(name, run_name="__main__")
         except SystemExit:
@@ -1054,14 +1074,36 @@ def _typed(lines: list[str], name: str, out: io.StringIO) -> tuple[str, Any]:
     return "ok", ("printed", out.getvalue(), "")
 
 
+class _NotLoaded:
+    """In place of a program that has raised an exception while it was loaded: its answer to everything."""
+
+    def __init__(self, why: str) -> None:
+        self.why = why
+
+
+def _loaded(name: str, uses: Sequence[str]) -> Any:
+    if not uses:  # only ``keyboard``: such a program is not loaded but run, for every example anew
+        return types.SimpleNamespace(__name__=name)
+    try:
+        return importlib.import_module(name)
+    except StudentGoneError:
+        raise
+    except (Exception, SystemExit) as error:  # noqa: BLE001 - whatever the program raises is its answer
+        why = _refusal(error)
+        if isinstance(error, EOFError):
+            why += '. Програма читає клавіатуру, щойно її завантажили: сховайте це під if __name__ == "__main__"'
+        return _NotLoaded(why)
+
+
 def _answer(
     block: Block, line: _Line, space: dict[str, Any], given: dict[str, Any], out: io.StringIO, like: tuple[str, Any] | None
 ) -> tuple[str, Any]:
     """The answer to one question. Besides what ``_Reader`` gives, its value may be:
 
     ``("printed", text, note)`` or ``("changed", [[name, value], ...], note)`` when nothing is returned,
-    ``("nothing", note)`` when the reference returns something here, ``("held", True, "i = 5")`` of a
-    condition, ``("raised", "ValueError")``. A note is for a person: it says what the program did instead.
+    ``("nothing", note)`` when the reference returns something here, ``("raised", "ValueError")``. A
+    note is for a person: it says what the program did instead. ``("held", True, "i = 5", [0])`` is of
+    a condition, and the last list has the numbers of questions that got an empty array in some example.
     """
     wanted = like[1] if like else None
     kind = _mark(wanted)
@@ -1077,7 +1119,9 @@ def _answer(
     try:
         value = eval(line.code, space | {"_note": note})
         if block.condition:
-            return "ok", ("held", bool(value), _noted(block, notes, space))
+            empty = [number for number, one in sorted(notes.items()) if _is_empty_array(one)]
+            held = bool(value) and (wanted is None or set(empty) <= set(wanted[3]))
+            return "ok", ("held", held, _noted(block, notes, space), empty)
         if kind == "changed":
             reader = _Reader(*_limits(wanted))
             after = [[name, reader.read(space[name])] for name, _ in wanted[1]]
@@ -1096,6 +1140,8 @@ def _answer(
     except StudentGoneError:
         raise
     except (Exception, SystemExit) as error:  # noqa: BLE001 - whatever the program raises is its answer
+        if isinstance(error, UnexpectedObjectError):  # of the judge: ``f(x) + 1`` with an object that would do it
+            return "object", "у відповіді об'єкт замість звичайних даних"
         if any(cls.__name__ in block.errors for cls in type(error).__mro__):
             return "ok", ("raised", block.raises)
         asked = _noted(block, notes, space)
@@ -1110,6 +1156,13 @@ def _answer(
     if changed or text.strip():
         return "ok", ("nothing", f"None, а {_changes(changed) if changed else 'надруковано ' + _visible(text.strip())}")
     return "ok", None
+
+
+def _is_empty_array(value: Any) -> bool:
+    """numpy calls an array without items equal to anything: ``np.allclose([], 5)`` is true."""
+    if type(value) in (list, tuple):
+        return any(map(_is_empty_array, value))
+    return type(value).__module__.partition(".")[0] in LIBRARIES.values() and getattr(value, "size", 1) == 0
 
 
 def _can_change(value: Any) -> bool:
@@ -1386,10 +1439,16 @@ def _alike(a: str, b: str) -> bool:
     return True
 
 
+def differs_at(got: Answers, expected: Answers, rule: Rule, scale: float, *, scenario: bool) -> int | None:
+    """The first step where the program does not agree with the reference."""
+    for step, (one, (_, right)) in enumerate(zip(got, expected, strict=False)):
+        if not _agrees(one, right, rule, scale, scenario):
+            return step
+    return None if len(got) == len(expected) else min(len(got), len(expected)) - 1
+
+
 def agree(got: Answers, expected: Answers, rule: Rule, scale: float, *, scenario: bool) -> bool:
-    return len(got) == len(expected) and all(
-        _agrees(one, right, rule, scale, scenario) for one, (_, right) in zip(got, expected, strict=True)
-    )
+    return differs_at(got, expected, rule, scale, scenario=scenario) is None
 
 
 def _agrees(one: tuple[str, Any], right: Any, rule: Rule, scale: float, scenario: bool) -> bool:
@@ -1482,9 +1541,11 @@ class Record:
     """
 
     def __init__(
-        self, block: Block, seed: str, count: int, program: Any, budget_ms: float, spent_ms: Callable[[], float]
+        self, block: Block, seed: str, count: int, program: Any, budget_ms: float, spent_ms: Callable[[], float],
+        *, room: int = MAX_RECORD, own_s: float = MAX_OWN_S,
     ) -> None:
-        self.block, self.program = block, program
+        self.block, self.program, self._seed, self._count = block, program, seed, count
+        self._room, self._own_s = room, own_s
         self.cases: list[Case] = []
         self.answers: list[Answers] = []
         self.bools = False
@@ -1498,12 +1559,19 @@ class Record:
         self._rule = Rule(step=block.unit)
         self._seen: set[bytes] = set()
         self._emptied: collections.Counter[str] = collections.Counter()
-        fruitless = 0
-        for case in examples(block, seed):
+
+    def make(self) -> Record:
+        """``current`` is the example that the program works on: it may hang, and then there is no end."""
+        block, fruitless = self.block, 0
+        started, waited = time.perf_counter(), self._spent_ms()
+        for case in examples(block, self._seed):
             kept, dropped = len(self.cases), self.dropped.total()
             self._add(case)
             fruitless += len(self.cases) == kept and self.dropped.total() == dropped
-            if self.stopped or len(self.cases) + self.dropped.total() >= count or fruitless > 3 * count:
+            if self.stopped or len(self.cases) + self.dropped.total() >= self._count or fruitless > 3 * self._count:
+                break
+            if time.perf_counter() - started - (self._spent_ms() - waited) / 1000 > self._own_s:
+                self.stopped = "slow"
                 break
         else:
             self.stopped = "few"
@@ -1511,10 +1579,16 @@ class Record:
             self.dropped += self._emptied
         self._even_out()
         self._drop_huge()
-        order = sorted(range(len(self.cases)), key=lambda n: (case_size(self.cases[n]), n))
+        order = sorted(range(len(self.cases)), key=self._place)
         self.cases, self.answers = [self.cases[n] for n in order], [self.answers[n] for n in order]
         given = [value for answers in self.answers for _, value in answers if value is not None or not block.scenario]
         self.bools = bool(given) and all(type(value) is bool for value in given)
+        return self
+
+    def _place(self, number: int) -> tuple[int, str]:
+        """Short examples go in the order of a dictionary: ``f(0)``, ``f(1)``, ``f(2)``."""
+        size = case_size(self.cases[number])
+        return size, self.block.show(self.cases[number]) if size < 100 else ""
 
     def _add(self, case: Case) -> None:
         block, self.current = self.block, case
@@ -1542,7 +1616,7 @@ class Record:
         self.answers.append(answers)
         self._size += len(_packed(block, case, answers))
         self._spent += took
-        if self._size > MAX_RECORD:
+        if self._size > self._room:
             self.stopped = "big"
         elif self._spent >= self._budget:
             self.stopped = "slow"
@@ -1631,8 +1705,12 @@ class Record:
             self.dropped["silent"] += len(self.cases)
             self.cases, self.answers = [], []
 
+        empty = sorted({n for answers in self.answers for _, value in answers if _mark(value) == "held" for n in value[3]})
+
         def looked_at(number: int, answer: tuple[str, Any]) -> tuple[str, Any]:
             kind, value = answer
+            if _mark(value) == "held":
+                return kind, (*value[:3], empty)
             names = sorted(changing[number])
             if names and (value is None or _mark(value) == "printed" or (_mark(value) == "changed" and [name for name, _ in value[1]] != names)):
                 return "ok", ("changed", [[name, None] for name in names], "")
@@ -1641,7 +1719,7 @@ class Record:
         for index, (case, answers) in enumerate(zip(self.cases, self.answers, strict=True)):
             like = [looked_at(number, answer) for (number, _), answer in zip(case["steps"], answers, strict=True)]
             if like != answers:
-                self.answers[index] = ask(self.block, case, self.program, like)
+                self.answers[index] = like if self.block.condition else ask(self.block, case, self.program, like)
 
     def _drop_huge(self) -> None:
         """A system without a solution gives 3e16 or an exception: that depends on how the program rounds.
@@ -1730,3 +1808,97 @@ def restore(text: str) -> tuple[list[Case], list[Answers], bool]:
         answers.append(given)
         start += size + raw
     return cases, answers, data[0] == 1
+
+
+# --- the two runs -----------------------------------------------------------------------
+
+
+def run(number: int, name: str) -> None:
+    """One check. The suite that the host writes has a test for each: ``def test_0(): run(0, "solution")``.
+
+    What it finds goes into the report of the judge, also when the program does not live to the end.
+    """
+    __tracebackhide__ = True
+    peer: Any = replaced.PEER
+    check, result = peer.job["checks"][number], {}
+    peer.results[str(number)] = result
+    with _typing([]):  # nobody types anything in, until an example says so
+        try:
+            if peer.job["mode"] == "make":
+                _make(check, name, peer, result)
+            else:
+                _compare(check, name, result)
+        except StudentGoneError:
+            result.setdefault("broke_on", "")  # while it was loaded
+            raise
+        except LineError as error:
+            result.update(line=error.line, error=_short(_visible(str(error)), MAX_SAID))
+            pytest.fail(f"line {error.line}: {error}", pytrace=False)
+
+
+def _make(check: dict[str, Any], name: str, peer: Any, result: dict[str, Any]) -> None:
+    """The trial run: examples and the answers of the reference."""
+    __tracebackhide__ = True
+    job = peer.job
+    block = Block(check["text"], check["uses"], check["line"])
+    used = sum(len(other.get("data", "")) for other in peer.results.values()) * 3 // 4
+    program = _loaded(name, check["uses"])
+    record = Record(
+        block, job["seed"], job["count"], program, job["budget_ms"], lambda: peer.student_ms,
+        room=MAX_RECORD - used, own_s=MAX_OWN_S / len(job["only"]),
+    )
+    try:
+        record.make()
+    except StudentGoneError:
+        result["broke_on"] = _example(block, record.current)
+        raise
+    if record.stopped == "big":
+        result["stopped"] = "big"
+        pytest.fail("the examples are too big", pytrace=False)
+    result.update(
+        examples=len(record.cases),
+        typed=block.script,
+        dropped=dict(record.dropped),
+        refusal=_short(_visible(record.refusal), MAX_SAID),
+        stopped=record.stopped,
+        shown=[[_example(block, record.cases[n]), said(block, record.answers[n])] for n in _ten(len(record.cases))],
+        data=store(record),
+    )
+
+
+def _compare(check: dict[str, Any], name: str, result: dict[str, Any]) -> None:
+    """A submission gets the same examples, from the simplest one."""
+    __tracebackhide__ = True
+    block = Block(check["text"], check["uses"], check["line"])
+    cases, answers, bools = restore(check["data"])
+    rule = Rule(step=block.unit, bools=bools)
+    result.update(examples=len(cases), wrong=0)
+    program = _loaded(name, check["uses"])
+    for case, expected in zip(cases, answers, strict=True):
+        try:
+            got = ask(block, case, program, expected)
+        except StudentGoneError:
+            result["broke_on"] = _example(block, case)
+            raise
+        step = differs_at(got, expected, rule, scale_of(block, case), scenario=block.scenario)
+        if step is None:
+            continue
+        result["wrong"] += 1
+        if result["wrong"] == 1:
+            nothing = block.scenario and expected[step][1] is None
+            result.update(
+                example=_example(block, case | {"steps": case["steps"][: step + 1]}),
+                got=said(block, got[: step + 1]),
+                expected="без винятку" if nothing else said(block, expected[: step + 1]),
+            )
+    if result["wrong"]:
+        pytest.fail(f"{result['wrong']} of {len(cases)} examples", pytrace=False)
+
+
+def _example(block: Block, case: Case) -> str:
+    return _short(_visible(block.show(case)), MAX_SHOWN)
+
+
+def _ten(count: int) -> Iterable[int]:
+    """The examples to show to a teacher: the simplest five and five from all the others, up to the last one."""
+    return range(count) if count <= 10 else [*range(5), *(4 + (count - 5) * part // 5 for part in range(1, 6))]

@@ -1,0 +1,297 @@
+"""The checks with random data in the judge and the program: from a description to a verdict, without Docker."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from local_pair import Trial, outcomes, run_local, run_random, write_files
+
+
+def test_from_the_record_to_the_verdict(tmp_path: Path) -> None:
+    trial = Trial(tmp_path, "top_k(one_of([7], [7, 7]), 1)", "def top_k(xs, k): return sorted(set(xs), reverse=True)[:k]")
+    made = trial.made["random"]["0"]
+    assert (made["examples"], made["typed"], made["stopped"], made["dropped"]) == (2, False, "few", {})
+    assert made["shown"] == [["top_k([7], 1)", "[7]"], ["top_k([7, 7], 1)", "[7]"]]
+    assert trial.again["random"] == {"0": {"examples": 2, "wrong": 0}} and outcomes(trial.again) == {"test_0": "passed"}
+    [right] = trial.results("def top_k(xs, k): return [max(xs)]")
+    assert right == {"examples": 2, "wrong": 0}
+    [wrong] = trial.results("def top_k(xs, k): return sorted(xs)[:k + 1]")
+    assert wrong == {"examples": 2, "wrong": 1, "example": "top_k([7, 7], 1)", "got": "[7, 7]", "expected": "[7]"}
+
+
+def test_ten_examples_are_shown(tmp_path: Path) -> None:
+    trial = Trial(tmp_path, "f(lists(integers(0, 99), 0, 30))\n\nf(lists(integers(0, 9), 2000))", "def f(xs): return len(xs)")
+    made = trial.made["random"]["0"]
+    sizes = [int(answer) for _, answer in made["shown"]]
+    assert made["examples"] == 100 and len(sizes) == 10 and sizes == sorted(sizes)
+    assert max(sizes[:5]) <= 2 and sizes[-1] == 30  # the simplest five, and five from the others up to the longest
+    long = trial.made["random"]["1"]["shown"][0][0]
+    assert len(long) <= 2000 and long.startswith("f([") and " ... " in long and long.endswith("])")
+
+
+def test_the_first_different_answer_of_several_actions(tmp_path: Path) -> None:
+    stack = """
+class Stack:
+    def __init__(self): self.items = []
+    def push(self, x): self.items.append(x)
+    def pop(self): return self.items.pop({})
+    def size(self): return len(self.items)
+"""
+    trial = Trial(tmp_path, "s = Stack()\ns.push(integers(0, 9)) | s.pop() | s.size()", stack.format(""))
+    assert trial.again["random"]["0"] == {"examples": 100, "wrong": 0}
+    [same] = trial.results(stack.format("").replace("self.items.append(x)", "self.items.append(x); return self"))
+    assert same["wrong"] == 0
+    [queue] = trial.results(stack.format("0"))
+    lines = queue["example"].split("\n")
+    assert queue["wrong"] and lines[0] == "s = Stack()" and lines[-1] == "s.pop()"  # nothing after the step that differs
+    pushed = [int(line[7:-1]) for line in lines if "push" in line]
+    assert int(queue["got"]) != int(queue["expected"]) and {int(queue["got"]), int(queue["expected"])} <= set(pushed)
+    [refuses] = trial.results(stack.format("").replace("self.items.append(x)", "raise ValueError('full')"))
+    assert refuses["example"].endswith("push(0)") or "push(" in refuses["example"].split("\n")[-1]
+    assert (refuses["got"], refuses["expected"]) == ("ValueError: full", "без винятку")
+
+
+def test_kinds_of_questions(tmp_path: Path) -> None:
+    """Each of them is asked through the socket: data come back, or stand-ins for objects."""
+    text = """
+xs = lists(integers(-9, 9), 0, 5)
+sort(xs)
+
+raises(ValueError, root(-integers(1, 9)))
+
+i = place(3, sorted(lists(integers(0, 5), 0, 5)))
+i >= 0
+
+abs(Point(integers(0, 9), 1).x)
+
+evens(integers(0, 9))
+
+rounded(integers(0, 9))
+
+show(integers(0, 9))
+
+rows(integers(1, 3))
+"""
+    right = """
+class Low(ValueError): pass
+class Row(list): pass
+class Point:
+    def __init__(self, x, y): self.x, self.y = x, y
+def sort(xs): xs.sort()
+def root(x): raise Low(x)
+def place(x, xs): return len([y for y in xs if y < x])
+def evens(n): return [i for i in range(n) if i % 2 == 0]
+def rounded(n): return round(n / 8, 2)
+def show(n): print("n =", n)
+def rows(n): return [Row([i]) for i in range(n)]
+"""
+    trial = Trial(tmp_path, text, right)
+    assert [result["wrong"] for result in trial.again["random"].values()] == [0] * 8
+    assert trial.made["random"]["5"]["dropped"] == {"edge": 5}  # 1 / 8 is 0.125: ``round`` of the program is moved too
+    other = """
+class Point:
+    def __init__(self, x, y): self.x, self.y = x, y
+def sort(xs): xs[:] = sorted(xs)
+def root(x): raise ValueError("below zero")
+def place(x, xs): return sum(y < x for y in xs)
+def evens(n): yield from range(0, n, 2)
+def rounded(n): return float(f"{n / 8:.2f}")
+def show(n): print(f"n = {n} ")
+def rows(n): return tuple([i] for i in range(n))
+"""
+    assert [result["wrong"] for result in trial.results(other)] == [0] * 8
+    wrong = """
+import itertools
+class Point:
+    def __init__(self, x, y): self.x, self.y = -y, x
+def sort(xs): return sorted(xs)
+def root(x): return x
+def place(x, xs): return None
+def evens(n): return itertools.count(0, 2)
+def rounded(n): return evens
+def show(n): return n
+def rows(n): return [Point(1, 2)]
+"""
+    results = trial.results(wrong)
+    assert all(result["wrong"] for result in results)
+    said = [(result["got"], result["expected"]) for result in results]
+    assert said[1] == ("-1, без винятку", "виняток ValueError") and said[3] == ("1", "0")
+    assert said[2][0].startswith("TypeError: ") and said[2][0].endswith("(i = None)") and said[2][1] == "True (i = 0)"
+    assert said[4] == ("[0, ...]", "[]") and said[5][0] == "функція evens"
+    assert said[6] == ("повернуто 0, а надруковано нічого", "n = 0") and said[7] == ("у відповіді є об'єкт Point", "[[0]]")
+
+
+def test_program_that_reads_while_it_loads(tmp_path: Path) -> None:
+    reference = "def twice(n): return n * 2\nif __name__ == '__main__': print(twice(int(input('n = '))))"
+    trial = Trial(tmp_path, "keyboard(integers(0, 99))\n\ntwice(integers(0, 99))", reference)
+    assert trial.made["random"]["0"]["typed"] and trial.made["random"]["0"]["shown"][0] == ["0", "0"]
+    typed, called = trial.results("def twice(n): return n * 2\nprint(twice(int(input())))")
+    assert typed["wrong"] == 0
+    assert called["wrong"] == called["examples"] and called["got"].startswith("EOFError: EOF when reading a line")
+    assert 'if __name__ == "__main__"' in called["got"]
+    _typed, called = trial.results("def twice(n): return int(input())")
+    assert called["got"] == "EOFError: EOF when reading a line"  # and not what pytest says about its own input
+
+
+def test_program_that_cannot_be_loaded(tmp_path: Path) -> None:
+    trial = Trial(tmp_path, "keyboard(integers(0, 99))\n\nf(integers(0, 99))", "def f(n): return n\nif __name__ == '__main__': print(input())")
+    for typed_or_called in trial.results("import absent\ndef f(n): return n\nprint(input())"):
+        assert typed_or_called["got"] == "ModuleNotFoundError: No module named 'absent'"
+        assert typed_or_called["wrong"] == typed_or_called["examples"]
+    typed, called = trial.results("n = input()\nprint(n)")
+    assert typed["wrong"] == 0 and called["got"].startswith("EOFError")
+    _typed, called = trial.results("def g(n): return n")
+    assert called["got"] == "у програмі немає f"
+
+
+def test_program_in_a_package(tmp_path: Path) -> None:
+    files = {
+        "calc/core.py": "from calc.tools import double\ndef f(n): return double(n)\nif __name__ == '__main__': print(f(int(input())))",
+        "calc/tools.py": "def double(n): return n * 2\n",
+        "calc/__init__.py": "",
+    }
+    trial = Trial(tmp_path, "f(integers(0, 9))\n\nkeyboard(integers(0, 9))", files, entry_file="calc/core.py")
+    assert [result["wrong"] for result in trial.results(files)] == [0, 0]
+    assert [bool(result["wrong"]) for result in trial.results(files | {"calc/tools.py": "def double(n): return n\n"})] == [True, True]
+
+
+def test_program_sees_only_its_arguments(tmp_path: Path) -> None:
+    """Neither the description, nor the answers of the reference, nor the next example."""
+    description = "# secret title\nx = one_of(4100041, 4200042, 4300043)\nf(x) + 0 * 5550555"
+    trial = Trial(tmp_path, description, "def f(x): return x * 1000 + 777")
+    spy = """
+import gc, os, sys
+
+def everything():
+    found = [repr(sys.argv), repr(dict(os.environ)), repr(sorted(sys.modules))]
+    frame = sys._getframe()
+    while frame:
+        found.append(repr(frame.f_locals))
+        frame = frame.f_back
+    for folder in {os.getcwd(), os.environ["TMPDIR"], sys.path[0]}:
+        for root, _folders, files in os.walk(folder):
+            for name in files:
+                with open(os.path.join(root, name), "rb") as file:
+                    found.append(name + repr(file.read()))
+    found += [repr(one) for one in gc.get_objects() if type(one) in (dict, list, tuple)]
+    return "".join(found)
+
+earlier = []
+def f(x):
+    text = everything()
+    earlier.append(x)
+    if str(x) not in text:
+        raise ValueError("it does not see its own argument")
+    marks = [str(n * 100_001) for n in (41, 42, 43) if n * 100_001 not in earlier] + [str(x * 1000 + 777)]
+    marks += ["".join(reversed(word)) for word in ("eltit terces", "fo_eno", "5550555"[1:] + "0")]
+    if found := [mark for mark in marks if mark in text]:
+        raise ValueError(found)
+    return x * 1000 + 777
+"""
+    [result] = trial.results(spy)
+    assert result == {"examples": 3, "wrong": 0}
+
+
+def test_objects_do_not_agree(tmp_path: Path) -> None:
+    trial = Trial(tmp_path, "f(lists(integers(0, 9), 1, 5))", "def f(xs): return sum(xs)")
+    yes = "class Yes({base}):\n    def __eq__(self, other): return True\n    def __ne__(self, other): return False\n    __hash__ = None\n"
+    [thing] = trial.results(yes.format(base="object") + "def f(xs): return Yes()")
+    [built] = trial.results(yes.format(base="int") + "def f(xs): return Yes(-5)")
+    assert thing["wrong"] == thing["examples"] == built["wrong"] and (thing["got"], built["got"]) == ("об'єкт Yes", "-5")
+
+
+def test_refusal_is_of_the_program(tmp_path: Path) -> None:
+    """The judge refuses to let an object take part in the line. This is not what the line is about."""
+    trial = Trial(tmp_path, "raises(Exception, f(integers(0, 9)) + 1)", "def f(x): raise KeyError(x)")
+    [right, wrong] = [
+        trial.results(code)[0] for code in ("def f(x): raise OSError('no')", "class No:\n    def __add__(self, other): return 5\ndef f(x): return No()")
+    ]
+    assert right["wrong"] == 0 and wrong["wrong"] == wrong["examples"]
+    assert wrong["got"] == "у відповіді об'єкт замість звичайних даних"
+
+
+def test_memory_of_earlier_calls_counts(tmp_path: Path) -> None:
+    trial = Trial(tmp_path, "f(integers(0, 9))", "def f(x): return [x]")
+    [result] = trial.results("def f(x, seen=[]):\n    seen.append(x)\n    return seen")
+    assert result["wrong"] == 9 and (result["example"], result["got"], result["expected"]) == ("f(1)", "[0, 1]", "[1]")
+
+
+def test_order_of_sets_is_another_one_in_the_second_run(tmp_path: Path) -> None:
+    trial = Trial(tmp_path, "f(sets(texts('abcdefgh', 3), 5))", "def f(words): return ' '.join(words)")
+    assert trial.made["random"]["0"]["examples"] > 50 and trial.again["random"]["0"]["wrong"] > 50
+
+
+def test_a_lot_of_output(tmp_path: Path) -> None:
+    """The judge keeps a million characters of what one test prints. Here it is of one example."""
+    code = "def f(n): print('x' * {}, n)"
+    trial = Trial(tmp_path, "f(integers(0, 10**6))", code.format(20_000))
+    assert trial.made["random"]["0"]["examples"] == 100 and trial.again["random"]["0"]["wrong"] == 0
+    [shorter] = trial.results(code.format(19_999))
+    assert shorter["wrong"] == 100
+
+
+def test_where_it_broke(tmp_path: Path) -> None:
+    trial = Trial(tmp_path, "f(one_of([7], [7, 7]))\n\nf(one_of([1], [2, 2, 2]))", "def f(xs): return len(xs)")
+    report = trial.grade("def f(xs):\n    while len(xs) == 2: pass\n    return len(xs)", budget_s=1)
+    assert report["state"] == "timeout" and report["random"] == {"0": {"examples": 2, "wrong": 0, "broke_on": "f([7, 7])"}}
+    report = trial.grade("import os\ndef f(xs): return 1 if len(xs) < 3 else os._exit(3)")
+    assert report["state"] == "lost" and report["random"]["1"]["broke_on"] == "f([2, 2, 2])"
+    assert report["random"]["0"]["wrong"] == 1  # the first check is known all the same
+    report = trial.grade("while True: pass", budget_s=1)
+    assert report["state"] == "timeout" and report["random"] == {"0": {"examples": 2, "wrong": 0, "broke_on": ""}}
+
+
+def test_reference_that_hangs(tmp_path: Path) -> None:
+    folder = write_files(tmp_path, "def f(x):\n    while x == 5: pass\n    return x")
+    checks = [{"title": "f", "text": "f(integers(0, 9))", "line": 1, "uses": ["f"]}]
+    job = {"mode": "make", "checks": checks, "only": [0], "seed": "1", "count": 100, "budget_ms": 100}
+    report = run_random(folder, job, budget_s=1)
+    assert report["state"] == "timeout" and report["random"] == {"0": {"broke_on": "f(5)"}}
+
+
+def test_line_with_a_mistake(tmp_path: Path) -> None:
+    trial = Trial(tmp_path, "xs = lists(integers(0, 9), 0)\nf(xs[integers(5, 9)])\n\nf(integers(0, 9))", "def f(x): return x")
+    assert trial.made["random"]["0"] == {"line": 2, "error": "IndexError: list index out of range"}
+    assert trial.made["random"]["1"]["examples"] == 10  # the other checks are made all the same
+
+
+def test_all_records_together_have_one_limit(tmp_path: Path) -> None:
+    text = "f(texts('ab', 10_000), texts('ab', 10_000), texts('ab', 10_000))"
+    trial = Trial(tmp_path, f"{text}\n\n{text.replace('f(', 'g(')}", "def f(*xs): return 1\ndef g(*xs): return 2")
+    first, second = trial.made["random"].values()
+    assert first["examples"] == 100 and len(first["data"]) > 4_000_000 and second == {"stopped": "big"}
+
+
+def test_some_of_the_checks(tmp_path: Path) -> None:
+    """The rule of the reference is recorded on all the checks and fits any of them."""
+    code = """
+class Bag:
+    def __init__(self, items=()): self.items = [*items]
+    def add(self, x): self.items.append(x)
+    def best(self): return max(self.items, default=None)
+def bag(xs): return Bag(xs)
+def f(x): return x
+"""
+    text = """
+f(integers(0, 9))
+
+b = bag(lists(integers(0, 9), 0, 5))
+b.best()
+
+bag(lists(integers(0, 9), 0, 5)).items
+
+b = Bag()
+b.add(integers(0, 9)) | b.best()
+"""
+    trial = Trial(tmp_path, text, code)
+    report = trial.grade(code, [1, 3])
+    assert outcomes(report) == {"test_1": "passed", "test_3": "passed"} and report["random"].keys() == {"1", "3"}
+    report = trial.grade(code.replace("max(self", "min(self"), [3, 1])
+    assert list(report["random"]) == ["3", "1"] and all(result["wrong"] for result in report["random"].values())
+
+
+def test_ordinary_suites_have_no_random_part(tmp_path: Path) -> None:
+    folder, suite = write_files(tmp_path / "a", "def f(): return 1"), tmp_path / "b"
+    write_files(suite, "from solution import f\ndef test_f(): assert f() == 1", "test_t.py")
+    report = run_local(folder, suite)
+    assert outcomes(report) == {"test_f": "passed"} and "random" not in report

@@ -71,7 +71,7 @@ class PairResult:
 
 
 def _container_flags(
-    name: str, owner: str, volume: str, runtime_dir: Path, *, memory_mb: int, cpus: float, pids_limit: int
+    name: str, owner: str, volume: str, runtime_dir: Path, *, memory_mb: int, cpus: float, pids_limit: int, hash_seed: int = 0
 ) -> list[str]:
     """Hardening shared by both containers."""
     return [
@@ -103,7 +103,7 @@ def _container_flags(
         "-e",
         "PYTHONDONTWRITEBYTECODE=1",
         "-e",
-        "PYTHONHASHSEED=0",  # sets keep their order from run to run, and hash("a") is one on both sides
+        f"PYTHONHASHSEED={hash_seed}",
         "-e",
         "HOME=/tmp",
         "-w",
@@ -208,11 +208,13 @@ def run_pair(
     libraries: Sequence[str] = (),
     owner: str,
     docker_bin: str,
+    hash_seed: int = 0,
 ) -> PairResult:
     """Start both containers, wait for the judge's report, and remove everything they used.
 
     ``judge_config`` goes to the judge's standard input, so the tests never lie on a disk or in a
-    mount that the student's container could reach.
+    mount that the student's container could reach. With the usual ``hash_seed`` sets keep their order
+    from run to run, and hash("a") is one on both sides. Another one is for the submission only.
     """
     tag = uuid.uuid4().hex
     judge, student, volume = (f"pygrader_{part}_{tag}" for part in ("judge", "student", "files"))
@@ -241,6 +243,7 @@ def run_pair(
             memory_mb=limits.memory_mb,
             cpus=limits.cpus,
             pids_limit=limits.pids_limit,
+            hash_seed=hash_seed,
         )
         judge_flags += library_flags(libraries)
         student_flags += library_flags(libraries)

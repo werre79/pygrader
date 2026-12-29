@@ -85,6 +85,14 @@ def test_both_containers_are_hardened_and_share_only_one_volume(
     assert judge_mounts["/opt/pygrader"][1] == "ro"
 
 
+def test_hash_seed_is_for_the_program_only(staged_submission: Path, fake_docker: FakeDocker) -> None:
+    """Another order of sets shows a reference that depends on it. The data has to stay the same."""
+    run_pair(staged_submission, {}, LIMITS, "img", owner="cli", docker_bin="docker", hash_seed=1)
+    judge, student = fake_docker.called("run")
+    assert "PYTHONHASHSEED=0" in judge and "PYTHONHASHSEED=1" not in judge
+    assert "PYTHONHASHSEED=1" in student and "PYTHONHASHSEED=0" not in student
+
+
 def test_library_flags() -> None:
     assert library_flags(()) == []
     flags = library_flags(("numpy", "matplotlib"))

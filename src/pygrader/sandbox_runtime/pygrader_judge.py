@@ -148,6 +148,8 @@ class StudentPeer(Places):
         self._printed: collections.Counter[str] = collections.Counter()
         self._output_error: BaseException | None = None
         self._new_test = False
+        self.job: dict[str, Any] = {}  # the checks with random data, see ``pygrader_random.run``
+        self.results: dict[str, dict[str, Any]] = {}
         self._unsent = False  # the submission has something that cannot be written as data
         # The submission gets the same folder, arguments and limit for recursion when a test changes them.
         self._cwd, self._argv = os.getcwd(), list(sys.argv)
@@ -174,6 +176,10 @@ class StudentPeer(Places):
             self._answers.start(name)
         self._came.clear()
         self._learned.clear()
+        self._printed.clear()
+
+    def start_example(self) -> None:
+        """One test of random data asks about a hundred examples: each may print as much as a test."""
         self._printed.clear()
 
     # -- values --
@@ -1048,6 +1054,8 @@ def main() -> None:
         tests_dir=tests_dir,
         files=config["files"],
     )
+    if job := config.get("random"):
+        PEER.job, PEER._answers = job, None  # nothing is left to the comparisons of numpy there
     sys.meta_path.insert(-1, StudentFinder(PEER))  # before the one that refuses
     if libraries.is_library("matplotlib"):
         sys.meta_path.insert(0, PlotFinder(PEER))
@@ -1070,7 +1078,7 @@ def main() -> None:
     finished = (pytest.ExitCode.OK, pytest.ExitCode.TESTS_FAILED, pytest.ExitCode.NO_TESTS_COLLECTED)
     if PEER.state == "ok" and exit_code not in finished:
         PEER.state, PEER.detail = "broken", "the test run was broken off before its end"
-    _write_report(config["report"], plugin.report())
+    _write_report(config["report"], plugin.report() | ({"random": PEER.results} if PEER.job else {}))
 
 
 def _write_report(path: str, report: dict[str, Any]) -> None:

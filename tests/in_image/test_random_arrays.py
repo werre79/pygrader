@@ -137,7 +137,7 @@ def _equal(right: object, got: object, line: str = "f(x)") -> bool:
 
 
 def _record(text: str, function: Callable[..., Any]) -> Record:
-    return Record(Block(text, ["f"], 1), "seed", 100, types.SimpleNamespace(f=function), 1000, lambda: 0.0)
+    return Record(Block(text, ["f"], 1), "seed", 100, types.SimpleNamespace(f=function), 1000, lambda: 0.0).make()
 
 
 def test_answers_with_arrays() -> None:

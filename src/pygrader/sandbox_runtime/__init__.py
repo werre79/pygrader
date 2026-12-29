@@ -79,6 +79,30 @@ def judge_config(
     }
 
 
+def random_config(
+    submission_dir: Path, entry_file: str, job: dict[str, Any], contract: Contract | None, libraries: Sequence[str] = ()
+) -> dict[str, Any]:
+    """``judge_config`` for the suite that PyGrader writes itself: one test for each check in ``job["only"]``.
+
+    ``job`` has the mode, "make" for examples and answers of the reference or "check" for a submission,
+    and all the checks. It stays in the memory of the judge. Its code is a file of the tests, so what
+    is replaced there is replaced for the submission too.
+    """
+    module = entry_file.removesuffix(".py").replace("/", ".")
+    suite = "import pygrader_random\n" + "".join(
+        f"def test_{number}(): pygrader_random.run({number}, {module!r})\n" for number in job["only"]
+    )
+    files = {"pygrader_random.py": (RUNTIME_DIR / "pygrader_random.py").read_bytes(), "test_random.py": suite.encode()}
+    return {
+        "tests": {name: base64.b64encode(data).decode("ascii") for name, data in files.items()},
+        "contract": contract,
+        "modules": module_names(submission_dir) if contract is None else {},
+        "libraries": list(libraries),
+        "hidden": list(hidden_modules(libraries)),
+        "random": job,
+    }
+
+
 def student_args(libraries: Sequence[str]) -> list[str]:
     """What the submission's process gets after its socket and its folder."""
     return [",".join(libraries), ",".join(hidden_modules(libraries))]

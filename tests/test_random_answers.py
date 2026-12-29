@@ -45,7 +45,7 @@ def _uses(program: types.ModuleType, text: str) -> list[str]:
 
 def _record(text: str, code: str, *, count: int = 100, budget_ms: float = 1000, spent_ms: Any = lambda: 0.0) -> Record:
     program = _program(code)
-    return Record(Block(text, _uses(program, text), 1), "task 1", count, program, budget_ms, spent_ms)
+    return Record(Block(text, _uses(program, text), 1), "task 1", count, program, budget_ms, spent_ms).make()
 
 
 def _said(text: str, reference: str, program: str) -> tuple[str, str, bool]:
@@ -387,7 +387,7 @@ def test_edge_of_typed_numbers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
     monkeypatch.syspath_prepend(tmp_path)
     (tmp_path / "typed_floor.py").write_text("print('Цілих:', float(input()) * 10 // 1)\n")
     program = types.SimpleNamespace(__name__="typed_floor")
-    record = Record(Block("keyboard(one_of(0.3, 0.25, 7))", [], 1), "seed", 100, program, 1000, lambda: 0.0)
+    record = Record(Block("keyboard(one_of(0.3, 0.25, 7))", [], 1), "seed", 100, program, 1000, lambda: 0.0).make()
     assert record.dropped == {"edge": 1} and len(record.cases) == 2
 
 
@@ -401,7 +401,7 @@ def test_many_roundings_do_not_take_all_the_time() -> None:
         calls.append(args)
         return real(*args)
 
-    record = Record(Block("f(integers(1, 9))", ["f"], 1), "seed", 100, program, 1000, lambda: 0.0)
+    record = Record(Block("f(integers(1, 9))", ["f"], 1), "seed", 100, program, 1000, lambda: 0.0).make()
     assert len(record.cases) == 9
     assert record.moved <= 10_000
 
@@ -460,6 +460,20 @@ def test_big_record_stops_early() -> None:
     start = time.perf_counter()
     record = _record("f(lists(texts('ab', 10_000), 9))", "def f(xs): return xs")
     assert record.stopped == "big" and time.perf_counter() - start < 10
+    program = _program("def f(xs): return 1")
+    small = Record(Block("f(texts('ab', 100))", ["f"], 1), "seed", 100, program, 1000, lambda: 0.0, room=5_000).make()
+    assert small.stopped == "big" and len(small.cases) < 50
+
+
+def test_record_does_not_take_all_the_time_of_the_judge() -> None:
+    """The time limit of the task is for the program. The judge spends its own on big data."""
+    program, start = _program("def f(rows): return rows"), time.perf_counter()
+    block = Block("f(lists(lists(integers(0, 9), 2), 3000))", ["f"], 1)
+    record = Record(block, "seed", 100, program, 1000, lambda: 0.0, own_s=0.2).make()
+    assert record.stopped == "slow" and 0 < len(record.cases) < 100 and time.perf_counter() - start < 5
+    waits = _program("import time\ndef f(x): time.sleep(0.01)")
+    record = Record(Block("f(integers(0, 99))", ["f"], 1), "seed", 30, waits, 1e6, lambda: time.perf_counter() * 1000).make()
+    assert record.stopped is None and record.dropped == {"silent": 30}  # the time of the program is not counted here
 
 
 def test_example_in_work_is_known() -> None:
@@ -471,8 +485,8 @@ def test_example_in_work_is_known() -> None:
         return x
 
     block = Block("f(integers(0, 9))", ["f"], 1)
-    record = Record.__new__(Record)
-    record.__init__(block, "seed", 100, types.SimpleNamespace(f=spy), 1000, lambda: 0.0)  # type: ignore[misc]
+    record = Record(block, "seed", 100, types.SimpleNamespace(f=spy), 1000, lambda: 0.0)
+    record.make()
     assert len(seen) >= 20 and all(shown == f"f({x})" for x, shown in seen)
 
 
