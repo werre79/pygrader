@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -181,6 +183,12 @@ def _write(root: Path, files: dict[str, str]) -> Path:
         (root / name).parent.mkdir(parents=True, exist_ok=True)
         (root / name).write_text(text, encoding="utf-8")
     return root
+
+
+def test_read_without_the_packages_of_the_host() -> None:
+    """The tests that run inside the image read descriptions too, and there is only Python and pytest."""
+    code = "import sys; sys.modules |= dict.fromkeys(['pydantic', 'fastapi', 'jinja2']); import pygrader.random_data"
+    subprocess.run([sys.executable, "-c", code], check=True)
 
 
 def test_names_of_an_archive(tmp_path: Path) -> None:

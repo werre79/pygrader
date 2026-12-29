@@ -11,10 +11,10 @@ from typing import Any
 import pytest
 from docker_fakes import FakeDocker
 
-from pygrader import random_data
+from pygrader import random_suite
 from pygrader.container_pair import ContainerState, PairResult
 from pygrader.models import RandomSuiteResult, TaskSpec
-from pygrader.random_data import run_checks
+from pygrader.random_suite import run_checks
 
 EXITED = ContainerState("exited", False, 0)
 RUNNING = ContainerState("running", False, 0)
@@ -75,7 +75,7 @@ class FakePairs:
 @pytest.fixture
 def run(monkeypatch: pytest.MonkeyPatch) -> Any:
     def run(pairs: FakePairs) -> tuple[RandomSuiteResult, str | None]:
-        monkeypatch.setattr(random_data, "run_pair", pairs)
+        monkeypatch.setattr(random_suite, "run_pair", pairs)
         checks = [
             {"title": f"check {n}", "text": "f(1)", "line": n + 1, "uses": ["f"], "examples": 100, "typed": n == 1, "data": f"data {n}"}
             for n in range(len(pairs.ends))
