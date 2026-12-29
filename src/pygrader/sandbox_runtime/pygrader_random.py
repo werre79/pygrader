@@ -548,6 +548,7 @@ class Block:
 
         self._number = 0
         self._libraries = {short: name for short, name in LIBRARIES.items() if any(short in _names(n) for n in (*before, last))}
+        self.stretches = bool(self._libraries)  # numpy calls an empty array equal to anything: ``np.allclose([], 5)``
         self._prepared: list[tuple[str, Any]] = []  # done once for an example; with a name, the value is kept
         self.repeated: list[_Line] = []  # constants and functions: done again before the program is asked
         self.asked: list[_Line] = []  # the lines before the last one that ask the program
@@ -1103,7 +1104,7 @@ def _answer(
     ``("printed", text, note)`` or ``("changed", [[name, value], ...], note)`` when nothing is returned,
     ``("nothing", note)`` when the reference returns something here, ``("raised", "ValueError")``. A
     note is for a person: it says what the program did instead. ``("held", True, "i = 5", [0])`` is of
-    a condition, and the last list has the numbers of questions that got an empty array in some example.
+    a condition. The last list has the numbers of questions to which an empty answer is a usual one.
     """
     wanted = like[1] if like else None
     kind = _mark(wanted)
@@ -1119,9 +1120,11 @@ def _answer(
     try:
         value = eval(line.code, space | {"_note": note})
         if block.condition:
-            empty = [number for number, one in sorted(notes.items()) if _is_empty_array(one)]
-            held = bool(value) and (wanted is None or set(empty) <= set(wanted[3]))
-            return "ok", ("held", held, _noted(block, notes, space), empty)
+            noted = _noted(block, notes, space)
+            empty = [number for number, one in sorted(notes.items()) if block.stretches and _is_empty(one)]
+            if value and wanted and not set(empty) <= set(wanted[3]):
+                return "ok", ("held", False, f"порожня відповідь: {noted}", empty)
+            return "ok", ("held", bool(value), noted, empty)
         if kind == "changed":
             reader = _Reader(*_limits(wanted))
             after = [[name, reader.read(space[name])] for name, _ in wanted[1]]
@@ -1158,10 +1161,10 @@ def _answer(
     return "ok", None
 
 
-def _is_empty_array(value: Any) -> bool:
-    """numpy calls an array without items equal to anything: ``np.allclose([], 5)`` is true."""
+def _is_empty(value: Any) -> bool:
+    """An empty list, array or table, or one that has such an item."""
     if type(value) in (list, tuple):
-        return any(map(_is_empty_array, value))
+        return not value or any(map(_is_empty, value))
     return type(value).__module__.partition(".")[0] in LIBRARIES.values() and getattr(value, "size", 1) == 0
 
 

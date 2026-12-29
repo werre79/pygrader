@@ -94,7 +94,7 @@ def roots(k): return np.roots([1, 0, -k]).astype(complex)
 def part(xs, t): return np.array([])
 """
     assert [result["wrong"] for result in trial.results(others)] == [0, 0, 0]  # the last one is empty in some examples
-    empty = "import numpy as np\ndef root(k): return np.array([])\ndef roots(k): return np.array([])\ndef part(xs, t): return [t + 1]"
+    empty = "import numpy as np\ndef root(k): return np.array([])\ndef roots(k): return []\ndef part(xs, t): return [t + 1]"
     results = trial.results(empty)
     assert [result["wrong"] == result["examples"] for result in results] == [True] * 3
-    assert results[0]["got"] == "False (x = [])" and results[1]["got"].startswith("False (roots(")
+    assert results[0]["got"] == "False (порожня відповідь: x = [])" == results[1]["got"].replace("roots(1.0)", "x")

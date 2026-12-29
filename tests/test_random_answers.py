@@ -456,6 +456,21 @@ def test_slow_reference_gets_fewer() -> None:
     assert record.stopped == "slow" and record.dropped == {"slow": 5} and not record.cases
 
 
+def test_close_numbers_are_a_condition() -> None:
+    """The reference has to fulfil it, and the report says what the program gave."""
+    text = "k = integers(1, 9)\nx = root(k)\nmath.isclose(x * x, k)"
+    assert _said(text, "def root(k): return k ** 0.5", "def root(k): return 0") == ("True (x = 1.0)", "False (x = 0)", False)
+    with pytest.raises(LineError, match="не виконує цієї умови"):
+        _record(text, "def root(k): return k")
+
+
+def test_condition_without_numpy_decides_about_empty_answers() -> None:
+    """``all`` of nothing is true, and the teacher has written so."""
+    text = "xs = lists(integers(1, 9), 1, 5)\nall(x in xs for x in f(xs)) and len(f(xs)) < 2"
+    record = _record(text, "def f(xs): return xs[:1]")
+    assert record.block.condition and _wrong(record, "def f(xs): return []") == 0
+
+
 def test_big_record_stops_early() -> None:
     start = time.perf_counter()
     record = _record("f(lists(texts('ab', 10_000), 9))", "def f(xs): return xs")

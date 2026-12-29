@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 
 from local_pair import Trial, outcomes, run_local, run_random, write_files
+from pygrader_random import restore, store
 
 
 def test_from_the_record_to_the_verdict(tmp_path: Path) -> None:
@@ -20,12 +22,12 @@ def test_from_the_record_to_the_verdict(tmp_path: Path) -> None:
 
 
 def test_ten_examples_are_shown(tmp_path: Path) -> None:
-    trial = Trial(tmp_path, "f(lists(integers(0, 99), 0, 30))\n\nf(lists(integers(0, 9), 2000))", "def f(xs): return len(xs)")
-    made = trial.made["random"]["0"]
-    sizes = [int(answer) for _, answer in made["shown"]]
-    assert made["examples"] == 100 and len(sizes) == 10 and sizes == sorted(sizes)
-    assert max(sizes[:5]) <= 2 and sizes[-1] == 30  # the simplest five, and five from the others up to the longest
-    long = trial.made["random"]["1"]["shown"][0][0]
+    text = "g(integers(0, 99))\n\ng(integers(0, 3))\n\nf(lists(integers(0, 9), 2000))"
+    trial = Trial(tmp_path, text, "def f(xs): return len(xs)\ndef g(n): return n")
+    shown = [[int(answer) for _, answer in made["shown"]] for made in trial.made["random"].values()]
+    assert shown[0] == [0, 1, 2, 3, 4, 23, 42, 61, 80, 99]  # the simplest five and five from all the others
+    assert shown[1] == [0, 1, 2, 3]
+    long = trial.made["random"]["2"]["shown"][0][0]
     assert len(long) <= 2000 and long.startswith("f([") and " ... " in long and long.endswith("])")
 
 
@@ -39,15 +41,20 @@ class Stack:
 """
     trial = Trial(tmp_path, "s = Stack()\ns.push(integers(0, 9)) | s.pop() | s.size()", stack.format(""))
     assert trial.again["random"]["0"] == {"examples": 100, "wrong": 0}
+    # Nothing is shown after the step that differs. The simplest examples end there, so only long ones are left.
+    cases, answers, bools = restore(trial.checks[0]["data"])
+    long = [n for n, case in enumerate(cases) if len(case["steps"]) == 12]
+    check = SimpleNamespace(block=None, cases=[cases[n] for n in long], answers=[answers[n] for n in long], bools=bools)
+    trial.checks[0]["data"] = store(check)
     [same] = trial.results(stack.format("").replace("self.items.append(x)", "self.items.append(x); return self"))
     assert same["wrong"] == 0
     [queue] = trial.results(stack.format("0"))
     lines = queue["example"].split("\n")
-    assert queue["wrong"] and lines[0] == "s = Stack()" and lines[-1] == "s.pop()"  # nothing after the step that differs
+    assert queue["wrong"] and lines[0] == "s = Stack()" and lines[-1] == "s.pop()" and len(lines) < 13
     pushed = [int(line[7:-1]) for line in lines if "push" in line]
     assert int(queue["got"]) != int(queue["expected"]) and {int(queue["got"]), int(queue["expected"])} <= set(pushed)
     [refuses] = trial.results(stack.format("").replace("self.items.append(x)", "raise ValueError('full')"))
-    assert refuses["example"].endswith("push(0)") or "push(" in refuses["example"].split("\n")[-1]
+    assert "push(" in refuses["example"].split("\n")[-1]
     assert (refuses["got"], refuses["expected"]) == ("ValueError: full", "без винятку")
 
 
@@ -71,6 +78,10 @@ rounded(integers(0, 9))
 show(integers(0, 9))
 
 rows(integers(1, 3))
+
+round(third(integers(1, 9)), 2)
+
+even(integers(0, 9))
 """
     right = """
 class Low(ValueError): pass
@@ -84,9 +95,11 @@ def evens(n): return [i for i in range(n) if i % 2 == 0]
 def rounded(n): return round(n / 8, 2)
 def show(n): print("n =", n)
 def rows(n): return [Row([i]) for i in range(n)]
+def third(n): return n / 3
+def even(n): return n % 2 == 0
 """
     trial = Trial(tmp_path, text, right)
-    assert [result["wrong"] for result in trial.again["random"].values()] == [0] * 8
+    assert [result["wrong"] for result in trial.again["random"].values()] == [0] * 10
     assert trial.made["random"]["5"]["dropped"] == {"edge": 5}  # 1 / 8 is 0.125: ``round`` of the program is moved too
     other = """
 class Point:
@@ -98,8 +111,10 @@ def evens(n): yield from range(0, n, 2)
 def rounded(n): return float(f"{n / 8:.2f}")
 def show(n): print(f"n = {n} ")
 def rows(n): return tuple([i] for i in range(n))
+def third(n): return n / 3 + 0.004
+def even(n): return None if n % 2 else [1]
 """
-    assert [result["wrong"] for result in trial.results(other)] == [0] * 8
+    assert [result["wrong"] for result in trial.results(other)] == [0] * 10
     wrong = """
 import itertools
 class Point:
@@ -111,10 +126,13 @@ def evens(n): return itertools.count(0, 2)
 def rounded(n): return evens
 def show(n): return n
 def rows(n): return [Point(1, 2)]
+def third(n): return n / 3 + 0.02
+def even(n): return Point(1, 2)
 """
     results = trial.results(wrong)
     assert all(result["wrong"] for result in results)
     said = [(result["got"], result["expected"]) for result in results]
+    assert said[8] == ("0.35", "0.33") and said[9] == ("об'єкт Point", "False")
     assert said[1] == ("-1, без винятку", "виняток ValueError") and said[3] == ("1", "0")
     assert said[2][0].startswith("TypeError: ") and said[2][0].endswith("(i = None)") and said[2][1] == "True (i = 0)"
     assert said[4] == ("[0, ...]", "[]") and said[5][0] == "функція evens"
@@ -253,6 +271,7 @@ def test_line_with_a_mistake(tmp_path: Path) -> None:
     trial = Trial(tmp_path, "xs = lists(integers(0, 9), 0)\nf(xs[integers(5, 9)])\n\nf(integers(0, 9))", "def f(x): return x")
     assert trial.made["random"]["0"] == {"line": 2, "error": "IndexError: list index out of range"}
     assert trial.made["random"]["1"]["examples"] == 10  # the other checks are made all the same
+    assert outcomes(trial.made) == {"test_0": "failed", "test_1": "passed"}
 
 
 def test_all_records_together_have_one_limit(tmp_path: Path) -> None:
