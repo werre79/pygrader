@@ -1,16 +1,33 @@
 from __future__ import annotations
 
+import html
+import json
 import re
 from collections.abc import Iterator
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
-from test_web import PROJECT_ROOT, _DeferredExecutor, _healthy, _make_settings
+from test_web import (
+    PROJECT_ROOT,
+    RECORD,
+    RIGHT,
+    WRONG,
+    _DeferredExecutor,
+    _healthy,
+    _make_settings,
+    plain,
+    publish_random_task,
+    random_report,
+)
 
+from pygrader.cli import _format_check_report
 from pygrader.libraries import LIBRARIES, read_lock
+from pygrader.models import GradingResult, RandomCheckResult, VisibleSuiteResult
+from pygrader.random_data import WORDS, Names, parse
 from pygrader.storage import SubmissionStorage
 from pygrader.task_store import TaskStore
 from pygrader.web import admin as admin_mod
@@ -278,6 +295,204 @@ def test_mistake_in_random_data(admin: SimpleNamespace) -> None:
     broken = ("solution.py", b"def add(a, b:\n")  # what the reference has inside is not known yet
     resp = admin.client.post("/admin/tasks/new", data=form, files=files(reference=broken))
     assert resp.status_code == 422 and "Еталонний" in resp.text and "«sub»" not in resp.text
+
+
+def described(page: str) -> tuple[str, str]:
+    """The description of random data and its weight in the form, as a browser reads them."""
+    text = re.search(r'<textarea id="random_data"[^>]*>\n?(.*?)</textarea>', page, re.DOTALL)  # it drops one line break
+    weight = re.search(r'<input id="weight_random"[^>]* value="([^"]*)"', page)
+    assert text and weight
+    return html.unescape(text[1]).replace("\r\n", "\n"), weight[1]
+
+
+def test_form_keeps_the_description(admin: SimpleNamespace) -> None:
+    token = login(admin.client)
+    assert described(admin.client.get("/admin/tasks/new").text) == ("", "0")
+    text = "\n# <сума>\nadd(integers(0, 9), 1) < 100"  # without the empty line the others would change their numbers
+    sent = {"random_data": text.replace("\n", "\r\n"), **RANDOM}
+    resp = admin.client.post("/admin/tasks/new", data=task_form(token, **sent), files=files(), follow_redirects=False)
+    assert resp.status_code == 303, resp.text
+    for path in ("/admin/tasks/demo_sum/edit", "/admin/tasks/new?copy_from=demo_sum"):
+        assert described(admin.client.get(path).text) == (text, "20"), path
+
+    sent |= {"title": "", "weight_random": "19.5"}
+    for path in ("/admin/tasks/new", "/admin/tasks/demo_sum/edit"):
+        resp = admin.client.post(path, data=task_form(token, base_version="1", **sent), files=files())
+        assert resp.status_code == 422 and described(resp.text) == (text, "19.5"), path
+
+
+def samples(page: str) -> list[str]:
+    """The descriptions in the help of the form, ready to be copied."""
+    explained = page.split('id="random-help"')[1].split("</details>")[0]
+    assert [word for word in WORDS if f"<code>{word}(" not in explained] == []
+    return [html.unescape(sample) for sample in re.findall(r'<pre class="sample">(.*?)</pre>', explained, re.DOTALL)]
+
+
+def test_form_explains_the_words(admin: SimpleNamespace) -> None:
+    login(admin.client)
+    page = admin.client.get("/admin/tasks/new").text
+    given = samples(page)
+    assert len(given) >= 4 and any("50 * np.eye(n)" in sample for sample in given)  # such systems have one solution
+    reference = Names(frozenset({"top_k", "Stack", "solve", "search", "average", "unique"}), {}, ())
+    for sample in given:
+        checks, errors = parse(sample, reference, ["numpy"])
+        assert errors == [] and checks, sample
+    checks, errors = parse("\n\n".join(given), reference, ["numpy"])
+    assert errors == [] and len(checks) == len(given)
+
+
+# --- the trial run of a task with random data -------------------------------------------
+
+
+def save_trial(admin: SimpleNamespace, task_id: str, trial: GradingResult) -> None:
+    SubmissionStorage(admin.settings.data_dir / "trials.db").save_result(trial)
+    TaskStore.from_settings(admin.settings).write_trial(task_id, 1, trial.submission_id)
+
+
+def tried(admin: SimpleNamespace, *checks: RandomCheckResult, record: Any = RECORD, **changes: Any) -> str:
+    """The page of the version after a trial run with these results."""
+    task = publish_random_task(admin.settings, record)
+    save_trial(admin, "demo_sum", random_report(*checks, **changes))
+    login(admin.client)
+    page = admin.client.get("/admin/tasks/demo_sum/versions/1")
+    assert page.status_code == 200 and task.version == 1
+    return page.text
+
+
+REMINDER = "Чи обіцяє умова завдання такі дані?"
+FIRST = WRONG.model_copy(update={"status": "passed", "wrong": 0, "example": None, "got": None, "expected": None})
+
+
+def test_trial_shows_examples(admin: SimpleNamespace) -> None:
+    record = json.loads(json.dumps(RECORD))
+    record["clock"] = ["рядок 4: date.today()", "helpers.py, рядок 2: time.time()"]
+    record["checks"][0]["dropped"] = {"edge": 3, "refused:ValueError": 9}
+    record["checks"][1]["stopped"] = "slow"
+    page = tried(admin, FIRST, RIGHT, record=record, status="PASSED", score=100.0)
+    text = plain(page)
+    assert "Випадкові дані: 2 / 2" in text and REMINDER in text
+    assert "найбільші числа пройдено 100 прикладів. Ще 12 відкинуто: еталон відмовився, ValueError (9); відповідь «на межі» (3)." in text
+    assert "корені рівняння пройдено 64 приклади. Ще 36 відкинуто: еталон відмовився, ValueError." in text
+    assert "top_k([0], 1) [0] top_k([7, 7], 1) [7]" in text and "roots(0) [0.0]" in text
+    for line in ("top_k(lists(integers(0, 9), 1, 6), 1)", "roots(integers(-9, 9))"):
+        assert text.count(line) == 2, line  # beside the examples and in the whole description
+    assert "рядок 4: date.today()" in text and "helpers.py, рядок 2: time.time()" in text
+    assert text.count("не вмістилося в час") == 1 and "двадцяту частину" in text
+    assert "ALL_EXAMPLES" not in page and "видимі 40 · приховані 20 · випадкові дані 20 · стиль 20" in text
+
+
+def test_trial_of_a_program_with_a_keyboard(admin: SimpleNamespace) -> None:
+    record = json.loads(json.dumps(RECORD))
+    record["checks"] = [record["checks"][0] | {"typed": True, "stopped": "few", "shown": [["2\n\n5", "сума\n7"]]}]
+    page = tried(admin, FIRST, record=record, status="PASSED", score=100.0)
+    assert "2<br><span" in page and "сума<br>7" in page
+    text = plain(page)
+    assert "Введено з клавіатури Надруковано 2 (порожній рядок) 5 сума 7" in text
+    assert "стільки різних" in text and "годинник" not in text
+
+
+def test_trial_says_what_is_wrong(admin: SimpleNamespace) -> None:
+    unclear = "рядок 2: integers(від, до): початок більший за кінець"
+    differs = "еталон відповідає по-різному: цього разу інакше, ніж коли приклади записували"
+    page = tried(
+        admin,
+        RIGHT.model_copy(update={"status": "failed", "examples": 0, "note": unclear}),
+        WRONG.model_copy(update={"wrong": 2, "note": differs}),
+        record=None,
+    )
+    text = plain(page)
+    assert "Випадкові дані: 0 / 2" in text and REMINDER not in text
+    assert f"корені рівняння не пройдено {unclear}" in text
+    assert f"найбільші числа не пройдено {differs}" in text
+    assert "top_k([7, 7], 1) Цього разу: [7, 7] Записано раніше: [7]" in text and "спершу" not in text.lower()
+
+
+def test_trial_where_the_reference_differs_from_the_record(admin: SimpleNamespace) -> None:
+    text = plain(tried(admin, WRONG, RIGHT))
+    assert "найбільші числа не пройдено Еталон відповів інакше, ніж записано, прикладів: 41 top_k([7, 7], 1) Цього разу: [7, 7]" in text
+    assert "top_k([0], 1) [0]" in text and "roots(0) [0.0]" in text  # the recorded examples stay below
+
+
+@pytest.mark.parametrize(
+    ("changes", "said"),
+    [
+        ({"status": "PARTIAL"}, True),
+        ({"status": "TIMEOUT", "score": 0.0}, True),
+        ({"status": "INFRA_ERROR", "score": None, "error_reason": "Docker"}, False),
+        ({"status": "RUNNING", "score": None, "visible_suite": None}, False),
+        ({"status": "SYNTAX_ERROR", "score": 0.0, "visible_suite": None}, False),
+    ],
+)
+def test_ordinary_tests_come_first(admin: SimpleNamespace, changes: dict[str, Any], said: bool) -> None:
+    tests = VisibleSuiteResult(verdict="OK", duration_ms=1, passed=0, total=1)
+    text = plain(tried(admin, RIGHT, record=None, **{"random_suite": None, "visible_suite": tests, **changes}))
+    assert ("Спершу еталон має пройти звичайні тести" in text) == said
+
+
+def test_damaged_record_is_named_to_the_teacher(admin: SimpleNamespace) -> None:
+    page = tried(admin, FIRST, RIGHT, status="PASSED", score=100.0)
+    assert "пошкоджено" not in page
+    [file] = admin.settings.web_tasks_root.glob("demo_sum/versions/v1/random.json")
+    file.write_text("{", encoding="utf-8")
+    text = plain(admin.client.get("/admin/tasks/demo_sum/versions/1").text)
+    assert "random.json" in text and "пошкоджено" in text and "Випадкові дані: 2 / 2" in text
+
+
+def test_description_is_on_the_page_of_the_version(admin: SimpleNamespace) -> None:
+    """Before the first trial there are no examples yet."""
+    publish_random_task(admin.settings, None)
+    token = login(admin.client)
+    text = plain(admin.client.get("/admin/tasks/demo_sum/versions/1").text)
+    assert "top_k(lists(integers(0, 9), 1, 6), 1)" in text and "Випадкові дані:" not in text
+    admin.client.post("/admin/tasks/new", data=task_form(token, task_id="old"), files=files())
+    failed = VisibleSuiteResult(verdict="OK", duration_ms=1, passed=0, total=1)
+    for trial in (None, random_report(RIGHT, status="PARTIAL", task_id="old", random_suite=None, visible_suite=failed)):
+        if trial is not None:
+            save_trial(admin, "old", trial)
+        page = admin.client.get("/admin/tasks/old/versions/1")
+        assert page.status_code == 200 and "випадков" not in page.text.lower()
+        assert ("Видимі тести: 0 / 1" in plain(page.text)) == (trial is not None)
+
+
+# --- the work of a student --------------------------------------------------------------
+
+
+def saved(admin: SimpleNamespace, report: GradingResult) -> str:
+    admin.storage.save_result(report)
+    return report.submission_id
+
+
+def test_teacher_sees_what_the_student_sees(admin: SimpleNamespace) -> None:
+    publish_random_task(admin.settings)
+    work = saved(admin, random_report(WRONG, RIGHT))
+    login(admin.client)
+    text = plain(admin.client.get(f"/admin/submissions/{work}").text)
+    assert (
+        "найбільші числа не пройдено Помилка у 41 зі 100 прикладів. Найпростіший: top_k([7, 7], 1) "
+        "Програма студента: [7, 7] Правильна відповідь: [7]"
+    ) in text
+    assert "корені рівняння пройдено 64 приклади" in text and "Ваша програма" not in text
+
+
+def test_strange_answer_everywhere(admin: SimpleNamespace) -> None:
+    publish_random_task(admin.settings)
+    evil = "<script>alert(1)</script>\u202e\x1b[2J\u2800"
+    strange = WRONG.model_copy(update={"example": f"f('{evil}')", "got": evil + "я" * 10_000, "expected": evil})
+    work = saved(admin, random_report(strange, strange.model_copy(update={"wrong": 0, "note": evil, "got": None})))
+    login(admin.client)
+    for path in (f"/submissions/{work}", f"/admin/submissions/{work}"):
+        page = admin.client.get(path).text
+        assert "<script" not in page and "&lt;script&gt;" in page, path
+        assert [char for char in "\u202e\x1b\u2800" if char in page] == [], path
+        assert page.count("U+202E") == 6 and page.count("U+001B") == 6 and page.count("U+2800") == 6, path
+        assert "я" * 10_000 in page, path
+    for path in (f"/api/v1/submissions/{work}", f"/api/v1/submissions/{work}/download"):
+        answer = admin.client.get(path)
+        assert answer.headers["content-type"] == "application/json" and "\x1b" not in answer.text, path
+        assert answer.json()["random_suite"]["checks"][0]["expected"] == evil, path
+    printed = _format_check_report(admin.storage.get_submission(work))
+    assert "<script>alert(1)</script>" in printed
+    assert [char for char in printed if not char.isprintable() and char != "\n"] == []
 
 
 def test_pages_show_libraries_and_versions(admin: SimpleNamespace) -> None:

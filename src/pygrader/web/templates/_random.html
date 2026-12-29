@@ -1,0 +1,89 @@
+{# What a program does with random data: for a student in the report, for the teacher on the page of the work
+   and in the trial run. The examples and the answers may hold any text of a student. #}
+
+{# Code of several lines, or what was typed in, where an empty line matters too. #}
+{%- macro lines(text, typed=false) -%}
+{%- for line in text.split("\n") -%}
+{%- if typed and not line %}<span class="muted">(порожній рядок)</span>{% else %}{{ line | visible }}{% endif -%}
+{%- if not loop.last %}<br>{% endif -%}
+{%- endfor -%}
+{%- endmacro -%}
+
+{%- macro pill(check) -%}
+{%- if check.status == "passed" %}<span class="pill pill-ok">пройдено</span>{% else %}<span class="pill pill-bad">не пройдено</span>{% endif -%}
+{%- endmacro -%}
+
+{%- macro example(check) -%}
+{% if check.typed %}<p class="hint">Введено з клавіатури:</p>{% endif %}
+<pre class="sample">{{ lines(check.example, check.typed) }}</pre>
+{%- endmacro -%}
+
+{# ``whose`` is the name of the program: «Ваша програма». #}
+{%- macro checks(suite, whose) -%}
+<ul class="random-checks">
+  {% for check in suite.checks %}
+  <li>
+    <h3>{{ check.title | visible }} {{ pill(check) }}</h3>
+    {% if check.status == "passed" %}
+    <p class="muted">{{ check.examples | plural("приклад", "приклади", "прикладів") }}</p>
+    {% else %}
+    {% if check.wrong %}
+    <p>Помилка {% if check.note %}щонайменше {% endif %}у {{ check.wrong }} {{ "зі" if check.examples == 100 else "із" }} {{ check.examples | plural("прикладу", "прикладів", "прикладів") }}{% if check.note %}, {{ check.note | visible }}{% endif %}. Найпростіший:</p>
+    {% elif check.example %}
+    <p>Перевірка зупинилася на прикладі:</p>
+    {% endif %}
+    {% if check.example %}{{ example(check) }}{% endif %}
+    <dl class="answers">
+      <dt>{{ whose }}:</dt><dd>{% if check.wrong %}<code>{{ lines(check.got or "") }}</code>{% else %}{{ check.note | visible }}{% endif %}</dd>
+      {% if check.expected %}<dt>Правильна відповідь:</dt><dd><code>{{ lines(check.expected) }}</code></dd>{% endif %}
+    </dl>
+    {% endif %}
+  </li>
+  {% endfor %}
+</ul>
+{% if suite.checks | selectattr("wrong") | rejectattr("typed") | list %}
+<p class="hint">Якщо окремо такий приклад працює правильно, програма, мабуть, пам’ятає щось із попередніх викликів, наприклад у глобальній змінній.</p>
+{% endif %}
+{%- endmacro -%}
+
+{# The reference in a trial run. ``record`` has the examples if there are any. #}
+{%- macro trial(suite, record) -%}
+<h3>Випадкові дані: {{ suite.passed }} / {{ suite.total }}</h3>
+{% if record %}
+{% if record.clock %}
+<p class="notice notice-bad">Еталон дивиться на годинник: {{ record.clock | join("; ") }}. Відповіді записано один раз, тож згодом вони застаріють і правильні програми втратять бал. Нехай функція отримує дату чи час аргументом.</p>
+{% endif %}
+<p class="notice notice-wait"><strong>Чи обіцяє умова завдання такі дані?</strong> Якщо ні, на них помиляться й правильні програми. Тоді змініть опис.</p>
+{% endif %}
+<ul class="random-checks">
+  {% for check in suite.checks %}
+  {% set made = (record.checks | selectattr("title", "equalto", check.title) | first) if record else none %}
+  <li>
+    <h4>{{ check.title }} {{ pill(check) }}</h4>
+    {% if check.status == "failed" %}
+    <p class="problem">{% if check.note %}{{ check.note | visible }}{% else %}Еталон відповів інакше, ніж записано, прикладів: {{ check.wrong }}{% endif %}</p>
+    {% if check.example %}{{ example(check) }}{% endif %}
+    <dl class="answers">
+      {% if check.got %}<dt>Цього разу:</dt><dd><code>{{ lines(check.got) }}</code></dd>{% endif %}
+      {% if check.expected %}<dt>Записано раніше:</dt><dd><code>{{ lines(check.expected) }}</code></dd>{% endif %}
+    </dl>
+    {% endif %}
+    {% if made %}
+    <p>{{ made.examples | plural("приклад", "приклади", "прикладів") }}.
+      {%- if made.dropped %} Ще {{ made.dropped.values() | sum }} відкинуто: {{ made.dropped | why_dropped }}.{% endif %}
+      {%- if made.stopped == "slow" %} Більше не вмістилося в час: на всі приклади разом еталон має двадцяту частину від «Час, с».
+      {%- elif made.stopped == "few" %} Опис дає лише стільки різних прикладів.{% endif %}</p>
+    <pre class="sample">{{ made.text }}</pre>
+    <table class="list examples">
+      <thead><tr><th scope="col">{{ "Введено з клавіатури" if made.typed else "Приклад" }}</th><th scope="col">{{ "Надруковано" if made.typed else "Відповідь еталона" }}</th></tr></thead>
+      <tbody>
+        {% for given, answer in made.shown %}
+        <tr><td><code>{{ lines(given, made.typed) }}</code></td><td><code>{{ lines(answer) }}</code></td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    {% endif %}
+  </li>
+  {% endfor %}
+</ul>
+{%- endmacro -%}

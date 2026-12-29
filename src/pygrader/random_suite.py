@@ -147,6 +147,16 @@ DROPPED = {
 }
 
 
+def why_dropped(dropped: Mapping[str, int]) -> str:
+    """For the teacher, the most frequent reason first: ``еталон відмовився, ValueError (9); відповідь «на межі» (3)``."""
+    reasons = []
+    for reason, count in sorted(dropped.items(), key=lambda item: -item[1]):
+        kind, _, error = reason.partition(":")
+        words = DROPPED[kind][0] if kind in DROPPED else kind
+        reasons.append(words + (f", {error}" if error else "") + (f" ({count})" if len(dropped) > 1 else ""))
+    return "; ".join(reasons)
+
+
 def make_record(
     submission_dir: Path, spec: TaskSpec, seed: str, image: str, *, owner: str = "cli", docker_bin: str = "docker"
 ) -> tuple[dict[str, Any], RandomSuiteResult]:

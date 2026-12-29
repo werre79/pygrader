@@ -12,7 +12,7 @@ from concurrent.futures import Executor, ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import cast, get_args
+from typing import Any, cast, get_args
 from urllib.parse import quote
 
 from fastapi import FastAPI, HTTPException, Query, Request
@@ -37,6 +37,8 @@ from pygrader.grader import (
 )
 from pygrader.libraries import LIBRARIES, read_lock
 from pygrader.models import GradingResult, SubmissionStatus, TaskSpec
+from pygrader.random_data import EXAMPLES
+from pygrader.random_suite import why_dropped
 from pygrader.regrading import Regrader
 from pygrader.sandbox import (
     check_docker_health,
@@ -45,7 +47,7 @@ from pygrader.sandbox import (
     sandbox_image,
 )
 from pygrader.storage import SubmissionStorage
-from pygrader.task_store import ResolvedTask, TaskStore
+from pygrader.task_store import ResolvedTask, TaskStore, read_random
 from pygrader.tasks import InfraConfigError, TaskNotFoundError
 from pygrader.utils import cleanup_tree
 from pygrader.web.admin import (
@@ -180,6 +182,14 @@ def _trial_passed(trial: GradingResult | None) -> bool:
     )
 
 
+def _examples(version_root: Path) -> tuple[dict[str, Any] | None, str | None]:
+    """The recorded examples with random data, or ``None`` and what is wrong with the record."""
+    try:
+        return read_random(version_root), None
+    except InfraConfigError as exc:
+        return None, str(exc)
+
+
 def _validate_uuid(submission_id: str) -> str:
     try:
         parsed = uuid.UUID(submission_id)
@@ -279,7 +289,7 @@ def create_app(
     # Teacher trial runs live in their own DB so they never show up in student history.
     trial_storage = SubmissionStorage(active_settings.data_dir / TRIALS_DB_NAME)
     templates = Jinja2Templates(directory=str(_TEMPLATES_DIR))
-    templates.env.filters["local_time"] = _local_time
+    templates.env.filters.update(local_time=_local_time, why_dropped=why_dropped)
     lock = read_lock(active_settings.base_dir)
     versions = lock.versions if lock else {}
     templates.env.filters["with_version"] = lambda name: " ".join(filter(None, (name, versions.get(name))))
@@ -345,10 +355,14 @@ def create_app(
 
     def _version_context(request: Request, task_id: str, version: int) -> dict[str, object]:
         """The trial and, on the page of the published version, how many works wait for its tests."""
-        published = TaskStore.from_settings(active_settings).read_meta(task_id).published_version
+        store = TaskStore.from_settings(active_settings)
+        published = store.read_meta(task_id).published_version
         works_of_task = storage.all_submissions(task_id) if version == published else []
+        examples, problem = _examples(store.resolve_version(task_id, version).root)
         return {
             **_trial_context(request, task_id, version),
+            "examples": examples,
+            "examples_problem": problem,
             "outdated": len(outdated(active_settings, works_of_task, published)),
         }
 
@@ -492,13 +506,16 @@ def create_app(
 
     @fastapi_app.get("/tasks/{task_id}", response_class=HTMLResponse)
     def task_detail(request: Request, task_id: str) -> HTMLResponse:
-        task = _load_task_or_404(task_id, active_settings).spec
+        resolved = _load_task_or_404(task_id, active_settings)
+        examples, _problem = _examples(resolved.root)
         health = health_cache.get()
         return templates.TemplateResponse(
             request=request,
             name="task.html",
             context={
-                "task": task,
+                "task": resolved.spec,
+                "checks": [check["title"] for check in examples["checks"]] if examples else [],
+                "max_examples": EXAMPLES,
                 "docker_health": health,
                 "max_student_name_length": MAX_STUDENT_NAME_LENGTH,
                 "max_code_kb": MAX_CODE_TEXT_BYTES // 1024,
@@ -642,7 +659,8 @@ def create_app(
 
     @fastapi_app.get("/api/v1/tasks")
     def api_list_tasks() -> list[dict[str, object]]:
-        return [task.model_dump() for task in _published_specs()]
+        # Anybody may ask, and the description says what the solution has to fulfil.
+        return [task.model_dump(exclude={"random_data"}) for task in _published_specs()]
 
     @fastapi_app.post("/api/v1/tasks/{task_id}/submissions", status_code=202)
     def api_submit(task_id: str, payload: ApiSubmissionRequest) -> JSONResponse:

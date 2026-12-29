@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import html
 import io
 import json
+import re
 import zipfile
 from collections.abc import Callable, Iterator
 from concurrent.futures import Executor, Future
@@ -14,22 +16,33 @@ import httpx2
 import pytest
 from fastapi.testclient import TestClient
 
+from pygrader.cli import _format_check_report
 from pygrader.config import Settings, resolve_ruff_bin
 from pygrader.models import (
     GradingResult,
     HiddenSuiteResult,
+    RandomCheckResult,
+    RandomSuiteResult,
+    ScoreBreakdown,
     TaskSpec,
+    TaskWeights,
     VisibleSuiteResult,
 )
 from pygrader.models import TestCaseResult as CaseResult
 from pygrader.sandbox import DockerHealth
 from pygrader.storage import INTERRUPTED_REASON, SubmissionStorage
-from pygrader.task_store import TaskStore
+from pygrader.task_store import ResolvedTask, TaskStore, write_random
 from pygrader.tasks import InfraConfigError
 from pygrader.web.app import create_app
 from pygrader.web.middleware import MaxBodySizeMiddleware
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
+
+
+def plain(page: str) -> str:
+    """The text of a page as a reader sees it, in one line."""
+    text = " ".join(html.unescape(re.sub(r"<[^>]*>", " ", page)).split())
+    return re.sub(r"(?<=\() | (?=[,.:;)]+(?: |$))", "", text)  # around a link in brackets or before a comma
 
 
 class _DeferredExecutor(Executor):
@@ -1083,3 +1096,175 @@ def test_unit_tests_never_scan_the_real_temp_dir() -> None:
 
     assert pygrader.web.app.cleanup_orphan_run_dirs is not pygrader.sandbox.cleanup_orphan_run_dirs
     assert pygrader.web.app.cleanup_orphan_run_dirs("docker", "img", owner="web") == 0
+
+
+# --- random data ------------------------------------------------------------------------
+
+RANDOM_LINES = """\
+# найбільші числа
+top_k(lists(integers(0, 9), 1, 6), 1)
+
+# корені рівняння
+roots(integers(-9, 9))"""
+RECORD = {
+    "format": 1,
+    "clock": [],
+    "checks": [
+        {
+            "title": "найбільші числа", "text": RANDOM_LINES.split("\n\n")[0], "line": 1, "uses": ["top_k"],
+            "examples": 100, "typed": False, "dropped": {}, "refusal": "", "stopped": None,
+            "shown": [["top_k([0], 1)", "[0]"], ["top_k([7, 7], 1)", "[7]"]], "data": "ALL_EXAMPLES",
+        },
+        {
+            "title": "корені рівняння", "text": RANDOM_LINES.split("\n\n")[1], "line": 4, "uses": ["roots"],
+            "examples": 64, "typed": False, "dropped": {"refused:ValueError": 36}, "refusal": "ValueError: no roots",
+            "stopped": None, "shown": [["roots(0)", "[0.0]"]], "data": "ALL_EXAMPLES",
+        },
+    ],
+}  # fmt: skip
+SECRET = ("lists(", "roots(", "top_k", "ALL_EXAMPLES")  # what the description and the record say
+RIGHT = RandomCheckResult(title="корені рівняння", status="passed", examples=64)
+WRONG = RandomCheckResult(
+    title="найбільші числа", status="failed", examples=100, wrong=41,
+    example="top_k([7, 7], 1)", got="[7, 7]", expected="[7]",
+)  # fmt: skip
+
+
+def random_suite(*checks: RandomCheckResult) -> RandomSuiteResult:
+    passed = sum(check.status == "passed" for check in checks)
+    return RandomSuiteResult(verdict="OK", duration_ms=900, passed=passed, total=len(checks), checks=[*checks])
+
+
+def publish_random_task(settings: Settings, record: dict[str, Any] | None = RECORD) -> ResolvedTask:
+    """``demo_sum`` with two checks on random data."""
+    store = TaskStore.from_settings(settings)
+    spec = TaskSpec(
+        id="demo_sum", title="Сума", description="d", entry_file="solution.py", random_data=RANDOM_LINES,
+        weights=TaskWeights(visible_tests=40, hidden_tests=20, static_analysis=20, random_data=20),
+    )  # fmt: skip
+    tests = {"test_v.py": b"def test_a():\n    assert True\n"}
+    reference = ("solution.py", b"def top_k(xs, k): ...\ndef roots(n): ...\n")
+    store.create_version("demo_sum", spec, visible=tests, hidden=tests, reference=reference, base_version=None)
+    task = store.resolve_version("demo_sum", 1)
+    if record is not None:
+        write_random(task.root, record)
+    store.publish("demo_sum", 1)
+    return task
+
+
+def random_report(*checks: RandomCheckResult, **changes: Any) -> GradingResult:
+    suite = random_suite(*checks)
+    report = GradingResult(
+        submission_id="11111111-1111-4111-8111-111111111111", task_id="demo_sum", student_name="Студент",
+        filename="solution.py", created_at="2026-12-03T12:00:00+00:00", duration_ms=0, status="PARTIAL", score=90.0,
+        weights=TaskWeights(visible_tests=40, hidden_tests=20, static_analysis=20, random_data=20),
+        breakdown=ScoreBreakdown(
+            visible_score=40, hidden_score=20, static_score=20, random_score=20 * suite.passed / suite.total
+        ),
+        random_suite=suite,
+    )  # fmt: skip
+    return report.model_copy(update=changes)
+
+
+def _shown(web: SimpleNamespace, report: GradingResult) -> str:
+    web.storage.save_result(report)
+    return web.client.get(f"/submissions/{report.submission_id}").text
+
+
+def test_task_page_names_the_checks(web: SimpleNamespace) -> None:
+    task = publish_random_task(web.settings)
+    page = web.client.get("/tasks/demo_sum").text
+    row = "Випадкові дані 20 б. — до 100 прикладів на кожну перевірку"
+    assert f"{row}: найбільші числа, корені рівняння Стиль коду" in plain(page)
+    assert [secret for secret in SECRET if secret in page] == []
+    for damaged in ("{", None):
+        (task.root / "random.json").unlink()
+        if damaged is not None:
+            (task.root / "random.json").write_text(damaged, encoding="utf-8")
+        assert f"{row} Стиль коду" in plain(web.client.get("/tasks/demo_sum").text)
+
+
+def test_api_does_not_give_the_description(web: SimpleNamespace) -> None:
+    publish_random_task(web.settings)
+    answer = web.client.get("/api/v1/tasks")
+    assert [secret for secret in SECRET if secret in answer.text] == []
+    tasks = {task["id"]: task for task in answer.json()}
+    assert {*tasks} == {"demo_sum", "task_01_grade_stats", "task_02_mini_package"}
+    for task in tasks.values():
+        assert {*task} == {"id", "title", "description", "entry_file", "limits", "weights", "ruff_rules", "libraries"}
+    assert tasks["demo_sum"]["weights"]["random_data"] == 20  # it stands on the page of the task too
+
+
+def test_report_shows_the_simplest_example(web: SimpleNamespace) -> None:
+    text = plain(_shown(web, random_report(WRONG, RIGHT)))
+    assert "Випадкові дані Пройдено 1 / 2 перевірок 10.00 / 20" in text
+    assert (
+        "найбільші числа не пройдено Помилка у 41 зі 100 прикладів. Найпростіший: top_k([7, 7], 1) "
+        "Ваша програма: [7, 7] Правильна відповідь: [7]"
+    ) in text
+    assert "корені рівняння пройдено 64 приклади" in text
+    assert text.count("попередніх викликів") == 1
+
+
+@pytest.mark.parametrize(
+    ("changes", "shown"),
+    [
+        (
+            {"wrong": 1, "examples": 1},
+            "Помилка у 1 із 1 прикладу. Найпростіший: top_k([7, 7], 1) Ваша програма: [7, 7]",
+        ),
+        (
+            {"wrong": 0, "got": None, "note": "не відповіла за 7 с"},
+            "зупинилася на прикладі: top_k([7, 7], 1) Ваша програма: не відповіла за 7 с Правильна відповідь: [7]",
+        ),
+        (
+            {"wrong": 3, "note": "далі програма не відповіла за 7 с"},
+            "Помилка щонайменше у 3 зі 100 прикладів, далі програма не відповіла за 7 с. Найпростіший: top_k([7, 7], 1)",
+        ),
+        (
+            {"wrong": 0, "example": None, "got": None, "expected": None, "note": "завершилася посеред перевірки"},
+            "найбільші числа не пройдено Ваша програма: завершилася посеред перевірки",
+        ),
+    ],
+    ids=["one", "hangs", "wrong and hangs", "gone at once"],
+)
+def test_report_says_how_the_program_ended(web: SimpleNamespace, changes: dict[str, Any], shown: str) -> None:
+    text = plain(_shown(web, random_report(WRONG.model_copy(update=changes))))
+    assert shown in text and "None" not in text
+    assert ("попередніх викликів" in text) == (changes["wrong"] > 0)  # nothing to try again by itself
+    assert "Пройдено 0 / 1 перевірки 0.00 / 20" in text
+
+
+def test_report_of_a_keyboard_program(web: SimpleNamespace) -> None:
+    typed = WRONG.model_copy(update={"typed": True, "example": "\n2\n3  4", "got": "сума\n  7", "expected": "8"})
+    page = _shown(web, random_report(typed))
+    assert (
+        "Найпростіший: Введено з клавіатури: (порожній рядок) 2 3 4 Ваша програма: сума 7 Правильна відповідь: 8"
+    ) in plain(page)
+    assert "2<br>3  4" in page and "сума<br>  7" in page
+    assert "keyboard" not in page and "викликів" not in page
+
+
+def test_report_without_random_data(web: SimpleNamespace) -> None:
+    """The ordinary tests ran out of time, or Docker failed in the third suite."""
+    hung = random_report(RIGHT, status="TIMEOUT", score=0.0, random_suite=None)
+    text = plain(_shown(web, hung.model_copy(update={"breakdown": ScoreBreakdown(visible_score=0, hidden_score=0, static_score=0)})))
+    assert "Випадкові дані — 0.00 / 20" in text
+    failed = random_suite().model_copy(update={"verdict": "INFRA_ERROR", "total": 2})
+    broken = random_report(RIGHT, status="INFRA_ERROR", score=None, breakdown=None, error_reason="Docker", random_suite=failed)
+    broken = broken.model_copy(update={"submission_id": "22222222-2222-4222-8222-222222222222"})
+    assert "Випадкові дані" not in plain(_shown(web, broken))
+
+
+def test_old_task_looks_the_same(web: SimpleNamespace) -> None:
+    old = random_report(
+        RIGHT,
+        task_id="task_01_grade_stats",
+        random_suite=None,
+        weights=TaskWeights(visible_tests=50, hidden_tests=30, static_analysis=20),
+        breakdown=ScoreBreakdown(visible_score=40, hidden_score=30, static_score=20),
+    )
+    pages = [web.client.get(path).text for path in ("/", "/tasks/task_01_grade_stats")]
+    for text in (*pages, _shown(web, old), _format_check_report(old)):
+        assert "випадков" not in text.lower() and "random" not in text.lower()
+    assert "Breakdown     : visible=40.00, hidden=30.00, static=20.00\n" in f"{_format_check_report(old)}\n"

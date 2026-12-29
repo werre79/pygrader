@@ -8,12 +8,13 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Iterator
 from pathlib import Path
 
 from pygrader import grader
 from pygrader.config import Settings, close_data_dir, get_settings
 from pygrader.libraries import LOCK_LABEL, read_lock
-from pygrader.models import GradingResult
+from pygrader.models import GradingResult, RandomSuiteResult
 from pygrader.storage import SubmissionStorage
 from pygrader.task_store import TaskStore
 from pygrader.tasks import InfraConfigError, TaskNotFoundError
@@ -118,6 +119,27 @@ def _load_checked_submission(
     )
 
 
+def _safe(text: str) -> str:
+    """Text of a student for a terminal: line breaks stay, characters that would steer it stand as their codes."""
+    return "".join(
+        char if char.isprintable() or char == "\n" else char.encode("unicode_escape").decode() for char in text
+    )
+
+
+def _random_lines(suite: RandomSuiteResult) -> Iterator[str]:
+    yield f"Random Suite  : {suite.verdict} ({suite.passed}/{suite.total}, {suite.duration_ms} ms)"
+    for check in suite.checks:
+        examples = f"{check.wrong} of {check.examples} examples wrong" if check.wrong else f"{check.examples} examples"
+        note = f" - {check.note}" if check.note else ""
+        yield _safe(f"  [{check.status}] {check.title} ({examples}){note}")
+        label = "typed in" if check.typed else "example"
+        for name, text in ((label, check.example), ("got", check.got), ("expected", check.expected)):
+            if text:
+                first, *rest = _safe(text).split("\n")
+                yield f"    {name:<8} : {first}"
+                yield from (f"{' ' * 15}{line}".rstrip() for line in rest)
+
+
 def _format_check_report(result: GradingResult) -> str:
     score_str = f"{result.score:.2f} / {result.max_score:.2f}" if result.score is not None else "N/A"
     lines = [
@@ -130,11 +152,12 @@ def _format_check_report(result: GradingResult) -> str:
         f"Duration      : {result.duration_ms} ms",
     ]
     if result.breakdown is not None:
+        random = f", random={result.breakdown.random_score:.2f}" if result.weights and result.weights.random_data else ""
         lines.append(
             "Breakdown     : "
             f"visible={result.breakdown.visible_score:.2f}, "
             f"hidden={result.breakdown.hidden_score:.2f}, "
-            f"static={result.breakdown.static_score:.2f}"
+            f"static={result.breakdown.static_score:.2f}{random}"
         )
     if result.visible_suite is not None:
         vs = result.visible_suite
@@ -149,6 +172,8 @@ def _format_check_report(result: GradingResult) -> str:
         lines.append(
             f"Hidden Suite  : {hs.verdict} ({hs.passed}/{hs.total}, {hs.duration_ms} ms)"
         )
+    if result.random_suite is not None:
+        lines += _random_lines(result.random_suite)
     if result.static_analysis is not None:
         sa = result.static_analysis
         lines.append(

@@ -1,3 +1,4 @@
+{% import "_random.html" as random %}
 <section class="submit" aria-labelledby="trial-heading">
   <h2 id="trial-heading">Пробний запуск еталонного розв'язку</h2>
   {% if trial %}
@@ -16,6 +17,11 @@
         <li><code>{{ case.name }}</code> — {{ case.status }}{% if case.message %}: {{ case.message }}{% endif %}</li>
       {% endfor %}
       </ul>
+    {% endif %}
+    {% if trial.random_suite and trial.random_suite.checks %}
+      {{ random.trial(trial.random_suite, examples) }}
+    {% elif task.random_data and trial.visible_suite and trial.status != "INFRA_ERROR" %}
+      <p class="notice notice-wait">Спершу еталон має пройти звичайні тести. Тоді з'являться приклади з випадковими даними.</p>
     {% endif %}
   {% else %}
     <p class="muted">Ще не запускався. Перед публікацією еталонний розв'язок має пройти перевірку з результатом PASSED 100.</p>

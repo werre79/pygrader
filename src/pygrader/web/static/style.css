@@ -230,6 +230,23 @@ p { margin: 0 0 1rem; }
 @media (max-width: 600px) { .works-table th, .works-table td { padding: 0.5rem 0.6rem; } }
 mark { background: var(--warn-bg); color: var(--warn); border-radius: 3px; padding: 0 0.15rem; font-family: var(--mono); font-size: 0.8em; }
 
+/* Random data */
+.random-checks { list-style: none; margin: 0 0 1rem; padding: 0; background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); }
+.random-checks > li { padding: 1rem 1.25rem; }
+.random-checks > li + li { border-top: 1px solid var(--line); }
+.random-checks h3, .random-checks h4 { margin: 0 0 0.5rem; font-size: 1rem; overflow-wrap: anywhere; }
+.random-checks p { margin: 0 0 0.5rem; }
+.random-checks p.problem { color: var(--bad); overflow-wrap: anywhere; }
+.sample { margin: 0.5rem 0 0.75rem; padding: 0.6rem 0.9rem; background: var(--bg); border-radius: var(--radius); font-family: var(--mono); font-size: 0.875rem; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
+.answers { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 0.25rem 1.25rem; margin: 0; }
+.answers dt { color: var(--muted); }
+.answers dd { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.examples { table-layout: fixed; }
+.examples th, .examples td { padding: 0.35rem 0.75rem; }
+.examples td { white-space: pre-wrap; overflow-wrap: anywhere; }
+.words th { white-space: normal; font-weight: 400; }
+@media (max-width: 600px) { .answers { grid-template-columns: minmax(0, 1fr); gap: 0; } .answers dt:not(:first-child) { margin-top: 0.35rem; } }
+
 /* Similar works */
 .left-out { margin-top: 1.25rem; }
 .shared { margin: 0 0 1.25rem; padding-left: 1.25rem; }

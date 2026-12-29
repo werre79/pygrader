@@ -1,5 +1,6 @@
 {% extends "base.html" %}
 {% import "_status.html" as st %}
+{% import "_random.html" as random %}
 {% block head_extra %}
 {% if result.status in ("PENDING", "RUNNING") %}
 <meta http-equiv="refresh" content="2">
@@ -56,6 +57,13 @@
         <td>{% if result.hidden_suite %}Пройдено {{ result.hidden_suite.passed }} / {{ result.hidden_suite.total }}{% else %}—{% endif %}</td>
         <td class="num">{{ "%.2f"|format(result.breakdown.hidden_score) }}{% if weights %} / {{ "%.0f"|format(weights.hidden_tests) }}{% endif %}</td>
       </tr>
+      {% if result.weights and result.weights.random_data %}
+      <tr>
+        <th scope="row">Випадкові дані</th>
+        <td>{% if result.random_suite %}Пройдено {{ result.random_suite.passed }} / {{ result.random_suite.total | plural("перевірки", "перевірок", "перевірок") }}{% else %}—{% endif %}</td>
+        <td class="num">{{ "%.2f"|format(result.breakdown.random_score) }} / {{ "%.0f"|format(result.weights.random_data) }}</td>
+      </tr>
+      {% endif %}
       <tr>
         <th scope="row">Стиль коду</th>
         <td>
@@ -102,6 +110,13 @@
       </tbody>
     </table>
   </div>
+</section>
+{% endif %}
+
+{% if result.random_suite and result.random_suite.checks %}
+<section aria-labelledby="random-heading">
+  <h2 id="random-heading">Випадкові дані</h2>
+  {{ random.checks(result.random_suite, "Ваша програма") }}
 </section>
 {% endif %}
 

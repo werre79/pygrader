@@ -20,6 +20,7 @@ from starlette.datastructures import FormData, UploadFile
 from pygrader.config import Settings
 from pygrader.libraries import LIBRARIES
 from pygrader.models import TaskSpec
+from pygrader.random_data import EXAMPLES, MAX_CHECKS
 from pygrader.task_store import (
     ResolvedTask,
     TaskExistsError,
@@ -326,6 +327,8 @@ def build_admin_router(
                 "max_body_mb": MAX_HTTP_BODY_BYTES // (1024 * 1024),
                 "bounds": FORM_BOUNDS,
                 "libraries": LIBRARIES,
+                "max_checks": MAX_CHECKS,
+                "max_examples": EXAMPLES,
             },
             status,
         )

@@ -21,7 +21,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from test_admin import PASSWORD, login
 from test_regrading import CODE, HUNDRED, Lab, _zip
-from test_web import _DeferredExecutor, _healthy
+from test_web import _DeferredExecutor, _healthy, plain
 
 from pygrader import grader
 from pygrader.utils import cleanup_tree
@@ -45,12 +45,6 @@ ADDRESSES = {
     ("post", "/admin/works/{task_id}/shared"),
     ("post", "/admin/works/{task_id}/shared/remove"),
 }
-
-
-def plain(page: str) -> str:
-    """The text of a page as a reader sees it, in one line."""
-    text = " ".join(html.unescape(re.sub(r"<[^>]*>", " ", page)).split())
-    return re.sub(r"(?<=\() | (?=[,.:;)]+(?: |$))", "", text)  # around a link in brackets or before a comma
 
 
 class Site(Lab):

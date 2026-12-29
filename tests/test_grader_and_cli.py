@@ -14,8 +14,11 @@ from pygrader.config import Settings, resolve_ruff_bin
 from pygrader.models import (
     GradingResult,
     HiddenSuiteResult,
+    RandomCheckResult,
+    RandomSuiteResult,
     ScoreBreakdown,
     TaskSpec,
+    TaskWeights,
     VisibleSuiteResult,
 )
 from pygrader.models import TestCaseResult as CaseResult
@@ -1037,3 +1040,43 @@ def test_cli_list_tasks_includes_published_web_task(
     out = capsys.readouterr().out
     assert "demo_sum\t[numpy, matplotlib]\tsolution.py" in out
     assert "task_01_grade_stats\t[-]\tsolution.py" in out
+
+
+def test_check_prints_random_data() -> None:
+    from pygrader.cli import _format_check_report
+
+    wrong = RandomCheckResult(
+        title="найбільші числа", status="failed", examples=100, wrong=41,
+        example="xs = [7, 7]\ntop_k(xs, 1)", got="[7, 7]", expected="[7]",
+    )  # fmt: skip
+    hung = {"title": "сума", "wrong": 0, "typed": True, "example": "2\n\n5", "got": None, "note": "не відповіла за 7 с"}
+    right = RandomCheckResult(title="корені рівняння", status="passed", examples=64)
+    gone = RandomCheckResult(title="стек", status="failed", examples=9, note="завершилася посеред перевірки")
+    suite = RandomSuiteResult(
+        verdict="OK", duration_ms=900, passed=1, total=4, checks=[wrong, wrong.model_copy(update=hung), right, gone]
+    )
+    result = GradingResult(
+        submission_id="s", task_id="t", student_name="Student", filename="solution.py", duration_ms=1, status="PARTIAL",
+        created_at="2026-12-03T12:00:00+00:00", score=85.0, random_suite=suite,
+        weights=TaskWeights(visible_tests=40, hidden_tests=20, static_analysis=20, random_data=20),
+        breakdown=ScoreBreakdown(visible_score=40, hidden_score=20, static_score=20, random_score=5),
+    )  # fmt: skip
+    printed = _format_check_report(result)
+    assert "Breakdown     : visible=40.00, hidden=20.00, static=20.00, random=5.00\n" in printed
+    assert printed.split("Random Suite  : ")[1].splitlines() == [
+        "OK (1/4, 900 ms)",
+        "  [failed] найбільші числа (41 of 100 examples wrong)",
+        "    example  : xs = [7, 7]",
+        "               top_k(xs, 1)",
+        "    got      : [7, 7]",
+        "    expected : [7]",
+        "  [failed] сума (100 examples) - не відповіла за 7 с",
+        "    typed in : 2",
+        "",
+        "               5",
+        "    expected : [7]",
+        "  [passed] корені рівняння (64 examples)",
+        "  [failed] стек (9 examples) - завершилася посеред перевірки",
+    ]
+    stopped = result.model_copy(update={"random_suite": None, "status": "TIMEOUT"})  # by the ordinary tests
+    assert "random=5.00" in _format_check_report(stopped) and "Random Suite" not in _format_check_report(stopped)

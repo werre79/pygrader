@@ -10,7 +10,8 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from test_web import _make_settings
+from test_admin import samples
+from test_web import PROJECT_ROOT, _make_settings
 
 from pygrader.config import Settings
 from pygrader.contracts import ensure_random
@@ -144,3 +145,86 @@ def test_task_with_libraries(tmp_path: Path) -> None:
     assert check.status == "passed"
     [check] = _run(trial, tmp_path, "def solve(a, b):\n    return b\n")
     assert check.status == "failed" and check.example is not None and "np.array" in check.example
+
+
+# What the samples in the help of the form are about, written in two ways: both are right.
+SOLUTION = """
+import bisect
+import numpy as np
+
+class Stack:
+    def __init__(self):
+        self.items = []
+    def push(self, item):
+        self.items.append(item)
+    def pop(self):
+        return self.items.pop()
+    def __len__(self):
+        return len(self.items)
+
+def top_k(xs, k): return sorted(xs, reverse=True)[:k]
+def solve(a, b): return np.linalg.solve(a, b)
+def unique(xs): return list(set(xs))
+def average(xs): return sum(xs) / len(xs)
+def search(x, seq): return bisect.bisect_left(seq, x)
+
+if __name__ == "__main__":
+    n = int(input())
+    print("Sum:", sum(int(x) for x in input().split()))
+"""
+OTHER = """
+import numpy as np
+
+class Stack:
+    def __init__(self):
+        self.top = None
+        self.size = 0
+    def push(self, item):
+        self.top = (item, self.top)
+        self.size += 1
+        return self
+    def pop(self):
+        if self.top is None:
+            raise IndexError
+        item, self.top = self.top
+        self.size -= 1
+        return item
+    def __len__(self):
+        return self.size
+
+def top_k(xs, k):
+    xs = xs.copy()
+    found = []
+    for _ in range(min(k, len(xs))):
+        found.append(max(xs))
+        xs.remove(max(xs))
+    return tuple(found)
+
+def solve(a, b): return (np.linalg.inv(a) @ b).tolist()
+def unique(xs): return dict.fromkeys(reversed(xs))
+def average(xs): return np.mean(xs)
+def search(x, seq): return sum(y <= x for y in seq)
+
+numbers = []
+if __name__ == "__main__":
+    for _ in range(int(input("How many? ")) and 1):
+        numbers += map(int, input("Numbers: ").split())
+    total = 0
+    for number in numbers:
+        total += number
+    print("Sum:", total)
+"""
+
+
+def test_samples_of_the_help(tmp_path: Path) -> None:
+    form = (PROJECT_ROOT / "src/pygrader/web/templates/admin/task_form.html").read_text(encoding="utf-8")
+    given = samples(form)
+    settings = _make_settings(tmp_path)
+    task = _task(settings, "\n\n".join(given), SOLUTION, ("numpy",))
+    image = sandbox_image(("numpy",), settings)
+    checks, contract = ensure_random(task.spec, task.root, settings, image, make=True)
+    trial = (task, settings, image, (checks, contract))
+    assert len(checks) == len(given)  # how many examples each has depends on the speed of the computer
+    for number, program in enumerate((SOLUTION, OTHER)):
+        results = _run(trial, tmp_path / str(number), program)
+        assert [(check.title, check.got, check.expected) for check in results if check.status != "passed"] == []

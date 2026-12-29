@@ -53,6 +53,7 @@
     <div class="field-row">
       {{ num("weight_visible", "Видимі тести", "any") }}
       {{ num("weight_hidden", "Приховані тести", "any") }}
+      {{ num("weight_random", "Випадкові дані", "any") }}
       {{ num("weight_static", "Стиль коду (Ruff)", "any") }}
     </div>
   </fieldset>
@@ -111,6 +112,60 @@
       <label for="reference">Еталонний розв'язок (.py або .zip — як надсилатиме студент)</label>
       <input id="reference" name="reference" type="file" accept=".py,.zip">
       {% if current_files and current_files.reference %}<p class="hint">Зараз: {{ current_files.reference }}</p>{% endif %}
+    </div>
+  </fieldset>
+
+  <fieldset class="field">
+    <legend>Випадкові дані</legend>
+    <p class="hint">Опишіть кількома рядками Python, які дані приймає функція. У пробному запуску PyGrader вигадає до {{ max_examples }} прикладів на кожну перевірку й запише відповіді еталона, а потім порівняє з ними кожну роботу. Без опису залиште поле порожнім, а вагу 0.</p>
+    <details class="rules" id="random-help">
+      <summary>Як описати дані</summary>
+      <p class="hint">Порожній рядок відділяє одну перевірку від іншої, усього їх до {{ max_checks }}. Рядок із <code>#</code> на початку дає перевірці назву, яку побачить студент. Рядки з <code>=</code> готують дані, а те, що дає останній рядок, порівнюється з еталоном. Перевірку зараховано, коли правильні всі приклади, а бали діляться між перевірками порівну.</p>
+      <pre class="sample"># найбільші числа
+xs = lists(integers(-100, 100), 1, 20)
+top_k(xs, integers(1, len(xs)))</pre>
+      <p class="hint"><strong>Описуйте лише дані, які обіцяє умова завдання.</strong> На інших помиляться й правильні програми. Приклади покаже пробний запуск.</p>
+      <table class="rules-table words">
+        <tr><th scope="row"><code>integers(-100, 100)</code><br><code>floats(0, 5)</code><br><code>booleans()</code></th><td>число або <code>True</code> чи <code>False</code>; кінці діапазону входять</td></tr>
+        <tr><th scope="row"><code>one_of("так", "ні", None)</code></th><td>одне з названого</td></tr>
+        <tr><th scope="row"><code>texts("abc ", 0, 20)</code></th><td>текст із цих літер, від 0 до 20 символів</td></tr>
+        <tr><th scope="row"><code>lists(integers(0, 9), 0, 30)</code></th><td>список від 0 до 30 чисел; з <code>unique=True</code> без повторів</td></tr>
+        <tr><th scope="row"><code>tuples(floats(0, 1), 2)</code><br><code>sets(integers(0, 9), 0, 5)</code></th><td>кортеж і множина; одне число означає точну довжину</td></tr>
+        <tr><th scope="row"><code>dicts(texts("abc", 1, 3), integers(0, 9), 0, 10)</code></th><td>словник: ключі, значення, кількість пар</td></tr>
+        <tr><th scope="row"><code>arrays(floats(-9, 9), 3, 4)</code></th><td>масив <code>numpy</code>: 3 рядки, 4 стовпці</td></tr>
+        <tr><th scope="row"><code>keyboard(5, "abc")</code></th><td>рядки, які програма прочитає через <code>input()</code>; порівнюється надруковане</td></tr>
+        <tr><th scope="row"><code>raises(ValueError, f(-1))</code></th><td>програма має відмовитися цим винятком</td></tr>
+      </table>
+      <p class="hint">У рядках працюють функції й класи еталона, звичайні функції Python, <code>math</code>, <code>string</code>, <code>random</code> і <code>datetime</code>, а також <code>np</code> і <code>pd</code>, якщо ці бібліотеки позначено. Дії через <code>|</code> виконуються в довільному порядку:</p>
+      <pre class="sample"># стек
+s = Stack()
+s.push(integers(0, 9)) | s.pop() | len(s)</pre>
+      <p class="hint">Система рівнянь. Доданок <code>50 * np.eye(n)</code> робить діагональ матриці великою, тож розв'язок завжди один і всі правильні програми дадуть те саме:</p>
+      <pre class="sample"># система рівнянь
+n = integers(1, 5)
+a = arrays(floats(-9, 9), n, n) + 50 * np.eye(n)
+solve(a, arrays(floats(-9, 9), n))</pre>
+      <p class="hint">Програма, яка читає дані з клавіатури:</p>
+      <pre class="sample"># програма з клавіатури
+n = integers(1, 6)
+keyboard(n, lists(integers(-9, 9), n))</pre>
+      <p class="hint">Правильних відповідей кілька? Останній рядок каже, що саме важливо. Коли порядок будь-який, порівнюйте впорядковане, а для відповіді з двома знаками округлене:</p>
+      <pre class="sample"># без повторів
+sorted(unique(lists(integers(0, 9), 0, 20)))</pre>
+      <pre class="sample"># середнє
+round(average(lists(floats(0, 5), 1, 20)), 2)</pre>
+      <p class="hint">Або запишіть умову, яку виконує кожна правильна відповідь. Еталон теж має виконати її на всіх прикладах.</p>
+      <pre class="sample"># місце для вставки
+seq = sorted(lists(integers(0, 9), 0, 8))
+x = integers(0, 9)
+i = search(x, seq)
+0 &lt;= i &lt;= len(seq) and seq[:i] + [x] + seq[i:] == sorted(seq + [x])</pre>
+      <p class="hint">Умову на зразок <code>all(x &gt; 0 for x in f(n))</code> виконує й порожній список, тому перевіряйте в ній і довжину. Якщо завдання дозволяє numpy чи pandas, порожня відповідь виконує умову, лише коли й еталон десь відповідає порожнім.</p>
+    </details>
+    <div class="field">
+      <label for="random_data">Опис</label>
+      <textarea id="random_data" name="random_data" rows="8" spellcheck="false">
+{{ fields.get("random_data", "") }}</textarea>
     </div>
   </fieldset>
 

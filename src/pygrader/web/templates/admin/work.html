@@ -1,5 +1,6 @@
 {% extends "base.html" %}
 {% import "_status.html" as st %}
+{% import "_random.html" as random %}
 {% from "admin/_code.html" import code_lines, reason %}
 {% block title %}Робота студента — PyGrader{% endblock %}
 {% block content %}
@@ -25,6 +26,13 @@
 {% if files and not task.published %}<p class="hint">Завдання вилучено або воно не завантажується, тому перевірити роботу знову не можна.</p>{% endif %}
 
 {% if earlier %}{% include "_earlier.html" %}{% endif %}
+
+{% if work.random_suite and work.random_suite.checks %}
+<section aria-labelledby="random-heading">
+  <h2 id="random-heading">Випадкові дані</h2>
+  {{ random.checks(work.random_suite, "Програма студента") }}
+</section>
+{% endif %}
 
 <section aria-labelledby="code-heading">
   <h2 id="code-heading">Код</h2>

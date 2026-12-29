@@ -14,7 +14,7 @@ from docker_fakes import FakeDocker
 from pygrader import random_suite
 from pygrader.container_pair import ContainerState, PairResult
 from pygrader.models import RandomSuiteResult, TaskSpec
-from pygrader.random_suite import run_checks
+from pygrader.random_suite import run_checks, why_dropped
 
 EXITED = ContainerState("exited", False, 0)
 RUNNING = ContainerState("running", False, 0)
@@ -237,3 +237,11 @@ def test_docker_gets_two_containers(monkeypatch: pytest.MonkeyPatch, tmp_path: P
     checks = [{"title": "f", "text": "f(1)", "line": 1, "uses": ["f"], "data": "AA=="}]
     result, error = run_checks(tmp_path, SPEC, checks, "image", contract=CONTRACT)
     assert error is None and result.passed == 1 and len(fake.called("run")) == 2
+
+
+def test_why_dropped() -> None:
+    assert why_dropped({"slow": 5}) == "еталон думав надто довго"
+    given = {"edge": 3, "refused:ValueError": 9, "object": 1, "later": 1}  # the last one is not known to this version
+    assert why_dropped(given) == (
+        "еталон відмовився, ValueError (9); відповідь «на межі» (3); еталон відповів об'єктом (1); later (1)"
+    )

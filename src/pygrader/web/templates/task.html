@@ -16,6 +16,9 @@
   <table class="rules-table">
     <tr><th scope="row">Видимі тести</th><td>{{ "%.0f"|format(task.weights.visible_tests) }} б. — у звіті видно кожен тест</td></tr>
     <tr><th scope="row">Приховані тести</th><td>{{ "%.0f"|format(task.weights.hidden_tests) }} б. — крайові випадки, у звіті лише кількість пройдених</td></tr>
+    {% if task.random_data %}
+    <tr><th scope="row">Випадкові дані</th><td>{{ "%.0f"|format(task.weights.random_data) }} б. — до {{ max_examples }} прикладів на кожну перевірку{% if checks %}: {{ checks | join(", ") }}{% endif %}</td></tr>
+    {% endif %}
     <tr><th scope="row">Стиль коду (Ruff)</th><td>{{ "%.0f"|format(task.weights.static_analysis) }} б. — мінус {{ "%.1f"|format(task.ruff_rules.penalty_per_issue) }} б. за кожне зауваження</td></tr>
     <tr><th scope="row">Обмеження</th><td>{{ task.limits.timeout_s }} с на запуск, {{ task.limits.memory_mb }} МіБ пам’яті</td></tr>
   </table>
