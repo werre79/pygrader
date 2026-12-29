@@ -323,6 +323,10 @@ def test_exception_is_an_answer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
     assert _said(raising, refuses, "def f(n): raise TypeError('no')")[1:] == ("TypeError: no", False)
     assert _said(raising, refuses, "def f(n): return n")[1:] == ("-3, без винятку", False)
     assert _said(raising, refuses, "def f(n): print(n)")[1:] == ("None, без винятку", False)
+    named = "class ValueError(Exception): pass\ndef f(n): raise ValueError('below')"  # as in any test, this is another class
+    assert _said(raising, refuses, named)[1:] == ("ValueError: below", False)
+    assert _said(raising, named, named)[1:] == ("виняток ValueError", True)  # here the reference has a class of its own
+    assert _said(f"raises(errors.ValueError, {text})", module + refuses, module + named)[1:] == ("виняток errors.ValueError", True)
 
     monkeypatch.syspath_prepend(tmp_path)
     (tmp_path / "typed_program.py").write_text("n = int(input('n = '))\nxs = input().split()\nprint(n * 2, xs)\n")

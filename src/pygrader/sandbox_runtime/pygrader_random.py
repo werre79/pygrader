@@ -580,13 +580,14 @@ class Block:
         self.lines = {"_typed": self.last_line}  # where each piece of data comes from
         self.ends: Mapping[float, int] = {}  # of ``floats`` in the latest example: see ``Source``
         self.raises: str | None = None
-        self.errors: set[str] = set()
+        self.errors: dict[str, type | None] = {}  # their names; a built-in one has to be the real class
         actions = _actions(last)
         if word == "raises":
             errors, value = value.args
             self.raises = ast.unparse(errors)
             named = errors.elts if isinstance(errors, ast.Tuple) else [errors]
-            self.errors = {_dotted(one).rpartition(".")[2] for one in named}
+            self.errors = {_dotted(one).rpartition(".")[2]: None for one in named}
+            self.errors |= {one.id: getattr(builtins, one.id, None) for one in named if isinstance(one, ast.Name) and one.id not in uses}
             actions = [value]
         self.scenario = len(actions) > 1
 
@@ -1189,7 +1190,7 @@ def _answer(
     except (Exception, SystemExit) as error:  # noqa: BLE001 - whatever the program raises is its answer
         if isinstance(error, UnexpectedObjectError):  # of the judge: ``f(x) + 1`` with an object that would do it
             return "object", "у відповіді об'єкт замість звичайних даних"
-        if any(cls.__name__ in block.errors for cls in type(error).__mro__):
+        if any(cls.__name__ in block.errors and block.errors[cls.__name__] in (None, cls) for cls in type(error).__mro__):
             return "ok", ("raised", block.raises)
         asked = _noted(block, notes, space)
         return "refused", _refusal(error) + (f" ({asked})" if asked else "")
