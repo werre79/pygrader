@@ -53,6 +53,7 @@ from pygrader.works import (
 MAX_SHOWN_LINES = 5000
 MAX_SHOWN_CHARS = 300_000
 MAX_SECONDS = 20.0  # that a page may spend on comparing; the next one goes on
+MAX_DOUBTS = 5
 _TONES = 8  # kinds of background for fragments, in style.css
 _HEADERS = {
     "Content-Security-Policy": (
@@ -66,6 +67,7 @@ _BLANKS = re.compile(
     "[\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180d\u180f\u2800\u3164\ufe00-\ufe0f\uffa0\U000e0100-\U000e01ef]"
 )
 _LINE_END = re.compile(r"\r\n|\r|\n")
+_FRACTION = re.compile(r"-?[0-9]+(?:\.[0-9]+(?:e[+-]?[0-9]+)?|e[+-]?[0-9]+)")
 
 
 # --- foreign text -----------------------------------------------------------------------------
@@ -227,6 +229,51 @@ def outdated(
     if published is None:
         return []
     return _gradable(settings, [work for work in works if work.task_version != published])
+
+
+@dataclass(frozen=True, slots=True)
+class Doubt:
+    """Works of several people that agree with each other and not with the reference."""
+
+    title: str
+    example: str
+    typed: bool
+    expected: str
+    got: str
+    works: list[GradingResult]  # one of each person, newest first
+
+
+def _passed_ordinary_tests(work: GradingResult) -> bool:
+    return all(suite and suite.passed == suite.total for suite in (work.visible_suite, work.hidden_suite))
+
+
+def _rounded(text: str) -> str:
+    """The same text for answers that differ in the last digits only: the judge takes them for equal too."""
+    return _FRACTION.sub(lambda found: f"{round(float(found.group()), 6) + 0.0:.6g}", text)
+
+
+def doubts(works: Iterable[GradingResult], published: int | None) -> list[Doubt]:
+    """Where the description of random data may be wrong and not the students, the most frequent first.
+
+    Works graded by another version do not count: the description may have been corrected since.
+    """
+    found: dict[tuple[str, str, str], Doubt] = {}
+    people: defaultdict[tuple[str, str, str], set[str]] = defaultdict(set)
+    for work in works:
+        if work.task_version != published or work.random_suite is None or not _passed_ordinary_tests(work):
+            continue
+        person = person_key(work.student_name, work.submission_id)
+        for check in work.random_suite.checks:
+            if check.got is None:  # right, or no answer at all
+                continue
+            example = check.example or ""
+            answer = check.title, example, _rounded(check.got)
+            doubt = Doubt(check.title, example, check.typed, check.expected or "", check.got, [])
+            if person not in people[answer]:
+                people[answer].add(person)
+                found.setdefault(answer, doubt).works.append(work)
+    several = [doubt for doubt in found.values() if len(doubt.works) > 1]
+    return sorted(several, key=lambda doubt: -len(doubt.works))[:MAX_DOUBTS]
 
 
 @dataclass(frozen=True, slots=True)
@@ -396,6 +443,7 @@ def build_works_router(templates: Jinja2Templates, works: Works, regrader: Regra
             with_code={w.submission_id for w in found if code_dir(settings, w.submission_id).is_dir()},
             gradable=len(_gradable(settings, found)) if task.published else 0,
             outdated=len(outdated(settings, found, version)),
+            doubts=doubts(found, version),
         )
 
     @router.get("/admin/submissions/{submission_id}", response_class=HTMLResponse)

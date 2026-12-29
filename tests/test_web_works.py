@@ -10,6 +10,7 @@ import shutil
 import sqlite3
 import threading
 import time
+import uuid
 from collections.abc import Iterator
 from dataclasses import replace
 from pathlib import Path
@@ -21,12 +22,18 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from test_admin import PASSWORD, login
 from test_regrading import CODE, HUNDRED, Lab, _zip
-from test_web import _DeferredExecutor, _healthy, plain
+from test_web import RIGHT, _DeferredExecutor, _healthy, plain, random_report
 
 from pygrader import grader
+from pygrader.models import (
+    GradingResult,
+    HiddenSuiteResult,
+    RandomCheckResult,
+    VisibleSuiteResult,
+)
 from pygrader.utils import cleanup_tree
 from pygrader.web.app import create_app
-from pygrader.web.works import plural, visible
+from pygrader.web.works import Doubt, doubts, plural, visible
 from pygrader.works import LEAST_FREE, code_dir, person_key
 
 UNKNOWN = "99999999-9999-4999-8999-999999999999"
@@ -226,6 +233,123 @@ def test_unknown_task_or_work(site: Site, path: str) -> None:
 
 def test_task_without_works(site: Site) -> None:
     assert "Робіт ще немає" in plain(site.page("/admin/works/lab"))
+
+
+# --- works that agree against the reference ---------------------------------------------------
+
+SEARCH = RandomCheckResult(
+    title="місце для вставки", status="failed", examples=100, wrong=30,
+    example="search(1, [1, 4])", got="1", expected="0",
+)  # fmt: skip
+TWO_OF_TWO = {"verdict": "OK", "duration_ms": 1, "passed": 2, "total": 2}
+
+
+def other(**changes: Any) -> RandomCheckResult:
+    return SEARCH.model_copy(update=changes)
+
+
+def report(*checks: RandomCheckResult, student: str = "Олена Коваль", **changes: Any) -> GradingResult:
+    """A work that passed all ordinary tests of the first version."""
+    fields = {
+        "submission_id": str(uuid.uuid4()),
+        "student_name": student,
+        "task_version": 1,
+        "visible_suite": VisibleSuiteResult(**TWO_OF_TWO),  # type: ignore[arg-type]
+        "hidden_suite": HiddenSuiteResult(**TWO_OF_TWO),  # type: ignore[arg-type]
+    }
+    return random_report(*checks, **{**fields, **changes})
+
+
+def test_two_people_with_one_answer() -> None:
+    marko, olena = report(SEARCH, RIGHT, student="Марко Лис"), report(RIGHT, SEARCH)
+    [doubt] = doubts([marko, report(RIGHT, student="Юлія Кос"), olena], 1)
+    assert doubt == Doubt("місце для вставки", "search(1, [1, 4])", False, "0", "1", [marko, olena])
+
+
+def test_most_frequent_doubts_come_first() -> None:
+    people = ["Олена Коваль", "Марко Лис", "Юлія Кос"]
+    works = [
+        report(*(other(title=f"перевірка {n}") for n in range(7) if n != 4 or person != "Марко Лис"), student=person)
+        for person in people[:2]
+    ]
+    works.append(report(other(title="перевірка 5"), student=people[2]))
+    found = doubts(works, 1)
+    assert [doubt.title for doubt in found] == [f"перевірка {n}" for n in (5, 0, 1, 2, 3)]
+    assert [len(doubt.works) for doubt in found] == [3, 2, 2, 2, 2]
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "same"),
+    [
+        ("0.30000000000000004", "0.3", True),
+        ("[-0.0, 1e-17, 2.5000000000000004e+20]", "[0.0, 0.0, 2.5e+20]", True),
+        ("3.0", "3", True),
+        ("0.301", "0.3", False),
+        ("1234567", "1234568", False),
+        ("[2, 1]", "[1, 2]", False),
+    ],
+)
+def test_answers_are_one_up_to_the_last_digits(first: str, second: str, same: bool) -> None:
+    """The judge compares fractions this way too."""
+    works = [report(other(got=first)), report(other(got=second), student="Марко Лис")]
+    assert [doubt.got for doubt in doubts(works, 1)] == [first] * same
+
+
+def test_one_person_twice_is_not_a_reason() -> None:
+    newer, older = report(SEARCH, student="коваль  ОЛЕНА"), report(SEARCH)
+    assert doubts([newer, older], 1) == []
+    marko = report(SEARCH, student="Марко Лис")
+    assert [doubt.works for doubt in doubts([newer, marko, older], 1)] == [[newer, marko]]
+
+
+@pytest.mark.parametrize(
+    ("check", "changes"),
+    [
+        (SEARCH, {"visible_suite": VisibleSuiteResult(**TWO_OF_TWO | {"passed": 1})}),  # type: ignore[arg-type]
+        (SEARCH, {"hidden_suite": HiddenSuiteResult(**TWO_OF_TWO | {"passed": 1})}),  # type: ignore[arg-type]
+        (SEARCH, {"hidden_suite": None}),
+        (SEARCH, {"task_version": 2}),
+        (SEARCH, {"random_suite": None}),
+        (other(got="2"), {}),
+        (other(example="search(2, [2, 4])"), {}),
+        (other(title="інша перевірка"), {}),
+        (other(got=None, note="не відповіла за 10 с", wrong=0), {}),
+        (other(status="passed", got=None, example=None, expected=None, wrong=0), {}),
+    ],
+)
+def test_what_does_not_count(check: RandomCheckResult, changes: dict[str, Any]) -> None:
+    works = [report(check, student="Марко Лис", **changes), report(SEARCH)]
+    assert doubts(works, 1) == []
+    hanging = other(got=None, note="не відповіла за 10 с", wrong=0)
+    assert doubts([report(hanging), report(hanging, student="Марко Лис")], 1) == []
+    assert doubts([report(SEARCH), report(SEARCH, student="Марко Лис")], None) == []  # there is nothing to correct
+
+
+def test_block_on_the_page(site: Site) -> None:
+    works = [report(SEARCH, RIGHT, task_id="lab"), report(RIGHT, SEARCH, task_id="lab", student="<b>Марко\u202e")]
+    site.storage.save_result(works[0])
+    assert "Перевірте опис" not in site.page("/admin/works/lab")
+    site.storage.save_result(works[1])
+    page = site.page("/admin/works/lab")
+    text = plain(page)
+    block = text[text.index("Перевірте опис") : text.index("Перевірити всі") if "Перевірити всі" in text else None]
+    assert "місце для вставки search(1, [1, 4]) Еталон: 0 2 роботи: 1" in block
+    assert "Якщо умова дозволяє таку відповідь" in block and "опублікуйте нову версію" in block
+    for work in works:
+        assert page.count(f'href="/admin/submissions/{work.submission_id}"') == 2  # in the block and in the list
+    assert 'href="/admin/tasks/lab/edit"' in page and "<b>Марко" not in page and "\u202e" not in page
+    site.publish(base=1)
+    assert "Перевірте опис" not in site.page("/admin/works/lab")
+
+
+def test_block_of_a_keyboard_program(site: Site) -> None:
+    typed = other(example="2\n\n5 7", typed=True, got="Сума:\n0", expected="Сума:\n12")
+    names = [f"Студент {letter}" for letter in "абвгдежзиклмн"]
+    for name in names:
+        site.storage.save_result(report(typed, task_id="lab", student=name))
+    text = plain(site.page("/admin/works/lab"))
+    assert "Введено з клавіатури: 2 (порожній рядок) 5 7 Еталон: Сума: 12 13 робіт: Сума: 0" in text
+    assert "і ще 3" in text and text.count("Студент н") == 2 and text.count("Студент а") == 1
 
 
 # --- one work ---------------------------------------------------------------------------------

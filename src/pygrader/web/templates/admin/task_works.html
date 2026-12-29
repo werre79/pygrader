@@ -1,5 +1,6 @@
 {% extends "base.html" %}
 {% import "_status.html" as st %}
+{% import "_random.html" as random %}
 {% block title %}Роботи: {{ task.title }} — PyGrader{% endblock %}
 {% macro regrade(scope, text) %}
 <form method="post" action="/admin/works/{{ task.task_id }}/regrade" class="inline-form">
@@ -21,6 +22,25 @@
 <p>{{ task.works | length | plural("робота", "роботи", "робіт") }} {{ task.students | plural("студента", "студентів", "студентів") }}</p>
 {% if not task.published %}
 <p class="notice notice-wait">Завдання вилучено або воно не завантажується, тому перевірити роботи знову не можна.</p>
+{% endif %}
+{% if doubts %}
+<section aria-labelledby="doubts-heading">
+  <h2 id="doubts-heading">Перевірте опис випадкових даних</h2>
+  <p>Роботи різних людей пройшли всі звичайні тести, але на цих прикладах відповіли однаково й не так, як еталон. Якщо умова дозволяє таку відповідь, <a href="/admin/tasks/{{ task.task_id }}/edit">виправте опис</a>, опублікуйте нову версію й перевірте роботи знову.</p>
+  <ul class="random-checks">
+    {% for doubt in doubts %}
+    <li>
+      <h3>{{ doubt.title | visible }}</h3>
+      {{ random.example(doubt) }}
+      <dl class="answers">
+        <dt>Еталон:</dt><dd><code>{{ random.lines(doubt.expected) }}</code></dd>
+        <dt>{{ doubt.works | length | plural("робота", "роботи", "робіт") }}:</dt><dd><code>{{ random.lines(doubt.got) }}</code></dd>
+      </dl>
+      <p class="hint">{% for work in doubt.works[:10] %}<a href="/admin/submissions/{{ work.submission_id }}">{{ work.student_name | visible }}</a>{% if not loop.last %}, {% endif %}{% endfor %}{% if doubt.works | length > 10 %} і ще {{ doubt.works | length - 10 }}{% endif %}</p>
+    </li>
+    {% endfor %}
+  </ul>
+</section>
 {% endif %}
 <div class="trial-actions">
   {% if gradable %}{{ regrade("all", "Перевірити всі (" ~ gradable ~ ")") }}{% endif %}
