@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 import threading
 import time
@@ -46,7 +47,7 @@ def _docker(*args: str) -> list[str]:
 
 def _left() -> tuple[list[str], list[str], list[Path]]:
     ours = "label=pygrader.managed=1"
-    folders = [p for p in Path("/tmp").glob(f"{RUN_DIR_PREFIX}*") if p.is_dir()]
+    folders = [p for p in Path("/tmp").glob(f"{RUN_DIR_PREFIX}{os.getpid()}_*") if p.is_dir()]  # other tests may run beside
     return _docker("ps", "-aq", "--filter", ours), _docker("volume", "ls", "-q", "--filter", ours), folders
 
 

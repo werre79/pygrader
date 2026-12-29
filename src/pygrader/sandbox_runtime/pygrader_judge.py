@@ -124,6 +124,7 @@ class StudentPeer(Places):
         self._sock = sock
         self._lock = threading.RLock()  # tests may call the submission from several threads
         self._left_s = self._budget_s = budget_s
+        self._enough_s: float | None = None  # see ``hurry``
         self.modules = modules if contract is None else contract["modules"]  # that the tests may import
         self.imported = imported_names(tests_dir)
         # ``reason`` is for whoever repairs the judge: never shown, it may quote a hidden test.
@@ -158,6 +159,10 @@ class StudentPeer(Places):
     @property
     def student_ms(self) -> int:
         return round((self._budget_s - self._left_s) * 1000)
+
+    def hurry(self, limit_ms: float | None) -> None:
+        """The submission has this time for all the questions from now on, and then it is broken off. ``None``: no limit."""
+        self._enough_s = None if limit_ms is None else self._left_s - limit_ms / 1000
 
     def is_busy(self) -> bool:
         """This thread is in the middle of a message: there can be no question to the submission now."""
@@ -734,6 +739,8 @@ class StudentPeer(Places):
             header["a"] = [self._lend(str(arg)) for arg in sys.argv]
         if self._new_test:
             self._new_test, header["t"] = False, 1
+        if self._enough_s is not None:
+            header["s"] = max(0.0, self._left_s - self._enough_s) + 0.01
         if query != "base":
             self._copies.clear()
         asked: frozenset[str] = frozenset()
@@ -743,9 +750,11 @@ class StudentPeer(Places):
                 asked = letters
             else:
                 self._answers.give(value, self._way_of, letters)
-        parts = self.message(value, route=origin[1][-1], q=query, **header)
+        parts, started = self.message(value, route=origin[1][-1], q=query, **header), wire.monotonic()
         try:
             reply = self._talk(parts)
+            if self._enough_s is not None and wire.monotonic() - started > header["s"]:
+                self._left_s = min(self._left_s, self._enough_s - 0.001)  # it is over, though short questions back do not count
             if self._answers is not None:
                 self._answers.asked = asked
             return self._read(reply, *origin)

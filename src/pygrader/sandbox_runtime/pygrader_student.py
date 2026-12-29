@@ -19,6 +19,7 @@ import io
 import operator
 import os
 import runpy
+import signal
 import socket
 import sys
 import threading
@@ -26,7 +27,7 @@ import time
 import traceback
 import types
 import typing
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import Any
 
 import pygrader_libraries as libraries
@@ -186,10 +187,15 @@ class _Bytes(io.RawIOBase):
         return size
 
 
+class _LateError(BaseException):
+    """The judge waits no longer. The submission catches every ``Exception``, perhaps."""
+
+
 class StudentSide(wire.Codec):
     def __init__(self, sock: socket.socket) -> None:
         super().__init__()
         self._sock = sock
+        self._deadline = 0.0  # of the present question, if it has one
         self._lock = threading.RLock()  # the submission may start threads that call back
         self._objects: list[object] = []
         self._ids: dict[int, int] = {}
@@ -470,6 +476,8 @@ class StudentSide(wire.Codec):
                 error = self._dec(message["x"]["e"], 0) if "x" in message else None
             finally:
                 wire.REPLACED.show(shown)
+        if self._deadline and wire.monotonic() > self._deadline:
+            raise _LateError
         if "stop" in message:
             raise StopIteration
         if error is not None:
@@ -514,9 +522,32 @@ class StudentSide(wire.Codec):
         with wire.Room(-wire.FRAMES):
             shown = wire.REPLACED.show(True)  # from here on the code of the submission runs
             try:
-                return self._perform(query, name, target, value)
+                with self._hurry(message["s"]) if "s" in message else contextlib.nullcontext():
+                    return self._perform(query, name, target, value)
+            except _LateError:
+                raise TimeoutError("there was no answer in time") from None
             finally:
                 wire.REPLACED.show(shown)
+
+    @contextlib.contextmanager
+    def _hurry(self, seconds: float) -> Iterator[None]:
+        """Break the code of the submission off after this time. Only a trial run asks for it, about the reference."""
+
+        def ring(_number: int, frame: types.FrameType | None) -> None:
+            while frame is not None and frame.f_code is not StudentSide.ask.__code__:  # never in the middle of a message
+                if frame.f_code is StudentSide._perform.__code__:
+                    raise _LateError
+                frame = frame.f_back
+
+        outer, self._deadline = self._deadline, wire.monotonic() + seconds  # a function of a test may ask in the middle
+        before = signal.signal(signal.SIGALRM, ring)
+        left = signal.setitimer(signal.ITIMER_REAL, seconds, 0.05)  # again and again: a bare ``except:`` catches this too
+        try:
+            yield
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, *left)
+            signal.signal(signal.SIGALRM, before or signal.SIG_DFL)
+            self._deadline = outer
 
     def _perform(self, query: str, name: str, target: Any, value: Any) -> Any:
         if query == "call":

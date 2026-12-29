@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
 from local_pair import Trial, outcomes, run_local, run_random, write_files
 from pygrader_random import restore, store
 
@@ -284,6 +286,22 @@ def test_reference_that_hangs(tmp_path: Path) -> None:
     job = {"mode": "make", "checks": checks, "only": [0], "seed": "1", "count": 100, "budget_ms": 100}
     report = run_random(folder, job, budget_s=1)
     assert report["state"] == "timeout" and report["random"] == {"0": {"broke_on": "f(5)"}}
+
+
+@pytest.mark.parametrize("loop", [
+    "pass", "round(x, 3)", "s.append(x) if len(s) < 5 else None", "time.sleep(0.01)", "sum(range(1000))",
+    "\n        try: x.missing\n        except Exception: x = float(x)", "\n        try: x.missing\n        except: x = float(x)",
+    "ask(x)", "s.append(ask(x)) if not s else None",
+])
+def test_reference_that_hangs_on_close_numbers(tmp_path: Path, loop: str) -> None:
+    """A trifle is added to the numbers by the system, so it also has to stop the loop that never ends then."""
+    code = f"import time\ndef g(x): return x\ndef f(x, ask=len):\n    s = []\n    while x > 5 and 2 * x != int(2 * x): {loop}\n    return x"
+    call = "f(integers(0, 12) / 2, lambda x: g(x))" if "ask(" in loop else "f(integers(0, 12) / 2)"
+    start = time.perf_counter()
+    trial = Trial(tmp_path, f"{call}\n\nf(integers(1, 5), abs)", code)
+    made, after = trial.made["random"]["0"], trial.made["random"]["1"]
+    assert (made["examples"], made["dropped"]) == (10, {"stuck": 3}) and after["examples"] == 5  # 5.0, 5.5 and 6.0
+    assert time.perf_counter() - start < 6 and trial.results(code) == [{"examples": 10, "wrong": 0}, {"examples": 5, "wrong": 0}]
 
 
 def test_line_with_a_mistake(tmp_path: Path) -> None:

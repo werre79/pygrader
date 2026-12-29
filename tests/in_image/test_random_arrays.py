@@ -201,6 +201,37 @@ def test_edge_in_arrays_and_tables() -> None:
     assert record.dropped == {"edge": 1} and len(record.examples) == 1
 
 
+@pytest.mark.parametrize(("text", "function"), [
+    ("f(one_of(np.array([11.8, 9.1, 20.9]), np.array([2.5, 4.0, 7.5])))", lambda xs: bool(xs[2] - xs[0] - xs[1] == 0)),
+    ("f(np.array([one_of([11.8, 9.1, 20.9], [2.5, 4.0, 7.5])]))", lambda xs: bool(xs[0, 2] - xs[0, 0] - xs[0, 1] == 0)),
+    ("f(pd.DataFrame({'a': one_of([11.8, 9.1, 20.9], [2.5, 4.0, 7.5])}))", lambda t: bool(t['a'][2] - t['a'][0] - t['a'][1] == 0)),
+    ("f(pd.Series(one_of([11.8, 9.1, 20.9], [2.5, 4.0, 7.5])))", lambda xs: bool(xs[2] - xs[0] - xs[1] == 0)),
+    ("f(np.array(one_of([0.1, 0.0, 0.5, 0.2], [1.5, 1.5, 1.5, 2.5])))", lambda xs: bool(xs[:3].mean() == xs[3])),
+], ids=["array", "rows", "table", "series", "mean"])
+def test_relation_that_rounding_hides(text: str, function: Callable[..., Any]) -> None:
+    """11.8 + 9.1 is 20.9, but 20.9 - 11.8 - 9.1 is not quite zero."""
+    record = _record(text, function)
+    assert record.dropped == {"edge": 1} and len(record.examples) == 1
+
+
+def test_matrix_without_an_inverse() -> None:
+    """From some of them rounding hides that they have none, and numpy gives numbers instead of a mistake."""
+    hidden, seen, usual = "[[3, 9], [5, 15]]", "[[1, 1], [1, 1]]", "[[1, 2], [0, 1]], [[2, 1], [1, 1]]"
+    for kind in ("np.array(one_of({}))", "[np.array(one_of({})), 5][0]", "np.array(one_of({}), dtype=float)", "np.array(one_of({})) / 10"):
+        record = _record(f"f({kind.format(f'{hidden}, {seen}, {usual}')})", lambda a: np.linalg.solve(a, np.array([1, 2])))
+        why = "edge" if "float" in kind or "/" in kind else "hidden"  # a trifle in the numbers already tells it
+        assert record.dropped == {"refused:LinAlgError": 1, why: 1} and len(record.examples) == 2, kind
+    record = _record(f"a = np.array(one_of({hidden}, {seen}, {usual}))\nnp.allclose(a @ f(a), [1, 2])", lambda a: np.linalg.solve(a, np.array([1, 2])))
+    assert record.dropped == {"refused:LinAlgError": 1, "hidden": 1} and len(record.examples) == 2
+
+
+def test_rows_without_an_inverse_where_rounding_hides_nothing() -> None:
+    """All the weights of the refused example are zero. The mean of two equal rows is as good as any other."""
+    rows = "np.array(one_of([[5, 0], [3, 0]], [[4, 2], [4, 2]], [[4, 2], [3, 1]]))"
+    record = _record(f"f({rows})", lambda a: np.average(a[:, 0], weights=a[:, 1]))
+    assert record.dropped == {"refused:ZeroDivisionError": 1} and len(record.examples) == 2
+
+
 def test_changed_array_and_table() -> None:
     def add(xs: Any) -> None:
         xs[0] += 1

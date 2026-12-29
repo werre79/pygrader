@@ -307,9 +307,9 @@ def test_typed_lines() -> None:
 
 @pytest.mark.parametrize(("line", "condition"), [
     ("0 <= i <= 2", True), ("abs(f(1)) < 0.001", True), ("f(1) == 2", True), ("i in (1, 2)", True),
-    ("i == 1 or i == 2", True), ("not i", True),
+    ("i == 1 or i == 2", True), ("not i", True), ("all(x > 0 for x in f(1))", True), ("(f(1) > 0).all()", True), ("np.array_equal(f(1), [1])", True),
     # the answers to these may well be False
-    ("i", False), ("f(1)", False), ("bool(i > 2)", False), ("f(1) == f(2)", False), ("i < f(3)", False), ("5 in f(1)", False),
+    ("i", False), ("f(1)", False), ("bool(i > 2)", False), ("f(1) == f(2)", False), ("i < f(3)", False), ("5 in f(1)", False), ("any(x > 0 for x in f(1))", False),
 ])
 def test_conditions(line: str, condition: bool) -> None:
     assert _block(f"i = f(0)\n{line}").condition is condition
