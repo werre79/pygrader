@@ -1080,3 +1080,5 @@ def test_check_prints_random_data() -> None:
     ]
     stopped = result.model_copy(update={"random_suite": None, "status": "TIMEOUT"})  # by the ordinary tests
     assert "random=5.00" in _format_check_report(stopped) and "Random Suite" not in _format_check_report(stopped)
+    usual = TaskWeights(visible_tests=40, hidden_tests=40, static_analysis=20)  # a task without random data
+    assert "andom" not in _format_check_report(result.model_copy(update={"random_suite": None, "weights": usual}))
