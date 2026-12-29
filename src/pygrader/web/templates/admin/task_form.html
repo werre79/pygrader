@@ -134,7 +134,7 @@ top_k(xs, integers(1, len(xs)))</pre>
         <tr><th scope="row"><code>tuples(floats(0, 1), 2)</code><br><code>sets(integers(0, 9), 0, 5)</code></th><td>кортеж і множина; одне число означає точну довжину</td></tr>
         <tr><th scope="row"><code>dicts(texts("abc", 1, 3), integers(0, 9), 0, 10)</code></th><td>словник: ключі, значення, кількість пар</td></tr>
         <tr><th scope="row"><code>arrays(floats(-9, 9), 3, 4)</code></th><td>масив <code>numpy</code>: 3 рядки, 4 стовпці</td></tr>
-        <tr><th scope="row"><code>keyboard(5, "abc")</code></th><td>рядки, які програма прочитає через <code>input()</code>; порівнюється надруковане</td></tr>
+        <tr><th scope="row"><code>keyboard(5, "abc")</code></th><td>рядки, які програма прочитає через <code>input()</code>; порівнюється надруковане, крім запрошень перед читанням</td></tr>
         <tr><th scope="row"><code>raises(ValueError, f(-1))</code></th><td>програма має відмовитися цим винятком</td></tr>
       </table>
       <p class="hint">У рядках працюють функції й класи еталона, звичайні функції Python, <code>math</code>, <code>string</code>, <code>random</code> і <code>datetime</code>, а також <code>np</code> і <code>pd</code>, якщо ці бібліотеки позначено. Дії через <code>|</code> виконуються в довільному порядку:</p>

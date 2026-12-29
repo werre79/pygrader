@@ -63,6 +63,8 @@ class _RecordedCheck(BaseModel):
     uses: list[str]
     examples: int
     typed: bool  # the program reads the examples from the keyboard
+    asks: str  # what the reference prints before it reads a line and a program may say in other words
+    tells: str  # the same, but it differs from one example to another, so it is compared
     dropped: dict[str, int]  # {"refused:ValueError": 36}: examples that nobody is asked about
     refusal: str
     edge: str  # the simplest example that is left out because a trifle in it changes the answer

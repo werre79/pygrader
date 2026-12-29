@@ -4,17 +4,21 @@ from __future__ import annotations
 
 import base64
 import collections
+import contextlib
 import datetime
 import decimal
 import fractions
+import importlib
 import itertools
 import json
 import math
 import time
 import types
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+import pygrader_random
 import pytest
 from pygrader_proxies import StudentGoneError
 from pygrader_random import (
@@ -23,6 +27,8 @@ from pygrader_random import (
     LineError,
     Record,
     Rule,
+    _asks,
+    _compare,
     agree,
     ask,
     case_size,
@@ -45,9 +51,9 @@ def _uses(program: types.ModuleType, text: str) -> list[str]:
     return [name for name in vars(program) if name[0] != "_" and name in text]
 
 
-def _record(text: str, code: str, *, count: int = 100, budget_ms: float = 1000, spent_ms: Any = lambda: 0.0) -> Record:
+def _record(text: str, code: str, *, count: int = 100, budget_ms: float = 1000, spent_ms: Any = lambda: 0.0, seed: str = "task 1") -> Record:
     program = _program(code)
-    return Record(Block(text, _uses(program, text), 1), "task 1", count, program, budget_ms, spent_ms).make()
+    return Record(Block(text, _uses(program, text), 1), seed, count, program, budget_ms, spent_ms).make()
 
 
 def _said(text: str, reference: str, program: str) -> tuple[str, str, bool]:
@@ -339,6 +345,152 @@ def test_exception_is_an_answer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
     assert [said(block, one) for one in got] == [
         "8 ['1', '2']", "8 ['1', '2']", "ZeroDivisionError: division by zero", "EOFError: EOF when reading a line"]
     assert input.__module__ == "builtins" and input.__name__ == "input"  # everything is back
+
+
+@pytest.fixture
+def typed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Callable[..., Any]:
+    """``typed(line, reference)`` makes a record for a program that reads lines, and gives a function that
+    compares other programs with it: ``{"examples": 100, "wrong": 2, "example": ..., ...}``."""
+    monkeypatch.syspath_prepend(tmp_path)
+    numbers = itertools.count()
+
+    def module(code: str) -> types.SimpleNamespace:
+        name = f"typed_{next(numbers)}"
+        (tmp_path / f"{name}.py").write_text(code)
+        importlib.invalidate_caches()
+        return types.SimpleNamespace(__name__=name)
+
+    def make(text: str, reference: str) -> Callable[[str], dict[str, Any]]:
+        record = Record(Block(text, [], 1), "task 1", 100, module(reference), 1000, lambda: 0.0).make()
+        assert record.examples
+
+        def compare(code: str) -> dict[str, Any]:
+            result: dict[str, Any] = {}
+            with contextlib.suppress(pytest.fail.Exception, StudentGoneError):
+                _compare({"text": text, "uses": [], "line": 1, "data": store(record)}, module(code).__name__, result)
+            return result
+
+        assert not compare(reference)["wrong"]
+        compare.record = record  # type: ignore[attr-defined]
+        return compare
+
+    return make
+
+
+SUM = "n = int(ask('n = '))\ns = 0\nfor i in range(n):\n    s += int(ask(f'Число {i + 1}:'))\nprint('Сума:', s)\n"
+ASKED = "def ask(text):\n    print(text)\n    return input()\n" + SUM
+PROMPTS = {
+    "input": "ask = input\n" + SUM,
+    "print": ASKED,
+    "print, on one line": ASKED.replace("print(text)", "print(text, end=' ')"),
+    "print, a title": "print('Сума чисел')\nprint('-' * 10)\n" + ASKED,
+    "print, with the data": ASKED.replace("s = 0", "s = 0\nprint(f'Введіть {n} чисел')").replace("{i + 1}:", "{i + 1} з {n}, зараз {s}:"),
+    "print, another way to read": "import sys\n" + ASKED.replace("input()", "sys.stdin.readline()"),
+    "print, everything is read at once": "import sys\nprint('Введіть числа')\nprint('Сума:', sum(map(int, sys.stdin.read().split()[1:])))",
+    "print, line after line": "import sys\nprint('Введіть числа')\nn, *xs = [int(line) for line in sys.stdin]\nprint('Сума:', sum(xs))",
+    "nothing": "print('Сума:', sum(int(input()) for _ in range(int(input()))))",
+}
+
+
+@pytest.mark.parametrize("reference", ["input", "print", "print, a title", "nothing"])
+@pytest.mark.parametrize("text", ["n = integers(1, 4)\nkeyboard(n, *lists(integers(-9, 9), n))", "keyboard(3, 4, -2, 9)", "keyboard(one_of([2, 5, 6], [3, 1, 1, 1]))"])
+def test_words_that_ask_for_a_line_are_not_compared(typed: Callable[..., Any], text: str, reference: str) -> None:
+    """``input("n = ")``, or ``print("n = ")`` before it: a statement seldom says which."""
+    text = text.replace("keyboard(one_of", "keyboard(*one_of")
+    compare = typed(text, PROMPTS[reference])
+    assert {title: compare(code)["wrong"] for title, code in PROMPTS.items()} == dict.fromkeys(PROMPTS, 0)
+    wrong = {
+        "in the loop": ASKED.replace("\nprint('Сума:', s)", "\n    print('Сума:', s)"),
+        "in the loop, no words": "s = 0\nfor _ in range(int(input())):\n    s += int(input())\n    print(s)\nprint('Сума:', s)",
+        "says nothing": ASKED.replace("\nprint('Сума:', s)", ""),
+        "another word at the end": ASKED + "print('Кінець')",
+        "without the last number": ASKED.replace("range(n)", "range(n - 1)"),
+        "it does not wait for the numbers": ASKED.replace("print('Сума:', s)", "").replace("s = 0", "s = 0\nprint('Сума:', s)"),
+    }
+    assert {title for title, code in wrong.items() if not compare(code)["wrong"]} == set()
+
+
+def test_what_is_shown_has_no_words_that_ask(typed: Callable[..., Any]) -> None:
+    compare = typed("n = integers(1, 4)\nkeyboard(n, *lists(integers(-9, 9), n))", ASKED)
+    bad = compare(ASKED.replace("range(n)", "range(n - 1)"))
+    assert bad["example"].startswith("1\n") and bad["got"] == "Сума: 0" and bad["expected"].startswith("Сума: ")
+    assert compare("n = input('n = ')")["got"] == "нічого не надруковано"
+    assert compare("print('Скільки чисел?')\nn = input()")["got"] == "нічого, крім запрошень до вводу"
+    assert compare("print('Скільки чисел?')\nn = int(input()) / 0")["got"] == "ZeroDivisionError: division by zero"
+
+
+DIALOGUE = "while n := int(input({!r})):\n    print('парне' if n % 2 == {} else 'непарне')\n"
+
+
+@pytest.mark.parametrize(("text", "end"), [
+    ("keyboard(*lists(integers(1, 9), 1, 6), 0)", ""), ("keyboard(4, 7, 2, 0)", ""), ("keyboard(*lists(integers(1, 9), 1, 6), 0)", "print('Кінець')\n"),
+    ("keyboard(*lists(integers(1, 9), 30), 0)", ""),
+])
+def test_answers_between_two_lines_are_compared(typed: Callable[..., Any], text: str, end: str) -> None:
+    """A dialogue: the program answers to every line before it reads the next one."""
+    compare = typed(text, DIALOGUE.format("n = ", 0) + end)
+    ask = "def ask():\n    print({})\n    return input()\n"
+    for words in ("'Введіть число'", "'Число', end=': '", "'непарне чи парне?'", "'-' * 9 + '\\n>'"):
+        assert not compare(ask.format(words) + DIALOGUE.format("", 0).replace("input('')", "ask()") + end)["wrong"], words
+    all_at_once = "import sys\nprint('Введіть числа')\nfor n in map(int, sys.stdin.read().split()[:-1]):\n    print('парне' if n % 2 == 0 else 'непарне')\n"
+    assert not compare(all_at_once + end)["wrong"]
+    for wrong in (DIALOGUE.format("", 1), DIALOGUE.format("", 0).replace("    print(", "    print('парне', "), DIALOGUE.format("", 0).replace("    print(", "    if n > 3: print(")):
+        assert compare(wrong + end)["wrong"], wrong
+        assert compare("print('Числа')\n" + wrong + end)["wrong"], wrong
+
+
+def test_program_has_no_two_ways_to_be_right(typed: Callable[..., Any]) -> None:
+    """Whether a line asks for something is decided once for all examples, or a program would hide its guesses so."""
+    compare = typed("keyboard(integers(0, 19))", "n = int(input())\nprint(n)\nif n % 2: print(n)")
+    guess = "import sys\nn = int(input())\nfor _ in range(n): sys.stdin.read()\nprint(n)\nsys.stdin.read()\nprint(n)"
+    assert compare(guess)["wrong"] == 10
+
+
+def test_the_last_line_alone_is_not_enough(typed: Callable[..., Any]) -> None:
+    """The reference prints nothing else than what looks like a question, so all of it is compared."""
+    compare = typed("keyboard(texts('ab', 1, 3))", "print('Вітаю!')\ninput()")
+    assert _asks([one.answers for one in compare.record.examples])[0] == ""
+    assert compare("input()")["wrong"] == compare("print('Бувай!')\ninput()")["wrong"] == compare("print('Вітаю')\ninput()")["wrong"] == 14
+    assert compare("input('Як звати?')\nprint('Вітаю!')")["wrong"] == 0
+
+
+def test_teacher_is_told_what_is_not_compared(typed: Callable[..., Any]) -> None:
+    def told(text: str, reference: str) -> tuple[str, str]:
+        return _asks([one.answers for one in typed(text, reference).record.examples])
+
+    text = "n = integers(1, 4)\nkeyboard(n, *lists(integers(-9, 9), n))"
+    assert told(text, PROMPTS["input"]) == told(text, PROMPTS["nothing"]) == ("", "")
+    assert told("keyboard(3, 4)", "print('Два числа')\nprint(int(input()) + int(input()))") == ("«Два числа»", "")
+    assert told(text, PROMPTS["print, a title"]) == ("«Сума чисел», «----------», «n =» і ще 4", "")
+    assert told("keyboard(4, 7, 0)", DIALOGUE.format("", 0) + "print('Кінець')") == ("«парне», «непарне»", "")  # one example cannot tell
+    assert told("keyboard(one_of(4, 7), 0)", DIALOGUE.format("", 0) + "print('Кінець')") == ("", "«парне», «непарне»")
+    assert told("keyboard(5)", "print()\nprint('\\x1b' + 'а' * 99)\nprint(input())") == ("«\\x1b" + "а" * 31 + " ... " + "а" * 20 + "»", "")
+    # a program without these words would lose, and nobody else can say whether they are an answer
+    asked, compared = told(text, PROMPTS["print, with the data"])
+    assert asked == "«n =»" and compared.startswith("«Введіть 1 чисел», «Число 1 з 1, зараз 0:» і ще ")
+    assert told("keyboard(texts('ab', 1, 3))", "print('Вітаю!')\ninput()") == ("", "«Вітаю!»")
+
+
+def test_much_text_is_not_kept(typed: Callable[..., Any], monkeypatch: pytest.MonkeyPatch) -> None:
+    kept, compared = [], pygrader_random._as_it_asks
+    monkeypatch.setattr("pygrader_random._as_it_asks", lambda texts, *rest: kept.extend(texts) or compared(texts, *rest))
+    compare = typed("keyboard(integers(0, 9))", "print('Квадрат:', int(input()) ** 2)")
+    square = "n = int(input())\nprint('Квадрат:', n ** 2{})"
+    assert compare(square.format(", ' ' * 100_000"))["wrong"] == 0
+    after = compare(square.format(", ' ' * 100_000, 1"))
+    assert after["wrong"] == 10 and after["got"].startswith("Квадрат: 0 ")
+    assert compare("print('?\\n' * 500_000)\n" + square.format(""))["wrong"] == 10
+    assert len(kept) == 40 and max(len(value[1]) for [(_, value)] in kept) < 11_000
+
+
+def test_wrong_answers_before_the_program_is_gone(typed: Callable[..., Any]) -> None:
+    compare = typed("keyboard(integers(1, 20))", "print('Квадрат:', int(input()) ** 2)")
+    dies = "from pygrader_proxies import StudentGoneError\nprint('n?')\nn = int(input())\nif n > 9: raise StudentGoneError('it hangs')\nprint('Квадрат:', n ** {})"
+    result = compare(dies.format(2))
+    assert (result["wrong"], result["broke_on"], result["expected"]) == (0, "10", "Квадрат: 100")
+    result = compare(dies.format(3))
+    assert (result["example"], result["got"], result["expected"], result["broke_on"]) == ("2", "Квадрат: 8", "Квадрат: 4", "10")
+    assert 0 < result["wrong"] < 9
 
 
 def test_gone_program_is_no_answer() -> None:
@@ -772,6 +924,30 @@ def test_condition_that_a_hidden_corner_breaks() -> None:
     seen, hidden, usual = "[[1, 1, 1], [1, 1, 2], [1, 1, 3]]", "[[49, 1, 1], [49, 1, 2], [3, 4, 5]]", "[[2, 1, 1], [1, 3, 2], [1, 0, 4]]"
     record = _record(text.format(f"{seen}, {hidden}, {usual}"), LU)
     assert record.dropped == {"refused:ValueError": 1, "hidden": 1} and len(record.examples) == 1
+
+
+ANGLE = "import math\ndef f(a, b): return abs(math.degrees(math.atan2(a[0] * b[1] - a[1] * b[0], a[0] * b[0] + a[1] * b[1])))"
+COSINE = """import math
+def f(a, b):
+    k = (a[0] * b[0] + a[1] * b[1]) / (math.hypot(*a) * math.hypot(*b))
+    return math.degrees(math.acos(max(-1, min(1, k))))"""
+DEVIATION = "import math\ndef f(x):\n    m = sum(x) / len(x)\n    return {}math.sqrt(sum((i - m) ** 2 for i in x) / len(x))"
+SQUARES = "import math\ndef f(x): return {}math.sqrt(max(0, sum(i * i for i in x) / len(x) - (sum(x) / len(x)) ** 2))"
+
+
+@pytest.mark.parametrize(("text", "one", "other", "wrong"), [
+    ("f(lists(floats(150, 200), 1, 15))", DEVIATION.format(""), SQUARES.format(""), DEVIATION.replace("/ len(x))", "/ max(1, len(x) - 1))").format("")),
+    ("f(lists(floats(-9, 9), 1, 15))", DEVIATION.format("m, "), SQUARES.format("sum(x) / len(x), "), DEVIATION.format("m, 0 * ")),
+    ("f((integers(1, 9), integers(-9, 9)), (integers(1, 9), integers(-9, 9)))", ANGLE, COSINE, ANGLE.replace("abs(", "0.99999 * abs(")),
+    ("f((floats(1, 9), floats(-9, 9)), (floats(1, 9), floats(-9, 9)))", ANGLE, COSINE, ANGLE.replace("abs(", "1e-4 + abs(")),
+])  # fmt: skip
+def test_root_of_what_rounding_leaves(text: str, one: str, other: str, wrong: str) -> None:
+    """The deviation of five equal numbers is 0.0 or 0.0000019, the angle between (1, 1) and (4, 4) is 0.0 or 0.0000012."""
+    for seed in range(4):
+        for reference, program in ((one, other), (other, one)):
+            record = _record(text, reference, seed=f"root {seed}")
+            assert len(record.examples) > 80 and _wrong(record, program) == 0, (seed, reference)
+            assert _wrong(record, wrong) > 0
 
 
 def test_empty_cells_are_not_huge() -> None:

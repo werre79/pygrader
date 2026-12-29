@@ -227,6 +227,18 @@ def test_objects_do_not_agree(tmp_path: Path) -> None:
     assert thing["wrong"] == thing["examples"] == built["wrong"] and (thing["got"], built["got"]) == ("об'єкт Yes", "-5")
 
 
+def test_words_that_ask_for_a_line_are_not_compared(tmp_path: Path) -> None:
+    code = "def ask(text):\n    print(text)\n    return int(input())\nn = ask({!r})\nxs = [ask('Число:') for _ in range(n)]\nprint('Сума:', sum(xs))"
+    trial = Trial(tmp_path, "n = integers(1, 2)\nkeyboard(n, *lists(integers(0, 2), n))", code.format("Скільки чисел?"))
+    assert (trial.made["random"]["0"]["asks"], trial.made["random"]["0"]["tells"]) == ("«Скільки чисел?», «Число:»", "") and trial.made["random"]["0"]["shown"][0][1] == "Скільки чисел?\nЧисло:\nСума: 0"
+    [other], [quiet] = trial.results(code.format("n = ")), trial.results("n = int(input())\nprint('Сума:', sum(int(input()) for _ in range(n)))")
+    assert other["examples"] == 12 and other["wrong"] == quiet["wrong"] == 0
+    for reads in ("[int(line) for line in sys.stdin]", "map(int, sys.stdin.read().split())"):
+        assert trial.results(f"import sys\nprint('Введіть числа')\nn, *xs = {reads}\nprint('Сума:', sum(xs))")[0]["wrong"] == 0
+    [bad] = trial.results(code.format("n = ").replace("sum(xs)", "sum(xs[1:])"))
+    assert (bad["wrong"], bad["example"], bad["got"], bad["expected"]) == (8, "1\n1", "Сума: 0", "Сума: 1")
+
+
 def test_small_answers_beside_big_data(tmp_path: Path) -> None:
     text = "f(floats(4e14, 8e14))\n\nkeyboard(floats(4e14, 8e14))\n\nf(integers(1, 9))"
     code = "def f(x): return 6.626e-34 * x{0}\nif __name__ == '__main__': print('E =', f(float(input())))"

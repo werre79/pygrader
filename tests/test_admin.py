@@ -392,12 +392,14 @@ def test_trial_shows_examples(admin: SimpleNamespace) -> None:
 
 def test_trial_of_a_program_with_a_keyboard(admin: SimpleNamespace) -> None:
     record = json.loads(json.dumps(RECORD))
-    record["checks"] = [record["checks"][0] | {"typed": True, "stopped": "few", "shown": [["2\n\n5", "сума\n7"]]}]
+    record["checks"] = [record["checks"][0] | {"typed": True, "asks": "«n =», «<b>число</b>»", "tells": "«Введіть 3 чисел»", "stopped": "few", "shown": [["2\n\n5", "сума\n7"]]}]
     page = tried(admin, FIRST, record=record, status="PASSED", score=100.0)
     assert "2<br><span" in page and "сума<br>7" in page
     text = plain(page)
     assert "Введено з клавіатури Надруковано 2 (порожній рядок) 5 сума 7" in text
     assert "стільки різних" in text and "годинник" not in text
+    assert "Не порівнюється «n =», «<b>число</b>»: еталон друкує це перед читанням у кожному прикладі" in text and "<b>число" not in page
+    assert "Порівнюється й те, що еталон друкує перед читанням: «Введіть 3 чисел». Якщо це запрошення, перенесіть його в input(...)" in text
 
 
 def test_trial_says_what_is_wrong(admin: SimpleNamespace) -> None:

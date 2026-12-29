@@ -1089,10 +1089,27 @@ def _refusal(error: BaseException) -> str:
     return describe(error)[:1000]
 
 
+class _Keyboard(io.StringIO):
+    """The lines that are typed in. ``cuts`` says how much of ``out`` was there each time the program read."""
+
+    def __init__(self, lines: Iterable[str], out: io.StringIO) -> None:
+        super().__init__("".join(f"{line}\n" for line in lines))
+        self.out = out
+        self.cuts: list[int] = []
+
+    def read(self, *size: Any) -> str:
+        self.cuts.append(self.out.tell())
+        return super().read(*size)
+
+    def readline(self, *size: Any) -> str:
+        self.cuts.append(self.out.tell())
+        return super().readline(*size)
+
+
 @contextlib.contextmanager
-def _typing(lines: Iterable[str]) -> Iterator[None]:
+def _typing(lines: Iterable[str], out: io.StringIO) -> Iterator[list[int]]:
     """Meanwhile ``input()`` and ``sys.stdin`` of the program have these lines and nothing more."""
-    typed = io.StringIO("".join(f"{line}\n" for line in lines))
+    typed = _Keyboard(lines, out)
 
     def read(_prompt: object = "", /) -> str:
         line = typed.readline()
@@ -1103,12 +1120,12 @@ def _typing(lines: Iterable[str]) -> Iterator[None]:
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(sys, "stdin", typed)
         patch.setattr(builtins, "input", read)
-        yield
+        yield typed.cuts
 
 
 def _typed(lines: list[str], name: str, out: io.StringIO) -> tuple[str, Any]:
     """What a program prints when these lines are typed in for it."""
-    with _typing(lines):
+    with _typing(lines, out) as cuts:
         try:
             runpy.run_module(name, run_name="__main__")
         except SystemExit:
@@ -1117,7 +1134,105 @@ def _typed(lines: list[str], name: str, out: io.StringIO) -> tuple[str, Any]:
             raise
         except Exception as error:  # noqa: BLE001 - whatever the program raises is its answer
             return "refused", _refusal(error)
-    return "ok", ("printed", out.getvalue(), "")
+    return "ok", ("printed", out.getvalue(), "", cuts)
+
+
+def _pieces(given: Sequence[Answers]) -> list[list[list[str]]]:
+    """For each example the lines that a program has printed before each time it read something, and after the last one."""
+    found = []
+    for [(_, value)] in given:
+        text, cuts = (value[1], value[3]) if _mark(value) == "printed" else ("", [])
+        found.append([text[start:end].splitlines() for start, end in itertools.pairwise([0, *cuts, len(text)])])
+    return found
+
+
+def _take_prompts(pieces: list[list[list[str]]]) -> list[str]:
+    """Take away what is printed before the program reads, the same in all examples: ``print("n = ")``, a title."""
+    asked = []
+    for number in range(max(map(len, pieces)) - 1):
+        here, same = [piece[number] for piece in pieces if number < len(piece) - 1], 0
+        while all(len(lines) > same for lines in here) and len({lines[-1 - same] for lines in here}) == 1:
+            same += 1
+        if same:
+            asked += here[0][-same:]
+            for lines in here:
+                del lines[-same:]
+    return asked
+
+
+def _without_prompts(given: Sequence[Answers], *, alike: bool, words: AbstractSet[str] | None = None) -> list[Answers]:
+    """What a program prints without the words with which it asks for a line.
+
+    Before it reads, these are the lines that are the same in all examples (``alike``), and those with a word that is
+    in no answer of the reference (``words``).
+    """
+    pieces = _pieces(given)
+    if alike:
+        _take_prompts(pieces)
+    bare: list[Answers] = []
+    for [(kind, value)], (*before, last) in zip(given, pieces, strict=True):
+        if _mark(value) == "printed":
+            lines = [line for line in itertools.chain(*before) if words is None or words.issuperset(_words([line]))]
+            value = ("printed", "\n".join(lines + last), "нічого, крім запрошень до вводу" if value[1].strip() else "", [])
+        bare.append([(kind, value)])
+    return bare
+
+
+def _words(texts: Iterable[str]) -> set[str]:
+    return {word for text in texts for word in _PRINTED.findall(text) if not _NUMBER.fullmatch(word)}
+
+
+def _texts(given: Sequence[Answers]) -> list[str]:
+    return [value[1] for [(_, value)] in given]
+
+
+def _asks(given: Sequence[Answers]) -> tuple[str, str]:
+    """What the reference prints before it reads a line, for the teacher: what is not compared, and what is."""
+    pieces = _pieces(given)
+    asked = _take_prompts(pieces)
+    if not any(line.strip() for piece in pieces for line in itertools.chain(*piece)):  # there is nothing else to compare
+        asked, pieces = [], _pieces(given)
+    told = [line for *before, _last in pieces for line in itertools.chain(*before)]
+    return _quoted(asked, 3), _quoted(told, 2)
+
+
+def _quoted(lines: Iterable[str], most: int) -> str:
+    different = [*dict.fromkeys(line.strip() for line in lines if line.strip())]
+    text = ", ".join(f"«{_short(_visible(line), 60)}»" for line in different[:most])
+    return f"{text} і ще {len(different) - most}" if len(different) > most else text
+
+
+def _shortened(got: Answers, one: Example, rule: Rule) -> Answers:
+    """The same answer, but not much longer than the right one: a hundred of them have to be kept."""
+    [(kind, value)], [(_, right)] = got, one.answers
+    room = 10_000 + 10 * len(right[1]) + 100 * len(one.case["steps"][0][1]["_typed"])
+    if _mark(value) != "printed" or len(value[1]) <= room:
+        return got
+    if agree(got, one.answers, rule, one.scale, scenario=False):
+        return one.answers  # there are only many spaces
+    return [(kind, ("printed", f"{value[1][:room]}\n...", *value[2:]))]
+
+
+def _as_it_asks(typed: Sequence[Answers], recorded: Sequence[Example], rule: Rule) -> Iterator[tuple[Example, Answers, Answers]]:
+    """What is compared when a program reads lines: a statement seldom says how it has to ask for them.
+
+    So the answers may agree without the prompts of the program and those of the reference. But all examples are
+    looked at in the same way: with another one for each of them a program could have two guesses.
+    """
+    right = [one.answers for one in recorded[: len(typed)]]
+
+    def wrong(way: tuple[Sequence[Answers], Sequence[Answers]]) -> int:
+        return sum(not agree(*pair, rule, one.scale, scenario=False) for one, *pair in zip(recorded, *way, strict=False))
+
+    best = typed, right
+    if typed and wrong(best):
+        ways = []
+        for answers in (_without_prompts(right, alike=True), right):
+            if any(map(str.strip, _texts(answers))):
+                words = _words(_texts(answers))
+                ways += [(_without_prompts(typed, alike=alike, words=words), answers) for alike in (len(typed) > 1, False)]
+        best = min(*ways, best, key=wrong)
+    return zip(recorded, *best, strict=False)
 
 
 class _NotLoaded:
@@ -1146,7 +1261,8 @@ def _answer(
 ) -> tuple[str, Any]:
     """The answer to one question. Besides what ``_Reader`` gives, its value may be:
 
-    ``("printed", text, note)`` or ``("changed", [[name, value], ...], note)`` when nothing is returned,
+    ``("printed", text, note)`` or ``("changed", [[name, value], ...], note)`` when nothing is returned
+    (a whole program has one part more: how much was printed each time it read a line),
     ``("nothing", note)`` when the reference returns something here, ``("raised", "ValueError")``. A
     note is for a person: it says what the program did instead. ``("held", True, "i = 5", [0])`` is of
     a condition. The last list has the numbers of questions to which an empty answer is a usual one.
@@ -1434,8 +1550,8 @@ class Rule:
 
     def _printed(self, a: str, b: str, scale: float) -> bool:
         """Words and numbers matter, spaces do not."""
-        words, others = _PRINTED.findall(a), _PRINTED.findall(b)
-        return len(words) == len(others) and all(self._word(*pair, scale) for pair in zip(words, others, strict=True))
+        words = itertools.zip_longest(_PRINTED.finditer(a), _PRINTED.finditer(b))  # one of them may be a million words long
+        return all(one and other and self._word(one[0], other[0], scale) for one, other in words)
 
     def _word(self, a: str, b: str, scale: float) -> bool:
         if a == b or not (_NUMBER.fullmatch(a) and _NUMBER.fullmatch(b)):
@@ -1557,6 +1673,7 @@ def _measured(answers: Answers) -> list[float]:
         if _mark(value) == "printed":
             for word in _NUMBER.findall(value[1]):
                 (whole if word.removeprefix("-").isdecimal() else broken).append(float(word))
+            continue
         for one in _numbers_in(value):
             with contextlib.suppress(OverflowError):  # 10 ** 400
                 if isinstance(one, complex):
@@ -1726,7 +1843,7 @@ class Example:
     answers: Answers
     scale: float = 1.0  # how exact the answers are, for ``Rule``
     still: float = 0.0  # the biggest number that no trifle has changed: a whole one
-    change: float = 0.0  # how far the numbers of the answers go when the data change by a trifle
+    change: Sequence[float] = ()  # how far each number of the answers goes when the data change by a trifle
 
 
 class Record:
@@ -1809,7 +1926,7 @@ class Record:
                 return
             self._seen.add(key)
         why = self._why(answers) or ("slow" if took > self._budget / 3 else "")
-        (scale, still), change = scales_of(block, case), 0.0
+        (scale, still), change = scales_of(block, case), []
         if not why:
             try:
                 why, change = self._shaky(case, answers, scale, max(LEAST_MS, SLOWER * took))
@@ -1866,9 +1983,9 @@ class Record:
             return "infinite"
         return ""
 
-    def _shaky(self, case: Case, answers: Answers, scale: float, limit_ms: float) -> tuple[str, float]:
-        """Whether a trifle in the data changes the answer, and if not, how far the numbers in it go."""
-        block, chance, numbers, change = self.block, self._chance, sorted(_measured(answers)), 0.0
+    def _shaky(self, case: Case, answers: Answers, scale: float, limit_ms: float) -> tuple[str, list[float]]:
+        """Whether a trifle in the data changes the answer, and if not, how far each number in it goes."""
+        block, chance, numbers = self.block, self._chance, _measured(answers)
 
         def ask_moved(ends: Mapping[float, int] | None = None) -> Iterator[Answers]:
             seed = chance.random()
@@ -1895,10 +2012,12 @@ class Record:
             ends = block.ends if any(_is_beyond(again, answers) for again in moved) else {}
             moved = [*ask_moved(ends), *ask_moved(dict.fromkeys(ends, 0))]
         if not all(map(good, moved)) or hides_something():
-            return "edge" if good(ask(block, case, self.program, answers)) else "unstable", 0.0
-        for again in moved:
-            if len(others := sorted(_measured(again))) == len(numbers):
-                change = max([change, *(abs(a - b) for a, b in zip(numbers, others, strict=True))])
+            return "edge" if good(ask(block, case, self.program, answers)) else "unstable", []
+        change = [0.0] * len(numbers)
+        for others in map(_measured, moved):
+            if len(others) == len(numbers):  # and a set may have them in another order
+                far = max((abs(a - b) for a, b in zip(sorted(numbers), sorted(others), strict=True)), default=0.0)
+                change = [max(most, min(far, abs(a - b))) for most, a, b in zip(change, numbers, others, strict=True)]
         return "", change
 
     def _ask_about(self, moved: Case, answers: Answers, limit_ms: float) -> Answers:
@@ -2036,22 +2155,52 @@ class Record:
         """
         numbers = [[*map(abs, _measured(one.answers))] for one in self.examples]
         sizes = [max(some, default=0.0) for some in numbers]
+        changes = [max(one.change, default=0.0) for one in self.examples]
         exact = all(number.is_integer() for some in numbers for number in some)
         size = max(sizes, default=0.0) if exact else _nearly_biggest(sizes)
-        change = _nearly_biggest([one.change for one in self.examples])
+        change = _nearly_biggest(changes)
         whole = max((one.still for one in self.examples), default=0.0)
         unsure = not exact and (whole > 0 or change < size * TINY / 100)
         if change < size / 100 and not (unsure and size < max(1e-6, 1e-13 * whole)):
             least, usual = min(1.0, 1000 * size), 10_000 * size
-            for one in self.examples:
+            for one, moved in zip(self.examples, changes, strict=True):
                 still = one.still if size > 0.1 and one.still < 1e7 else min(one.still, usual)
-                one.scale = max(least, min(one.scale, max(still, change / TINY, one.change / TINY)))
+                one.scale = max(least, min(one.scale, max(still, change / TINY, moved / TINY)))
+        even = len({*map(len, numbers)}) == 1  # ``E`` of each ``wave, E``, but not of lists of any length
+        self._allow_roots(numbers, even)
         near = [self._rule.step or self._rule.near * 1e-3 * one.scale for one in self.examples]
-        same_place = zip(*numbers, strict=True) if len({*map(len, numbers)}) == 1 else [sizes]  # ``E`` of each ``wave, E``
+        same_place = zip(*numbers, strict=True) if even else [sizes]
         self.tiny = not exact and any(any(some) and all(map(operator.le, some, near)) for some in same_place)
 
+    def _allow_roots(self, numbers: list[list[float]], even: bool) -> None:
+        """Where the answer is nothing, a right program may have the root of what rounding has left there.
 
-def _nearly_biggest(numbers: list[float]) -> float:
+        That is the 8th digit and not the 16th one: the deviation of five equal numbers near 170 is 0.0 or 0.0000019,
+        the angle between (1, 1) and (4, 4) is 0.0 or 0.0000012 of a degree. So a millionth of the usual answer is
+        nothing there too, when no other answer is that small.
+        """
+        moved = [one.change if len(one.change) == len(some) else [max(one.change, default=0.0)] * len(some) for one, some in zip(self.examples, numbers, strict=True)]
+        pairs = [[*zip(some, changes, strict=True)] for some, changes in zip(numbers, moved, strict=True)]
+        roots: list[float] = []
+        for place in zip(*pairs, strict=True) if even else [[*itertools.chain(*pairs)]]:
+            usual = _nearly_biggest([number for number, _ in place])
+            root = min(1e-3 * usual, max(1e-6 * usual, 1e-7 * _nearly_biggest([change for _, change in place]) / TINY))
+            roots.append(min([root, *(number / 10 for number, change in place if not _is_nothing(number, change, root))]))
+        for one, some in zip(self.examples, pairs, strict=True):
+            least = [(root, _is_nothing(*pair, root), pair[0]) for pair, root in zip(some, roots if even else roots * len(some), strict=True)]
+            if any(nothing for _, nothing, _ in least):
+                allowed = min(root if nothing else number / 100 for root, nothing, number in least)
+                one.scale = max(one.scale, 1e3 / self._rule.near * allowed)
+
+
+def _is_nothing(number: float, change: float, root: float) -> bool:
+    """Whether this answer may be only what rounding has left. ``change`` is what a trifle in the data adds to it."""
+    if change:
+        return number <= 1e-6 * change / TINY
+    return not number or (number <= root and number != round(number, 6))
+
+
+def _nearly_biggest(numbers: Sequence[float]) -> float:
     """One of ten may be bigger: it does not say much about the others."""
     return sorted(numbers)[len(numbers) * 9 // 10] if numbers else 0.0
 
@@ -2149,7 +2298,7 @@ def run(number: int, name: str) -> None:
     peer: Any = replaced.PEER
     check, result = peer.job["checks"][number], {}
     peer.results[str(number)] = result
-    with _typing([]):  # nobody types anything in, until an example says so
+    with _typing([], io.StringIO()):  # nobody types anything in, until an example says so
         try:
             if peer.job["mode"] == "make":
                 _make(check, name, peer, result)
@@ -2179,12 +2328,15 @@ def _make(check: dict[str, Any], name: str, peer: Any, result: dict[str, Any]) -
     except StudentGoneError:
         result["broke_on"] = _example(block, record.current)
         raise
+    asks, tells = _asks([one.answers for one in record.examples]) if block.script and record.examples else ("", "")
     if record.stopped == "big":
         result["stopped"] = "big"
         pytest.fail("the examples are too big", pytrace=False)
     result.update(
         examples=len(record.examples),
         typed=block.script,
+        asks=asks,
+        tells=tells,
         dropped=dict(record.dropped),
         refusal=_short(_visible(record.refusal), MAX_SAID),
         tiny=record.tiny,
@@ -2203,25 +2355,36 @@ def _compare(check: dict[str, Any], name: str, result: dict[str, Any]) -> None:
     rule = Rule(step=block.unit, bools=bools)
     result.update(examples=len(recorded), wrong=0)
     program = _loaded(name, check["uses"])
-    for one in recorded:
-        case, expected = one.case, one.answers
-        try:
-            got = ask(block, case, program, expected)
-        except StudentGoneError:
-            result["broke_on"] = _example(block, case)
-            result.setdefault("expected", said(block, expected))
-            raise
+    typed: list[Answers] = []
+
+    def compare(one: Example, got: Answers, expected: Answers) -> None:
         step = differs_at(got, expected, rule, one.scale, scenario=block.scenario)
         if step is None:
-            continue
+            return
         result["wrong"] += 1
         if result["wrong"] == 1:
             nothing = block.scenario and expected[step][1] is None
             result.update(
-                example=_example(block, case | {"steps": case["steps"][: step + 1]}),
+                example=_example(block, one.case | {"steps": one.case["steps"][: step + 1]}),
                 got=said(block, got[: step + 1]),
                 expected="без винятку" if nothing else said(block, expected[: step + 1]),
             )
+
+    try:
+        for one in recorded:
+            got = ask(block, one.case, program, one.answers)
+            if block.script:
+                typed.append(_shortened(got, one, rule))
+            else:
+                compare(one, got, one.answers)
+    except StudentGoneError:
+        result["broke_on"] = _example(block, one.case)
+        raise
+    finally:
+        for other, got, expected in _as_it_asks(typed, recorded, rule):
+            compare(other, got, expected)
+        if "broke_on" in result:
+            result.setdefault("expected", said(block, one.answers))
     if result["wrong"]:
         pytest.fail(f"{result['wrong']} of {len(recorded)} examples", pytrace=False)
 
