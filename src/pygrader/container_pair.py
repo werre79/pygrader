@@ -38,6 +38,8 @@ _SHARED_DIR = "/workspace/files"
 _SOCKET = f"{_SHARED_DIR}/.judge"
 _REPORT = "/workspace/report.json"
 _PACKAGES = "/usr/local/lib/python3.14/site-packages"  # in the image
+# 128 + SIGILL, SIGABRT, SIGBUS, SIGFPE or SIGSEGV of Linux: Docker itself never sends these.
+_CRASHES = frozenset({132, 134, 135, 136, 139})
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,6 +49,10 @@ class ContainerState:
     status: str = ""
     oom_killed: bool = False
     exit_code: int = 0
+
+    @property
+    def crashed(self) -> bool:
+        return self.exit_code in _CRASHES
 
 
 def _inspect(docker_bin: str, container: str) -> ContainerState:

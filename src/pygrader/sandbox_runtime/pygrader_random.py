@@ -1882,6 +1882,7 @@ def _compare(check: dict[str, Any], name: str, result: dict[str, Any]) -> None:
             got = ask(block, case, program, expected)
         except StudentGoneError:
             result["broke_on"] = _example(block, case)
+            result.setdefault("expected", said(block, expected))
             raise
         step = differs_at(got, expected, rule, scale_of(block, case), scenario=block.scenario)
         if step is None:
@@ -1899,7 +1900,8 @@ def _compare(check: dict[str, Any], name: str, result: dict[str, Any]) -> None:
 
 
 def _example(block: Block, case: Case) -> str:
-    return _short(_visible(block.show(case)), MAX_SHOWN)
+    text = block.show(case)
+    return _short(_visible(text), MAX_SHOWN) if text.strip() else "(порожній рядок)"
 
 
 def _ten(count: int) -> Iterable[int]:

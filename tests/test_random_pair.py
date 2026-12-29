@@ -151,6 +151,12 @@ def test_program_that_reads_while_it_loads(tmp_path: Path) -> None:
     assert called["got"] == "EOFError: EOF when reading a line"  # and not what pytest says about its own input
 
 
+def test_nothing_is_typed_in(tmp_path: Path) -> None:
+    trial = Trial(tmp_path, "keyboard(texts('a', 0, 1))", "print(len(input()))")
+    assert trial.made["random"]["0"]["shown"] == [["(порожній рядок)", "0"], ["a", "1"]]
+    assert trial.results("print(1)")[0]["example"] == "(порожній рядок)"
+
+
 def test_program_that_cannot_be_loaded(tmp_path: Path) -> None:
     trial = Trial(tmp_path, "keyboard(integers(0, 99))\n\nf(integers(0, 99))", "def f(n): return n\nif __name__ == '__main__': print(input())")
     for typed_or_called in trial.results("import absent\ndef f(n): return n\nprint(input())"):
@@ -251,10 +257,13 @@ def test_a_lot_of_output(tmp_path: Path) -> None:
 def test_where_it_broke(tmp_path: Path) -> None:
     trial = Trial(tmp_path, "f(one_of([7], [7, 7]))\n\nf(one_of([1], [2, 2, 2]))", "def f(xs): return len(xs)")
     report = trial.grade("def f(xs):\n    while len(xs) == 2: pass\n    return len(xs)", budget_s=1)
-    assert report["state"] == "timeout" and report["random"] == {"0": {"examples": 2, "wrong": 0, "broke_on": "f([7, 7])"}}
+    assert report["state"] == "timeout" and report["random"] == {"0": {"examples": 2, "wrong": 0, "broke_on": "f([7, 7])", "expected": "2"}}
     report = trial.grade("import os\ndef f(xs): return 1 if len(xs) < 3 else os._exit(3)")
     assert report["state"] == "lost" and report["random"]["1"]["broke_on"] == "f([2, 2, 2])"
     assert report["random"]["0"]["wrong"] == 1  # the first check is known all the same
+    report = trial.grade("import os\ndef f(xs): return 5 if xs[0] == 1 else 1 if len(xs) < 3 else os._exit(3)", [1])
+    known = {"examples": 2, "wrong": 1, "example": "f([1])", "got": "5", "expected": "1", "broke_on": "f([2, 2, 2])"}
+    assert report["random"]["1"] == known  # the first wrong answer stays with the right one to the same example
     report = trial.grade("while True: pass", budget_s=1)
     assert report["state"] == "timeout" and report["random"] == {"0": {"examples": 2, "wrong": 0, "broke_on": ""}}
 
