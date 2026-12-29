@@ -251,6 +251,35 @@ def test_form_keeps_libraries_and_says_what_is_wrong_with_them(admin: SimpleName
     assert "імпортує pandas" not in resp.text
 
 
+RANDOM = {"weight_hidden": "20", "weight_random": "20"}
+
+
+def test_task_with_random_data(admin: SimpleNamespace) -> None:
+    token = login(admin.client)
+    store = TaskStore.from_settings(admin.settings)
+    text = "# сума\r\nadd(integers(0, 9), 1)\r\n"
+    form = task_form(token, random_data=text, **RANDOM)
+    resp = admin.client.post("/admin/tasks/new", data=form, files=files(), follow_redirects=False)
+    assert resp.status_code == 303, resp.text
+    spec = store.resolve_version("demo_sum", 1).spec
+    assert (spec.random_data, spec.weights.random_data) == ("# сума\nadd(integers(0, 9), 1)", 20)
+    fields = admin_mod.fields_from_spec(spec)
+    assert (fields["random_data"], fields["weight_random"]) == (spec.random_data, "20")
+    assert (admin_mod.default_fields()["random_data"], admin_mod.default_fields()["weight_random"]) == ("", "0")
+
+
+def test_mistake_in_random_data(admin: SimpleNamespace) -> None:
+    token = login(admin.client)
+    form = task_form(token, random_data="add(1, 2)\r\n\r\nsub(1, 2)", **RANDOM)
+    resp = admin.client.post("/admin/tasks/new", data=form, files=files())
+    assert resp.status_code == 422 and "рядок 3" in resp.text and "«sub»" in resp.text
+    assert not (admin.settings.web_tasks_root / "demo_sum").exists()
+
+    broken = ("solution.py", b"def add(a, b:\n")  # what the reference has inside is not known yet
+    resp = admin.client.post("/admin/tasks/new", data=form, files=files(reference=broken))
+    assert resp.status_code == 422 and "Еталонний" in resp.text and "«sub»" not in resp.text
+
+
 def test_pages_show_libraries_and_versions(admin: SimpleNamespace) -> None:
     token = login(admin.client)
     store = TaskStore.from_settings(admin.settings)

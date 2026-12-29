@@ -24,6 +24,8 @@ from pygrader.models import (
     TaskSpec,
     TaskWeights,
 )
+from pygrader.random_data import names_of, parse
+from pygrader.static_analysis import check_syntax
 from pygrader.suite_discovery import discover_tests
 from pygrader.utils import SAFE_TASK_ID_RE
 
@@ -45,6 +47,7 @@ _WEIGHT_FIELDS = {
     "weight_visible": "Вага видимих тестів",
     "weight_hidden": "Вага прихованих тестів",
     "weight_static": "Вага стилю коду",
+    "weight_random": "Вага випадкових даних",
 }
 
 
@@ -121,7 +124,9 @@ def build_spec(form: Mapping[str, str], task_id: str) -> tuple[TaskSpec | None, 
     if not description:
         errors.append("Умова: поле не може бути порожнім")
 
-    weights_raw = {k: _number(form, k, label, errors) for k, label in _WEIGHT_FIELDS.items()}
+    # Empty lines at the beginning stay, so the others keep their numbers.
+    random_data = form.get("random_data", "").replace("\r\n", "\n").rstrip()
+    weights_raw = {k: _number({"weight_random": "0", **form}, k, label, errors) for k, label in _WEIGHT_FIELDS.items()}
     weights: TaskWeights | None = None
     if all(v is not None for v in weights_raw.values()):
         try:
@@ -129,11 +134,17 @@ def build_spec(form: Mapping[str, str], task_id: str) -> tuple[TaskSpec | None, 
                 visible_tests=weights_raw["weight_visible"],  # type: ignore[arg-type]
                 hidden_tests=weights_raw["weight_hidden"],  # type: ignore[arg-type]
                 static_analysis=weights_raw["weight_static"],  # type: ignore[arg-type]
+                random_data=weights_raw["weight_random"],  # type: ignore[arg-type]
             )
         except ValidationError as exc:
             errors.extend(
                 f"Ваги (сума має дорівнювати 100): {m}" for m in _pydantic_messages(exc)
             )
+
+    if weights is not None and random_data and not weights.random_data:
+        errors.append("Випадкові дані: опис є, а вага 0. Дайте цій частині вагу або приберіть опис")
+    if weights is not None and weights.random_data and not random_data:
+        errors.append("Випадкові дані: вага є, а опису немає. Опишіть дані або поставте вагу 0")
 
     limits_data: dict[str, float] = {}
     for key, (low, high) in FORM_BOUNDS.items():
@@ -168,6 +179,7 @@ def build_spec(form: Mapping[str, str], task_id: str) -> tuple[TaskSpec | None, 
             limits=TaskLimits(**limits_data),  # type: ignore[arg-type]
             weights=weights,
             ruff_rules=ruff_rules,
+            random_data=random_data,
         )
     except ValidationError as exc:
         messages = _pydantic_messages(exc)
@@ -181,6 +193,20 @@ def _is_safe_name(name: str) -> bool:
 
 def _is_test_module(name: str) -> bool:
     return name.endswith(".py") and (name.startswith("test_") or name.endswith("_test.py"))
+
+
+def _uses_state_machine(tree: ast.AST) -> bool:
+    """A machine of Hypothesis makes a test class while it runs: the host cannot know of such tests."""
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            names = [alias.name for alias in node.names]
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            names = [node.module, *(f"{node.module}.{alias.name}" for alias in node.names)]
+        else:
+            continue
+        if any(f"{name}.".startswith("hypothesis.stateful.") for name in names):
+            return True
+    return False
 
 
 def _imported(tree: ast.AST) -> Iterator[str]:
@@ -215,6 +241,11 @@ def validate_suite(files: Mapping[str, bytes], label: str, libraries: Sequence[s
         except SyntaxError as exc:
             errors.append(f"{label}: синтаксична помилка у {name}, рядок {exc.lineno}: {exc.msg}")
             continue
+        if _uses_state_machine(tree):
+            errors.append(
+                f"{label}: {name} бере hypothesis.stateful, а такі тести не підтримуються. Дії в довільному порядку "
+                "опишіть у полі «Випадкові дані» рядком із «|»: s.push(integers(0, 9)) | s.pop()"
+            )
         for module in dict.fromkeys(_imported(tree)):
             if module in hidden_modules(libraries) and f"{module}.py" not in files:
                 library = library_of(module)
@@ -248,3 +279,16 @@ def validate_reference(name: str, data: bytes, entry_file: str) -> list[str]:
         except InvalidSubmissionError as exc:
             return [f"Еталонний розв'язок не приймається: {exc}"]
     return []
+
+
+def validate_random(text: str, reference: tuple[str, bytes], entry_file: str, libraries: Sequence[str]) -> list[str]:
+    """Compare the description of random data with a reference that ``validate_reference`` has accepted."""
+    with tempfile.TemporaryDirectory(prefix="pygrader_ref_") as tmp:
+        staged = ingest_submission(
+            Path(tmp) / "submission", entry_file, file_name=reference[0], file_bytes=reference[1]
+        )
+        if error := check_syntax(staged.submission_dir):
+            where = f"{error.filename}, рядок {error.line}" if error.line else error.filename
+            return [f"Еталонний розв'язок: синтаксична помилка у {where}: {error.message}"]
+        _checks, errors = parse(text, names_of(staged.submission_dir, entry_file), libraries)
+    return [f"Випадкові дані: {error}" for error in errors]

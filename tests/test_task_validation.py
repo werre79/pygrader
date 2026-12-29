@@ -11,6 +11,7 @@ from pygrader.task_validation import (
     MAX_SUITE_FILES,
     build_spec,
     parse_csv_list,
+    validate_random,
     validate_reference,
     validate_suite,
 )
@@ -127,6 +128,55 @@ def test_build_spec_rejects_bad_task_id(bad_id: str) -> None:
     spec, errors = build_spec(_form(), bad_id)
     assert spec is None
     assert errors
+
+
+def test_form_with_random_data() -> None:
+    weights = {"weight_hidden": "20", "weight_random": "20"}
+    text = "\r\n# сума\r\nadd(1, integers(0, 9))\r\n\r\n"
+    spec, errors = build_spec(_form(random_data=text, **weights), "demo_sum")
+    assert errors == [] and spec is not None and spec.weights.random_data == 20
+    assert spec.random_data == "\n# сума\nadd(1, integers(0, 9))"  # the lines keep their numbers
+
+    spec, errors = build_spec(_form(random_data=" \r\n", weight_random="0"), "demo_sum")
+    assert errors == [] and spec is not None and (spec.random_data, spec.weights.random_data) == ("", 0)
+
+    for form, words in [
+        (_form(random_data=text, weight_random="0"), "опис"),
+        (_form(random_data=text), "опис"),
+        (_form(random_data="", **weights), "опис"),
+        (_form(random_data=text, weight_hidden="20", weight_random="20%"), "Вага випадкових даних"),
+        (_form(random_data=text, weight_hidden="60", weight_random="-20"), "Ваги"),
+    ]:
+        spec, errors = build_spec(form, "demo_sum")
+        assert spec is None and len(errors) == 1 and words in errors[0], errors
+
+
+def test_description_is_compared_with_the_reference() -> None:
+    single = ("solution.py", b"def add(a, b):\n    return a + b\n")
+    archive = ("calc.zip", _zip({"calc/__init__.py": b"", "calc/core.py": b"from .ops import add\n", "calc/ops.py": single[1]}))
+    for reference, entry in ((single, "solution.py"), (archive, "calc/core.py")):
+        assert validate_random("add(1, integers(0, 9))", reference, entry, ()) == []
+        [message] = validate_random("add(1, 2)\n\nadd(np.pi, 2)", reference, entry, ())
+        assert message.startswith("Випадкові дані") and "рядок 3" in message and "numpy" in message
+        assert validate_random("add(np.pi, 2)", reference, entry, ("numpy",)) == []
+
+
+@pytest.mark.parametrize("data", [b"def add(a, b:\n", b"add = " + b"-" * 9000 + b"1\n"])
+def test_reference_that_cannot_be_read(data: bytes) -> None:
+    archive = _zip({"calc/__init__.py": b"", "calc/core.py": b"from .ops import add\n", "calc/ops.py": data})
+    [message] = validate_random("sub(1, 2)", ("calc.zip", archive), "calc/core.py", ())
+    assert message.startswith("Еталонний") and "calc/ops.py" in message and "None" not in message
+
+
+@pytest.mark.parametrize("line", [
+    "from hypothesis.stateful import RuleBasedStateMachine, rule",
+    "from hypothesis import given, stateful",
+    "import hypothesis.stateful as machine",
+])
+def test_stateful_machine_is_refused(line: str) -> None:
+    [message] = validate_suite({"test_a.py": line.encode() + b"\n" + OK_TEST}, "Приховані тести")
+    assert "test_a.py" in message and "hypothesis.stateful" in message and "«|»" in message
+    assert validate_suite({"test_a.py": b"from hypothesis import given, strategies as st\n" + OK_TEST}, "Приховані тести") == []
 
 
 def test_parse_csv_list() -> None:

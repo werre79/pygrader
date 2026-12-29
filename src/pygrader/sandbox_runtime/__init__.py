@@ -47,7 +47,7 @@ def _read_files(root: Path) -> dict[str, str]:
     }
 
 
-def _module_names(submission_dir: Path) -> dict[str, bool]:
+def module_names(submission_dir: Path) -> dict[str, bool]:
     """Every module a test could import, and whether it is a package: ``{"calc": True, "calc.parser": False}``."""
     found: dict[str, bool] = {}
     for file in sorted(submission_dir.rglob("*.py")):
@@ -71,7 +71,7 @@ def judge_config(
     return {
         "tests": _read_files(tests_dir),
         "contract": contract,
-        "modules": _module_names(submission_dir) if contract is None else {},
+        "modules": module_names(submission_dir) if contract is None else {},
         "libraries": list(libraries),
         "hidden": list(hidden_modules(libraries)),
     }

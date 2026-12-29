@@ -31,6 +31,7 @@ from pygrader.task_validation import (
     MAX_SUITE_FILES,
     build_spec,
     form_libraries,
+    validate_random,
     validate_reference,
     validate_suite,
 )
@@ -178,6 +179,8 @@ def fields_from_spec(spec: TaskSpec) -> dict[str, str]:
         "weight_visible": f"{spec.weights.visible_tests:g}",
         "weight_hidden": f"{spec.weights.hidden_tests:g}",
         "weight_static": f"{spec.weights.static_analysis:g}",
+        "random_data": spec.random_data,
+        "weight_random": f"{spec.weights.random_data:g}",
         "timeout_s": str(spec.limits.timeout_s),
         "memory_mb": str(spec.limits.memory_mb),
         "cpus": f"{spec.limits.cpus:g}",
@@ -213,7 +216,10 @@ def _validate_draft(
     if reference is None:
         errors.append("Еталонний розв'язок: завантажте файл (потрібен для пробного запуску)")
     elif spec is not None:
-        errors += validate_reference(reference[0], reference[1], spec.entry_file)
+        refused = validate_reference(reference[0], reference[1], spec.entry_file)
+        errors += refused
+        if spec.random_data and not refused:
+            errors += validate_random(spec.random_data, reference, spec.entry_file, spec.libraries)
     return (spec if not errors else None), errors
 
 

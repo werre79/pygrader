@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import ast
 from collections import Counter
+from collections.abc import Mapping
 from pathlib import Path
+from types import MappingProxyType
 from typing import TypeGuard
 
 # A test function: its file relative to the suite, and ``name`` or ``Class.name``.
@@ -17,7 +19,7 @@ _FORBIDDEN_MODULES = frozenset({"pickle", "marshal", "shelve"})
 _READERS = {"numpy": "load", "pandas": "read_pickle", "runpy": "run_path"}
 
 
-def _imported_names(tree: ast.AST) -> dict[str, str]:
+def imported_names(tree: ast.AST) -> dict[str, str]:
     """What the names in a test file stand for: ``{"np": "numpy", "load": "solution.load"}``.
 
     ``truck.load(sand, 5, 2)`` is no reader of files. It is a method of the submission, which is
@@ -54,14 +56,14 @@ def _reader(node: ast.AST, names: dict[str, str]) -> str | None:
 
 
 def _is_reader_of(library: str, node: ast.AST, names: dict[str, str]) -> bool:
-    name = _full_name(node, names)
+    name = full_name(node, names)
     return name.partition(".")[0] == library and name.rpartition(".")[2] == _READERS[library]
 
 
-def _full_name(node: ast.AST, names: dict[str, str]) -> str:
+def full_name(node: ast.AST, names: dict[str, str]) -> str:
     """``numpy.load`` for ``np.load``; "" for what the file did not import."""
     if isinstance(node, ast.Attribute):
-        owner = _full_name(node.value, names)
+        owner = full_name(node.value, names)
         return f"{owner}.{node.attr}" if owner else ""
     return names.get(node.id, "") if isinstance(node, ast.Name) else ""
 
@@ -70,15 +72,19 @@ def _is_false(node: ast.expr) -> bool:
     return isinstance(node, ast.Constant) and node.value is False
 
 
-def _unsafe_construct(tree: ast.AST) -> tuple[str, int] | None:
-    """What in a test file would execute data that came from the submission, and in which line."""
-    names = _imported_names(tree)
+def unsafe_construct(tree: ast.AST, known: Mapping[str, str] = MappingProxyType({})) -> tuple[str, str, int] | None:
+    """What in the teacher's code would execute data of a submission: ``("eval()", "returns", line)``.
+
+    The second part says where the data come from, what the submission ``returns`` or ``writes``.
+    ``known`` are names that the code has without an import: ``{"np": "numpy"}``.
+    """
+    names = {**known, **imported_names(tree)}
     for node in ast.walk(tree):
         line = getattr(node, "lineno", 0)
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in _FORBIDDEN_CALLS:
-            return f"{node.func.id}() in tests would run what the submission returns", line
+            return f"{node.func.id}()", "returns", line
         if reader := _reader(node, names):
-            return f"{reader} in tests would run what the submission writes", line
+            return reader, "writes", line
         modules: list[str] = []
         if isinstance(node, ast.Import):
             modules = [alias.name for alias in node.names]
@@ -86,7 +92,7 @@ def _unsafe_construct(tree: ast.AST) -> tuple[str, int] | None:
             modules = [node.module or ""]
         for module in modules:
             if module.partition(".")[0] in _FORBIDDEN_MODULES:
-                return f"{module} in tests would run what the submission writes", line
+                return module, "writes", line
     return None
 
 
@@ -196,8 +202,9 @@ def discover_tests(tests_dir: Path) -> list[TestId]:
         if "__pycache__" in py_file.parts or not py_file.is_file():
             continue
         tree = ast.parse(py_file.read_text(encoding="utf-8-sig"), filename=py_file.name)
-        if unsafe := _unsafe_construct(tree):
-            raise ValueError(f"{py_file.name}, line {unsafe[1]}: {unsafe[0]}")
+        if unsafe := unsafe_construct(tree):
+            what, does, line = unsafe
+            raise ValueError(f"{py_file.name}, line {line}: {what} in tests would run what the submission {does}")
         try:
             names = _module_test_names(tree) if _is_test_module(py_file) else []
             repeated = [name for name, count in Counter(names).items() if count > 1]
