@@ -1843,7 +1843,7 @@ class Example:
     answers: Answers
     scale: float = 1.0  # how exact the answers are, for ``Rule``
     still: float = 0.0  # the biggest number that no trifle has changed: a whole one
-    change: Sequence[float] = ()  # how far each number of the answers goes when the data change by a trifle
+    change: float = 0.0  # how far the numbers of the answers go when the data change by a trifle
 
 
 class Record:
@@ -1926,7 +1926,7 @@ class Record:
                 return
             self._seen.add(key)
         why = self._why(answers) or ("slow" if took > self._budget / 3 else "")
-        (scale, still), change = scales_of(block, case), []
+        (scale, still), change = scales_of(block, case), 0.0
         if not why:
             try:
                 why, change = self._shaky(case, answers, scale, max(LEAST_MS, SLOWER * took))
@@ -1983,9 +1983,9 @@ class Record:
             return "infinite"
         return ""
 
-    def _shaky(self, case: Case, answers: Answers, scale: float, limit_ms: float) -> tuple[str, list[float]]:
-        """Whether a trifle in the data changes the answer, and if not, how far each number in it goes."""
-        block, chance, numbers = self.block, self._chance, _measured(answers)
+    def _shaky(self, case: Case, answers: Answers, scale: float, limit_ms: float) -> tuple[str, float]:
+        """Whether a trifle in the data changes the answer, and if not, how far the numbers in it go."""
+        block, chance, numbers, change = self.block, self._chance, sorted(_measured(answers)), 0.0
 
         def ask_moved(ends: Mapping[float, int] | None = None) -> Iterator[Answers]:
             seed = chance.random()
@@ -2012,12 +2012,10 @@ class Record:
             ends = block.ends if any(_is_beyond(again, answers) for again in moved) else {}
             moved = [*ask_moved(ends), *ask_moved(dict.fromkeys(ends, 0))]
         if not all(map(good, moved)) or hides_something():
-            return "edge" if good(ask(block, case, self.program, answers)) else "unstable", []
-        change = [0.0] * len(numbers)
-        for others in map(_measured, moved):
-            if len(others) == len(numbers):  # and a set may have them in another order
-                far = max((abs(a - b) for a, b in zip(sorted(numbers), sorted(others), strict=True)), default=0.0)
-                change = [max(most, min(far, abs(a - b))) for most, a, b in zip(change, numbers, others, strict=True)]
+            return "edge" if good(ask(block, case, self.program, answers)) else "unstable", 0.0
+        for again in moved:
+            if len(others := sorted(_measured(again))) == len(numbers):
+                change = max([change, *(abs(a - b) for a, b in zip(numbers, others, strict=True))])
         return "", change
 
     def _ask_about(self, moved: Case, answers: Answers, limit_ms: float) -> Answers:
@@ -2155,39 +2153,37 @@ class Record:
         """
         numbers = [[*map(abs, _measured(one.answers))] for one in self.examples]
         sizes = [max(some, default=0.0) for some in numbers]
-        changes = [max(one.change, default=0.0) for one in self.examples]
         exact = all(number.is_integer() for some in numbers for number in some)
         size = max(sizes, default=0.0) if exact else _nearly_biggest(sizes)
-        change = _nearly_biggest(changes)
+        change = _nearly_biggest([one.change for one in self.examples])
         whole = max((one.still for one in self.examples), default=0.0)
         unsure = not exact and (whole > 0 or change < size * TINY / 100)
         if change < size / 100 and not (unsure and size < max(1e-6, 1e-13 * whole)):
             least, usual = min(1.0, 1000 * size), 10_000 * size
-            for one, moved in zip(self.examples, changes, strict=True):
+            for one in self.examples:
                 still = one.still if size > 0.1 and one.still < 1e7 else min(one.still, usual)
-                one.scale = max(least, min(one.scale, max(still, change / TINY, moved / TINY)))
+                one.scale = max(least, min(one.scale, max(still, change / TINY, one.change / TINY)))
         even = len({*map(len, numbers)}) == 1  # ``E`` of each ``wave, E``, but not of lists of any length
-        self._allow_roots(numbers, even)
+        self._allow_roots(numbers, even, change)
         near = [self._rule.step or self._rule.near * 1e-3 * one.scale for one in self.examples]
         same_place = zip(*numbers, strict=True) if even else [sizes]
         self.tiny = not exact and any(any(some) and all(map(operator.le, some, near)) for some in same_place)
 
-    def _allow_roots(self, numbers: list[list[float]], even: bool) -> None:
+    def _allow_roots(self, numbers: list[list[float]], even: bool, change: float) -> None:
         """Where the answer is nothing, a right program may have the root of what rounding has left there.
 
         That is the 8th digit and not the 16th one: the deviation of five equal numbers near 170 is 0.0 or 0.0000019,
         the angle between (1, 1) and (4, 4) is 0.0 or 0.0000012 of a degree. So a millionth of the usual answer is
         nothing there too, when no other answer is that small.
         """
-        moved = [one.change if len(one.change) == len(some) else [max(one.change, default=0.0)] * len(some) for one, some in zip(self.examples, numbers, strict=True)]
-        pairs = [[*zip(some, changes, strict=True)] for some, changes in zip(numbers, moved, strict=True)]
+        pairs = [[(number, one.change) for number in some] for one, some in zip(self.examples, numbers, strict=True)]
         roots: list[float] = []
         for place in zip(*pairs, strict=True) if even else [[*itertools.chain(*pairs)]]:
             usual = _nearly_biggest([number for number, _ in place])
-            root = min(1e-3 * usual, max(1e-6 * usual, 1e-7 * _nearly_biggest([change for _, change in place]) / TINY))
-            roots.append(min([root, *(number / 10 for number, change in place if not _is_nothing(number, change, root))]))
-        for one, some in zip(self.examples, pairs, strict=True):
-            least = [(root, _is_nothing(*pair, root), pair[0]) for pair, root in zip(some, roots if even else roots * len(some), strict=True)]
+            root = min(1e-3 * usual, max(1e-6 * usual, 1e-7 * change / TINY))
+            roots.append(min([root, *(number / 10 for number, moved in place if not _is_nothing(number, moved, root))]))
+        for one, some in zip(self.examples, numbers, strict=True):
+            least = [(root, _is_nothing(number, one.change, root), number) for number, root in zip(some, roots if even else roots * len(some), strict=True)]
             if any(nothing for _, nothing, _ in least):
                 allowed = min(root if nothing else number / 100 for root, nothing, number in least)
                 one.scale = max(one.scale, 1e3 / self._rule.near * allowed)
@@ -2200,7 +2196,7 @@ def _is_nothing(number: float, change: float, root: float) -> bool:
     return not number or (number <= root and number != round(number, 6))
 
 
-def _nearly_biggest(numbers: Sequence[float]) -> float:
+def _nearly_biggest(numbers: list[float]) -> float:
     """One of ten may be bigger: it does not say much about the others."""
     return sorted(numbers)[len(numbers) * 9 // 10] if numbers else 0.0
 
