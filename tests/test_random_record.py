@@ -116,6 +116,12 @@ def _recorded(settings: Settings, first_trial: dict[str, bytes]) -> ResolvedTask
     return task
 
 
+def _file(task: ResolvedTask) -> tuple[int, int]:
+    """Another one if the examples were written again."""
+    found = (task.root / "random.json").stat()
+    return found.st_ino, found.st_mtime_ns
+
+
 def _contracts(settings: Settings) -> list[Path]:
     return sorted(settings.contracts_root.iterdir()) if settings.contracts_root.is_dir() else []
 
@@ -170,10 +176,10 @@ def test_same_version_same_examples(settings: Settings, pairs: LocalPairs) -> No
 def test_new_image_keeps_the_examples(settings: Settings, pairs: LocalPairs, first_trial: Any) -> None:
     task = _recorded(settings, first_trial)
     checks, contract = _ensure(task, settings)
-    before = (task.root / "random.json").stat()
+    before = _file(task)
     assert pairs.asked == []
     assert _ensure(task, settings, "rebuilt") == (checks, contract)
-    assert pairs.asked == [("check", "rebuilt", 1)] and (task.root / "random.json").stat() == before
+    assert pairs.asked == [("check", "rebuilt", 1)] and _file(task) == before
     assert len(_contracts(settings)) == 2
     assert _ensure(task, settings, "rebuilt") == (checks, contract) and len(pairs.asked) == 1
 
