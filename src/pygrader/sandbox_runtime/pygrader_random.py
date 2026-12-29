@@ -15,30 +15,61 @@ judge, and what a test may replace is replaced here too.
 from __future__ import annotations
 
 import ast
+import base64
 import builtins
+import cmath
 import collections
 import contextlib
 import copy
 import datetime
+import decimal
+import fractions
+import functools
 import hashlib
 import importlib
+import io
 import math
 import random
+import re
+import runpy
+import statistics
 import string
 import sys
 import traceback
-from collections.abc import Callable, Iterator, Sequence
+import types
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from collections.abc import Set as AbstractSet
 from typing import Any
 
+import pygrader_libraries as libraries
+import pygrader_wire as wire
+import pytest
+from pygrader_proxies import (
+    Missing,
+    StudentClass,
+    StudentFunction,
+    StudentGoneError,
+    describe,
+    is_remote,
+)
+
 MAX_ITEMS = 10_000  # in one list or text
-MAX_ALL_ITEMS = 100_000  # in one example
+MAX_ALL_ITEMS = 100_000  # in one example or answer
 MAX_ACTIONS = 12
+MAX_DEPTH = 40  # of lists in an answer
+MAX_SAID = 500
+MAX_RECORD = 4 * 1024 * 1024
+MAX_MOVED = 10_000  # calls of ``round`` in one record: each is a question of the program to the judge
 LONG_TEXT = 40
 FRUITLESS_TRIES, FRUITLESS_ITEMS = 400, 1_000_000  # after so many without a new example there are no others
+TINY = 2.0**-40  # a change of a number that must not change the answer
+HUGE = 1e12  # an answer so many times bigger than the data is what rounding has left in place of a zero
 
 # {"data": {name: value}, "steps": [(number of the action, {name: value})]}
 Case = dict[str, Any]
+# One for each step: ("ok", value), ("refused", "ValueError: negative"), ("object", "об'єкт Stack"),
+# ("endless", the beginning). For the values see ``_Reader`` and ``_answer``.
+Answers = list[tuple[str, Any]]
 
 
 class LineError(Exception):
@@ -442,6 +473,24 @@ class _Holes(ast.NodeTransformer):
         return node
 
 
+class _Noted(ast.NodeTransformer):
+    """In a condition, has every answer of the program remembered: ``0 <= _note(0, i) <= 5``."""
+
+    def __init__(self, block: Block) -> None:
+        self.program, self.given, self.questions = block.program, block.program - {*block.uses}, block.questions
+
+    def visit(self, node: Any) -> Any:
+        first = node
+        while isinstance(first, (ast.Call, ast.Attribute)):  # ``s`` of ``s.items().first``
+            first = first.func if isinstance(first, ast.Call) else first.value
+        if not (isinstance(first, ast.Name) and first.id in (self.given if first is node else self.program)):
+            return self.generic_visit(node)
+        self.questions.append(copy.deepcopy(node))
+        note = _parsed(f"_note({len(self.questions) - 1})")
+        note.args.append(node)
+        return note
+
+
 class _Line:
     """Code that asks the program: ``tree`` has a name in place of every part that is data."""
 
@@ -452,6 +501,7 @@ class _Line:
         holes = _Holes(block)
         self.tree = holes.visit(node)
         self.holes = holes.found
+        block.lines.update(dict.fromkeys((name for name, _ in self.holes), block.line + node.lineno - 1))
         self.data = _names(self.tree) - block.program  # also names of functions and modules of Python
         self.code = block.compiled(copy.deepcopy(self.tree), "eval" if isinstance(self.tree, ast.expr) else "exec")
 
@@ -478,10 +528,16 @@ class Block:
         value: Any = last.value
         word = value.func.id if isinstance(value, ast.Call) and isinstance(value.func, ast.Name) else ""
         self.script = word == "keyboard"
+        self.last_line = line + last.lineno - 1
+        self.lines = {"typed": self.last_line}  # where each piece of data comes from
         self.raises: str | None = None
+        self.errors: set[str] = set()
         actions = _actions(last)
         if word == "raises":
-            self.raises, value = ast.unparse(value.args[0]), value.args[1]
+            errors, value = value.args
+            self.raises = ast.unparse(errors)
+            named = errors.elts if isinstance(errors, ast.Tuple) else [errors]
+            self.errors = {_dotted(one).rpartition(".")[2] for one in named}
             actions = [value]
         self.scenario = len(actions) > 1
 
@@ -503,8 +559,13 @@ class Block:
             actions = []
             self._prepared.append(("typed", self.compiled(_Values().visit(value), "eval")))
         self.actions = [_Line(self, action) for action in actions]
+        self.questions: list[ast.expr] = []  # of a condition to the program
+        if self.condition:
+            self.actions[0].code = self.compiled(_Noted(self).visit(copy.deepcopy(self.actions[0].tree)), "eval")
         self._drop_what_nobody_needs()
         lines = [*self.repeated, *self.asked, *self.actions]
+        numbers = (n.value for one in lines for n in ast.walk(one.tree) if isinstance(n, ast.Constant))
+        self.biggest = _biggest(filter(_is_number, numbers))
         names = dict.fromkeys(name for one in lines for name in sorted(one.data))
         self._kept = [name for name in names if name in self._drawn]
         givers = collections.Counter(name for one in self.repeated for name in one.given)
@@ -530,6 +591,7 @@ class Block:
     def _sort(self, node: ast.stmt) -> None:
         """Whether a line prepares data or asks the program."""
         names, (given, changed), chosen = _names(node), _given(node), _chosen(node)
+        self.lines.update(dict.fromkeys(given, self.line + node.lineno - 1))
         if chosen is not None and isinstance(getattr(node, "value", None), ast.Lambda):
             self.refuse(chosen, "усередині lambda дасть кожній програмі інше. Підготуйте ці дані окремим рядком")
         asks = names & self.program or (names & self.seen and not (given and chosen is not None))
@@ -753,6 +815,14 @@ def case_size(case: Case) -> int:
     return sum(map(_size, case["data"].values())) + sum(6 + sum(map(_size, new.values())) for _, new in case["steps"])
 
 
+def _fingerprint(block: Block, case: Case) -> bytes:
+    values = [*case["data"].values(), *(value for number, new in case["steps"] for value in (number, *new.values()))]
+    try:
+        return hashlib.sha256(_code(values).encode("utf-8", "surrogatepass")).digest()
+    except RecursionError:
+        raise LineError(block.line, "у даних надто глибоко вкладені списки, або список містить сам себе") from None
+
+
 def examples(block: Block, seed: str) -> Iterator[Case]:
     """Different examples. Every second one has special values, the others grow from small to big."""
     chance = _Chance(f"{seed}\n{block.text}")
@@ -764,8 +834,7 @@ def examples(block: Block, seed: str) -> Iterator[Case]:
         key = b""
         with contextlib.suppress(NoData):
             case = block.new(source)
-            values = [*case["data"].values(), *(value for number, new in case["steps"] for value in (number, *new.values()))]
-            key = hashlib.sha256(_code(values).encode("utf-8", "surrogatepass")).digest()
+            key = _fingerprint(block, case)
         if not key or key in seen:
             misses += 1
             lost += source.items
@@ -773,3 +842,891 @@ def examples(block: Block, seed: str) -> Iterator[Case]:
         seen.add(key)
         misses = lost = 0
         yield case
+
+
+# --- answers ----------------------------------------------------------------------------
+
+MORE, EMPTY = ("more",), ("empty",)  # the rest of an endless answer; a cell of a table without a value
+_SIMPLE = frozenset({type(None), bool, int, float, str, bytes, complex, fractions.Fraction})
+
+
+def _mark(value: Any) -> str:
+    """What stands before plain data in an answer: ``set``, ``changed``. Numbers, texts and lists have nothing."""
+    return value[0] if type(value) is tuple else ""
+
+
+class _Unclear(Exception):
+    """There is an object where data should be. The text says it to a person."""
+
+
+class _Reader:
+    """Makes plain data of an answer: numbers, texts and lists, and a tuple with the kind for all the rest.
+
+    ``("tuple", [1, 2])``, ``("set", [1, 2])``, ``("map", [[key, value], ...])``, ``("table", columns, index)``,
+    ``("other", "datetime.date(2026, 1, 5)")``. It takes ``longest`` items of an iterator, and ``room`` in all.
+    """
+
+    def __init__(self, longest: int = MAX_ITEMS, room: int = MAX_ALL_ITEMS) -> None:
+        self.longest, self.room, self.cut = longest, room, False
+
+    def read(self, value: Any, depth: int = 0) -> Any:
+        kind = type(value)
+        if kind in _SIMPLE:
+            return value
+        if depth > MAX_DEPTH:
+            raise _Unclear("у відповіді надто глибоко вкладені списки")
+        own = is_remote(value) or issubclass(kind, Missing)
+        if not own and kind.__module__.partition(".")[0] in LIBRARIES.values():
+            return self._of_library(value, depth)
+        if not issubclass(kind, Missing) and isinstance(value, Iterator):
+            return self._items(value, depth, self.longest)
+        if own or not wire.is_plain(value):
+            return self._other(value, own, depth)
+        if isinstance(value, decimal.Decimal):
+            return math.nan if value.is_nan() else value
+        if kind is bytearray:
+            return bytes(value)
+        base = wire.container_kind(kind)
+        if base in wire.DICTS:
+            return "map", self._pairs(wire.contents(value), depth)
+        if kind in (set, frozenset):
+            return "set", self._items(value, depth)
+        if kind in (type({}.keys()), type({}.items())):
+            return "keys", self._items(value, depth)
+        if kind is tuple:
+            return "tuple", self._items(value, depth)
+        if base is not None or kind in (range, type({}.values())):
+            return self._items(value, depth)
+        return "other", repr(value)
+
+    def _other(self, value: Any, own: bool, depth: int) -> Any:
+        """A function of Python, an object of a class that extends ``list`` or ``int``, or no data at all."""
+        if not own:
+            module, path = libraries.place_of(value)
+            if path:
+                return "other", ".".join(path if module == "builtins" else [module, *path])
+            with contextlib.suppress(wire.NotPlainError):
+                return self.read(wire.base_value(value), depth)
+        raise _Unclear(f"у відповіді є {_called(value)}" if depth else _called(value))
+
+    def _items(self, items: Iterable[Any], depth: int, most: int = MAX_ALL_ITEMS) -> list[Any]:
+        if type(items) is list and len(items) <= self.room and _SIMPLE.issuperset(map(type, items)):
+            self.room -= len(items)
+            return items.copy()
+        read: list[Any] = []
+        for item in items:
+            self.room -= 1
+            if self.room < 0 or len(read) == most:
+                self.cut = True
+                return [*read, MORE]
+            read.append(self.read(item, depth + 1))
+        return read
+
+    def _pairs(self, pairs: Iterable[Any], depth: int) -> list[Any]:
+        read: list[Any] = []
+        for key, value in pairs:
+            self.room -= 1
+            if self.room < 0:
+                self.cut = True
+                return [*read, [MORE, MORE]]
+            read.append([self.read(key, depth + 1), self.read(value, depth + 1)])
+        return read
+
+    def _of_library(self, value: Any, depth: int) -> Any:
+        numpy, pandas = sys.modules.get("numpy"), sys.modules.get("pandas")
+        if pandas is not None:
+            if value is pandas.NaT or value is pandas.NA:
+                return EMPTY
+            if isinstance(value, pandas.Timestamp):
+                return self.read(value.to_pydatetime(warn=False), depth)
+            if isinstance(value, pandas.Timedelta):
+                return self.read(value.to_pytimedelta(), depth)
+            if isinstance(value, (pandas.DataFrame, pandas.Series)):
+                # The numbers of rows are not compared: two correct programs often have different ones.
+                counted = value.index.nlevels == 1 and pandas.api.types.is_integer_dtype(value.index.dtype)
+                index = None if counted or not len(value.index) else self._items(value.index, depth)
+                if isinstance(value, pandas.DataFrame):
+                    return "table", [[self.read(name, depth + 1), self._cells(one, depth)] for name, one in value.items()], index
+                cells = self._cells(value, depth)
+                return cells if index is None else ("map", [list(pair) for pair in zip(index, cells, strict=False)])
+        if numpy is not None and isinstance(value, (numpy.ndarray, numpy.generic)):
+            if value.dtype.kind in "mM":
+                value = value.astype(f"{value.dtype.kind}8[us]")
+            if isinstance(value, numpy.ndarray) and value.size > max(self.room, 0):
+                value, self.cut = value.flat[: max(self.room, 0)], True
+            data = value.tolist()
+            if isinstance(data, numpy.generic):  # a long double stays what it is
+                data = complex(data) if data.dtype.kind == "c" else float(data)  # type: ignore[arg-type]
+            return self.read(data, depth)
+        module, path = libraries.place_of(value)
+        if path:
+            return "other", ".".join([module, *path])
+        if isinstance(value, collections.abc.Iterable):  # an index, a polynomial
+            return self._items(value, depth)
+        return "other", repr(value)
+
+    def _cells(self, column: Any, depth: int) -> list[Any]:
+        """``None`` and ``nan`` are the same empty cell of a table."""
+        cells = self._items(column.array, depth)
+        return [EMPTY if one is None or _is_nan(one) else one for one in cells]
+
+
+def _called(value: Any) -> str:
+    """An object of the program, as a person would call it."""
+    if issubclass(type(value), Missing):
+        value = vars(value).get("_pg_value", value)
+    kind, name = type(value), ""
+    is_class = issubclass(kind, (type, StudentClass))
+    if not is_class and not (issubclass(kind, StudentFunction) or isinstance(value, _FUNCTIONS)):
+        return f"об'єкт {kind.__name__}"
+    try:
+        name = str(value.__name__)
+    except StudentGoneError:
+        raise
+    except Exception:  # noqa: BLE001 - it has no name, or the program does not tell it
+        name = ""
+    return f"{'клас' if is_class else 'функція'} {name if name.isidentifier() else ''}".rstrip()
+
+
+_FUNCTIONS = (types.FunctionType, types.BuiltinFunctionType, types.MethodType, functools.partial)
+
+
+def ask(block: Block, case: Case, program: Any, like: Answers | None = None) -> Answers:
+    """What the program answers to an example: one answer for each step.
+
+    ``like`` are the answers of the reference. They tell what to look at when nothing is returned, and
+    where to stop reading an endless answer.
+    """
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+        if block.script:
+            return [_typed(case["steps"][0][1]["typed"], program.__name__, out)]
+        space = block.space()
+        for name in block.uses:  # only these: each of them is a question to the program
+            try:
+                space[name] = getattr(program, name)
+            except AttributeError:
+                return [("refused", f"у програмі немає {name}")]
+        try:
+            space |= (data := copy.deepcopy(case["data"]))
+            for line in block.repeated:
+                eval(line.code, space)
+            space |= data
+            for line in block.asked:
+                eval(line.code, space)
+        except StudentGoneError:
+            raise
+        except (Exception, SystemExit) as error:  # noqa: BLE001 - whatever the program raises is its answer
+            return [("refused", _refusal(error))]
+        answers = []
+        for step, (number, holes) in enumerate(case["steps"]):
+            wanted = like[step] if like and step < len(like) else None
+            given = {} if block.scenario else case["data"] | holes  # as they were before any question
+            answers.append(_answer(block, block.actions[number], space | copy.deepcopy(holes), given, out, wanted))
+        return answers
+
+
+def _refusal(error: BaseException) -> str:
+    return describe(error)[:1000]
+
+
+def _typed(lines: list[str], name: str, out: io.StringIO) -> tuple[str, Any]:
+    """What a program prints when these lines are typed in for it."""
+    typed = io.StringIO("".join(f"{line}\n" for line in lines))
+
+    def read(_prompt: object = "", /) -> str:
+        line = typed.readline()
+        if not line:
+            raise EOFError("EOF when reading a line")
+        return line.removesuffix("\n")
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(sys, "stdin", typed)
+        patch.setattr(builtins, "input", read)
+        try:
+            runpy.run_module(name, run_name="__main__")
+        except SystemExit:
+            pass
+        except StudentGoneError:
+            raise
+        except Exception as error:  # noqa: BLE001 - whatever the program raises is its answer
+            return "refused", _refusal(error)
+    return "ok", ("printed", out.getvalue(), "")
+
+
+def _answer(
+    block: Block, line: _Line, space: dict[str, Any], given: dict[str, Any], out: io.StringIO, like: tuple[str, Any] | None
+) -> tuple[str, Any]:
+    """The answer to one question. Besides what ``_Reader`` gives, its value may be:
+
+    ``("printed", text, note)`` or ``("changed", [[name, value], ...], note)`` when nothing is returned,
+    ``("nothing", note)`` when the reference returns something here, ``("held", True, "i = 5")`` of a
+    condition, ``("raised", "ValueError")``. A note is for a person: it says what the program did instead.
+    """
+    wanted = like[1] if like else None
+    kind = _mark(wanted)
+    data = [name for name in sorted(line.data) if _can_change(space.get(name))]
+    before = _state(space, [name for name in data if name not in given])
+    start = out.tell()
+    notes: dict[int, Any] = {}
+
+    def note(number: int, value: Any) -> Any:
+        notes[number] = value
+        return value
+
+    try:
+        value = eval(line.code, space | {"_note": note})
+        if block.condition:
+            return "ok", ("held", bool(value), _noted(block, notes, space))
+        if kind == "changed":
+            reader = _Reader(*_limits(wanted))
+            after = [[name, reader.read(space[name])] for name, _ in wanted[1]]
+            before |= _state(given, [name for name, _ in after if name in given])
+            same = all(repr(now) == repr(before.get(name)) for name, now in after)
+            returned = "" if value is None else f"повернуто {_brief(value)}, а "
+            return "endless" if reader.cut else "ok", ("changed", after, f"{returned}дані не змінилися" if same else "")
+        if kind == "printed":
+            text = out.getvalue()[start:]
+            nothing = "" if value is None else f"повернуто {_brief(value)}, а надруковано нічого"
+            return "ok", ("printed", text, "" if text.strip() else nothing)
+        reader = _Reader(*_limits(wanted)) if like else _Reader()
+        plain = reader.read(value)  # the program still works while its generator is read
+    except _Unclear as error:
+        return "object", str(error)
+    except StudentGoneError:
+        raise
+    except (Exception, SystemExit) as error:  # noqa: BLE001 - whatever the program raises is its answer
+        if any(cls.__name__ in block.errors for cls in type(error).__mro__):
+            return "ok", ("raised", block.raises)
+        asked = _noted(block, notes, space)
+        return "refused", _refusal(error) + (f" ({asked})" if asked else "")
+    if plain is not None or block.raises:
+        return "endless" if reader.cut else "ok", plain
+    text = out.getvalue()[start:]
+    before |= _state(given, [name for name in data if name in given])
+    changed = [[name, now] for name, now in _state(space, data).items() if repr(now) != repr(before.get(name))]
+    if like is None:
+        return "ok", ("changed", changed, "") if changed else ("printed", text, "") if text.strip() else None
+    if changed or text.strip():
+        return "ok", ("nothing", f"None, а {_changes(changed) if changed else 'надруковано ' + _visible(text.strip())}")
+    return "ok", None
+
+
+def _can_change(value: Any) -> bool:
+    return isinstance(value, tuple) or wire.container_kind(type(value)) is not None
+
+
+def _state(space: dict[str, Any], names: Iterable[str]) -> dict[str, Any]:
+    """What is in the data now, to see whether the program changes it."""
+    state = {}
+    for name in names:
+        with contextlib.suppress(_Unclear):
+            state[name] = _Reader().read(space[name])
+    return state
+
+
+def _limits(wanted: Any) -> tuple[int, int]:
+    """How much of an answer to read when the reference has this one: a bit more, to see that it is longer."""
+    lists = [value for value in _inside(wanted) if isinstance(value, list)]
+    return 1 + max(map(len, lists), default=0), 100 + 2 * sum(map(len, lists))
+
+
+def _inside(value: Any) -> Iterator[Any]:
+    """The value and everything in it."""
+    yield value
+    if isinstance(value, (list, tuple)):
+        for one in value:
+            yield from _inside(one)
+
+
+def _noted(block: Block, notes: dict[int, Any], space: dict[str, Any]) -> str:
+    """What the program has answered while a condition was checked: ``i = 5``."""
+    data = {name: value for name, value in space.items() if name not in block.program and name != "__builtins__"}
+    short = {  # stand in the question instead of their names: ``root(5)``
+        name: _as_code(value) for name, value in data.items()
+        if name[0] == "_" or type(value) in (int, float, bool, str) and not _is_big(value)
+    }
+    texts = {}
+    for number, value in sorted(notes.items()):
+        question = _Put(short).visit(copy.deepcopy(block.questions[number]))
+        texts[_short(ast.unparse(question), 80)] = _brief(value)
+    return _short(", ".join(f"{question} = {answer}" for question, answer in texts.items()), 300)
+
+
+# --- how an answer looks ----------------------------------------------------------------
+
+
+def said(block: Block, answers: Answers) -> str:
+    """The last of these answers for a person."""
+    kind, value = answers[-1]
+    mark = _mark(value)
+    if kind not in ("ok", "endless"):
+        text = _visible(value)
+    elif mark == "printed":
+        text = _visible(value[1]).strip("\n") if value[1].strip() else value[2] or "нічого не надруковано"
+    elif mark == "changed":
+        text = value[2] or _changes(value[1])
+    elif mark == "nothing":
+        text = value[1]
+    elif mark == "held":
+        text = f"{value[1]} ({value[2]})" if value[2] else str(value[1])
+    elif mark == "raised":
+        text = f"виняток {value[1]}"
+    else:
+        text = _shown(value)
+    return _short(text + (", без винятку" if block.raises and kind == "ok" and mark != "raised" else ""), MAX_SAID)
+
+
+def _changes(changed: list[Any]) -> str:
+    named = [f"{name} = {_shown(value)}" for name, value in changed if name[0] != "_"]
+    others = [_shown(value) for name, value in changed if name[0] == "_"]
+    return ", ".join([*named, *([f"дані стали {' і '.join(others)}"] if others else [])])
+
+
+def _shown(value: Any) -> str:
+    """Plain data the way Python prints it."""
+    if isinstance(value, list):
+        return f"[{', '.join(map(_shown, value))}]"
+    if not isinstance(value, tuple):
+        try:
+            return repr(value)
+        except ValueError:  # a number of more than 4300 digits
+            return hex(value)
+    kind, *rest = value
+    if kind == "tuple":
+        return f"({', '.join(map(_shown, rest[0]))}{',' if len(rest[0]) == 1 else ''})"
+    if kind == "set":
+        return f"{{{', '.join(map(_shown, sorted(rest[0], key=_order)))}}}" if rest[0] else "set()"
+    if kind in ("map", "table"):
+        pairs = "{" + ", ".join("..." if key == MORE else f"{_shown(key)}: {_shown(one)}" for key, one in rest[0]) + "}"
+        index = f", index={_shown(rest[1])}" if len(rest) > 1 and rest[1] is not None else ""
+        return pairs if kind == "map" else f"pd.DataFrame({pairs}{index})"
+    if kind == "keys":
+        return _shown(rest[0])
+    return rest[0] if kind == "other" else {MORE: "...", EMPTY: "nan"}[value]
+
+
+def _brief(value: Any) -> str:
+    if not issubclass(type(value), Missing) and isinstance(value, Iterator):
+        return "генератор"  # reading it here would leave nothing for the others
+    try:
+        return _short(_shown(_Reader(room=100).read(value)), 120)
+    except _Unclear as error:
+        return str(error)
+
+
+def _visible(text: str) -> str:
+    """Line breaks stay, other characters that nobody sees become ``\\x1b``."""
+    return "".join(
+        one if one.isprintable() or one == "\n" else "    " if one == "\t" else one.encode("unicode_escape").decode()
+        for one in text[: 100 * MAX_SAID]
+    )
+
+
+def _short(text: str, most: int) -> str:
+    return text if len(text) <= most else f"{text[: most - most // 3 - 5]} ... {text[-(most // 3) :]}"
+
+
+# --- two answers ------------------------------------------------------------------------
+
+_FRACTION = re.compile(r"(-?\d+\.\d+)")
+_NUMBER = re.compile(r"-?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?")
+_PRINTED = re.compile(rf"(?:(?<![\w.)\]])-)?{_NUMBER.pattern[2:]}|\w+|[^\w\s]")
+
+
+def _is_number(value: Any) -> bool:
+    return isinstance(value, (int, float, complex, fractions.Fraction, decimal.Decimal))
+
+
+def _is_nan(value: Any) -> bool:
+    return isinstance(value, float) and math.isnan(value)
+
+
+class Rule:
+    """How two answers are compared.
+
+    Floats are the same when they differ by ``near`` of their size. ``step`` is one unit of the last digit
+    where the line has ``round(f(x), 2)``. ``bools``: the reference says only yes or no, so ``None`` is a no.
+    """
+
+    def __init__(self, near: float = 1e-6, step: float = 0.0, bools: bool = False) -> None:
+        self.near, self.step, self.bools = near, step, bools
+
+    def agree(self, right: Any, value: Any, scale: float) -> bool:
+        """``right`` is from the reference. ``scale``: how big the numbers of the data are."""
+        kind, other = _mark(right), _mark(value)
+        if kind == "printed":
+            return kind == other and self._printed(right[1], value[1], scale)
+        if kind == "changed":
+            return kind == other and self.same(right[1], value[1], scale)
+        if kind in ("held", "raised"):
+            return kind == other and right[1] == value[1]
+        value = None if other == "nothing" else value
+        if self.bools:
+            return right is (bool(value[1]) if other in ("tuple", "set", "keys", "map") else bool(value))
+        return self.same(right, value, scale)
+
+    def same(self, a: Any, b: Any, scale: float) -> bool:
+        if a == b:
+            return True
+        if _is_number(a):
+            return _is_nan(a) if b == EMPTY else _is_number(b) and self._numbers(a, b, scale)
+        if a is None or isinstance(a, (str, bytes)):
+            return type(a) is type(b) is str and _alike(a, b)
+        if a == EMPTY:
+            return b is None or _is_nan(b)
+        if _mark(a) == _mark(b) == "table":
+            (columns, labels), (others, theirs) = _by_label(*a[1:]), _by_label(*b[1:])
+            return self.same(labels, theirs, scale) and self._any_order(columns, others, scale)
+        (kind, items), (other, theirs) = _opened(a), _opened(b)
+        if kind in ("set", "keys"):
+            return other in ("list", "set", "keys") and self._any_order(items, theirs, scale)
+        if kind == "map":
+            return kind == other and self._any_order(items, theirs, scale)
+        if kind != "list" or other not in ("list", "keys") or len(items) != len(theirs):
+            return False
+        return all(self.same(one, another, scale) for one, another in zip(items, theirs, strict=True))
+
+    def _numbers(self, a: Any, b: Any, scale: float) -> bool:
+        if isinstance(a, int) and isinstance(b, int):
+            return abs(a - b) <= self.step
+        try:
+            x, y = complex(a), complex(b)
+            size, distance = max(abs(x), abs(y)), abs(x - y)
+        except OverflowError:  # 10 ** 400 and a float
+            return False
+        if cmath.isnan(x) or cmath.isnan(y):
+            return cmath.isnan(x) and cmath.isnan(y)
+        if math.isinf(size):
+            return x == y
+        if self.step:  # the teacher has said how exact the answer is
+            return distance <= max(self.step, 1e-12 * size)
+        return distance <= self.near * max(size, 1e-3 * scale, 1e-3)
+
+    def _any_order(self, a: list[Any], b: list[Any], scale: float) -> bool:
+        if len(a) != len(b):
+            return False
+        left = collections.Counter(map(repr, b))
+        rest = []
+        for one in a:
+            if left[key := repr(one)]:
+                left[key] -= 1
+            else:
+                rest.append(one)
+        theirs = []
+        for one in b:
+            if left[key := repr(one)]:
+                left[key] -= 1
+                theirs.append(one)
+        pairs = zip(sorted(rest, key=_order), sorted(theirs, key=_order), strict=True)
+        missed = [pair for pair in pairs if not self.same(*pair, scale)]
+        if len(missed) > 300:
+            return False
+        others = [one for _, one in missed]  # almost equal floats may stand in another order
+        for one, _ in missed:
+            found = next((n for n, another in enumerate(others) if self.same(one, another, scale)), None)
+            if found is None:
+                return False
+            del others[found]
+        return True
+
+    def _printed(self, a: str, b: str, scale: float) -> bool:
+        """Words and numbers matter, spaces do not."""
+        words, others = _PRINTED.findall(a), _PRINTED.findall(b)
+        return len(words) == len(others) and all(self._word(*pair, scale) for pair in zip(words, others, strict=True))
+
+    def _word(self, a: str, b: str, scale: float) -> bool:
+        if a == b or not (_NUMBER.fullmatch(a) and _NUMBER.fullmatch(b)):
+            return a == b
+        if a.removeprefix("-").isdecimal() and b.removeprefix("-").isdecimal():
+            return False  # 09:05 is not 9:5
+        return _alike(a, b) or self._numbers(float(a), float(b), scale)
+
+
+def _opened(value: Any) -> tuple[str, Any]:
+    if isinstance(value, list):
+        return "list", value
+    kind = _mark(value)
+    return "list" if kind == "tuple" else kind, value[1] if kind and len(value) > 1 else None
+
+
+def _by_label(columns: list[Any], labels: list[Any] | None) -> tuple[list[Any], list[Any] | None]:
+    """The rows of a table that have labels, in the order of these labels: ``groupby`` sorts them, a loop does not."""
+    if labels is None:
+        return columns, None
+    names = sorted(range(len(columns)), key=lambda n: _order(columns[n][0]))
+    rows = sorted(range(len(labels)), key=lambda n: [_order(labels[n]), *(_order(columns[k][1][n]) for k in names)])
+    return [[name, [cells[n] for n in rows]] for name, cells in columns], [labels[n] for n in rows]
+
+
+def _order(value: Any) -> tuple[Any, ...]:
+    """To sort any plain data: what is almost equal comes together."""
+    if _is_number(value):
+        try:
+            size = complex(value)
+        except OverflowError:
+            return 0, math.copysign(math.inf, value), 0.0
+        return (1, 0.0, 0.0) if cmath.isnan(size) else (0, float(f"{size.real:.5g}"), float(f"{size.imag:.5g}"))
+    if isinstance(value, str):
+        return 2, value
+    if isinstance(value, list) or (isinstance(value, tuple) and len(value) > 1 and isinstance(value[1], list)):
+        return 3, [_order(one) for one in (value if isinstance(value, list) else value[1])]
+    return 4, repr(value)
+
+
+def _alike(a: str, b: str) -> bool:
+    """Two texts that differ only by one unit of the last digit in some numbers: ``0.12`` and ``0.13``."""
+    x, y = _FRACTION.split(a), _FRACTION.split(b)
+    if len(x) != len(y) or x[::2] != y[::2]:
+        return False
+    for one, other in zip(x[1::2], y[1::2], strict=True):
+        digits = len(one.partition(".")[2])
+        if len(other.partition(".")[2]) != digits or abs(float(one) - float(other)) > 1.001 * 10.0**-digits:
+            return False
+    return True
+
+
+def agree(got: Answers, expected: Answers, rule: Rule, scale: float, *, scenario: bool) -> bool:
+    return len(got) == len(expected) and all(
+        _agrees(one, right, rule, scale, scenario) for one, (_, right) in zip(got, expected, strict=True)
+    )
+
+
+def _agrees(one: tuple[str, Any], right: Any, rule: Rule, scale: float, scenario: bool) -> bool:
+    kind, value = one
+    if kind == "refused":
+        return False
+    if right is None and scenario:  # nothing to compare: ``s.push(1)`` may return the stack
+        return True
+    if kind == "object":  # always a yes, such as a match of ``re``
+        return rule.bools and right is True
+    return kind == "ok" and rule.agree(right, value, scale)
+
+
+def _numbers_in(value: Any) -> Iterator[Any]:
+    return filter(_is_number, _inside(value))
+
+
+def _biggest(numbers: Iterable[Any]) -> float:
+    big = 0.0
+    for number in numbers:
+        with contextlib.suppress(OverflowError):  # 10 ** 400
+            size = abs(complex(number))
+            big = max(big, size) if math.isfinite(size) else big
+    return big
+
+
+def scale_of(block: Block, case: Case) -> float:
+    """The biggest number of the data: a sum of such numbers cannot be more exact than they are."""
+    big = block.biggest
+    for name, value in _all_data(case):
+        with contextlib.suppress(_Unclear):
+            numbers = _NUMBER.findall("\n".join(value)) if name == "typed" else _numbers_in(_Reader().read(value))
+            big = max(big, _biggest(numbers))
+    return big
+
+
+def _all_data(case: Case) -> Iterator[tuple[str, Any]]:
+    yield from case["data"].items()
+    for _, holes in case["steps"]:
+        yield from holes.items()
+
+
+# --- the record of the reference --------------------------------------------------------
+
+
+def _shifted(value: Any, way: Callable[[], int]) -> Any:
+    """The same data with every float changed by about 1e-12 of it. ``way`` gives 1 or -1."""
+    kind = type(value)
+    if isinstance(value, float):
+        return value * (1 + way() * TINY)
+    if kind is fractions.Fraction or kind is decimal.Decimal:
+        return value * (1 + way() * kind(1) / 2**40)
+    if kind in (list, tuple, set, frozenset):
+        return kind(_shifted(one, way) for one in value)
+    if kind is dict:
+        return {key: _shifted(one, way) for key, one in value.items()}
+    if hasattr(kind, "columns"):  # a table
+        return value.apply(lambda column: _shifted(column, way))
+    if hasattr(kind, "__array__") and value.dtype.kind == "f":
+        signs = importlib.import_module("numpy").array([way() for _ in range(value.size)])
+        return value * (1 + signs.reshape(value.shape) * TINY)
+    return value
+
+
+_TYPED_FLOAT = re.compile(r"(?<![\w.])-?\d+\.\d+(?![\w.])")
+
+
+def _nudged(case: Case, seed: float, way: int) -> Case:
+    """The same example, but each float is a trifle bigger or smaller. ``way`` -1 changes them the other way."""
+    chance = random.Random(seed)
+
+    def sign() -> int:
+        return way * chance.choice((-1, 1))
+
+    def moved(data: dict[str, Any]) -> dict[str, Any]:
+        return {
+            name: [_TYPED_FLOAT.sub(lambda found: repr(_shifted(float(found[0]), sign)), line) for line in value]
+            if name == "typed" else _shifted(value, sign)
+            for name, value in data.items()
+        }
+
+    return {"data": moved(case["data"]), "steps": [(number, moved(holes)) for number, holes in case["steps"]]}
+
+
+class Record:
+    """The examples of one check and the answers of the reference, from the simplest one.
+
+    An example is dropped when the reference refuses it, is slow or gives no number, when it does not
+    repeat its answer, and when a change in the 12th digit gives another one: correct programs differ there.
+    """
+
+    def __init__(
+        self, block: Block, seed: str, count: int, program: Any, budget_ms: float, spent_ms: Callable[[], float]
+    ) -> None:
+        self.block, self.program = block, program
+        self.cases: list[Case] = []
+        self.answers: list[Answers] = []
+        self.bools = False
+        self.dropped: collections.Counter[str] = collections.Counter()
+        self.refusal = ""  # the first of them, or the object that the reference gives
+        self.stopped: str | None = None
+        self.current: Case = {"data": {}, "steps": []}
+        self.moved = 0
+        self._budget, self._spent_ms, self._spent, self._size = budget_ms, spent_ms, 0.0, 0
+        self._chance = random.Random(f"{seed}\n{block.text}")
+        self._rule = Rule(step=block.unit)
+        self._seen: set[bytes] = set()
+        self._emptied: collections.Counter[str] = collections.Counter()
+        fruitless = 0
+        for case in examples(block, seed):
+            kept, dropped = len(self.cases), self.dropped.total()
+            self._add(case)
+            fruitless += len(self.cases) == kept and self.dropped.total() == dropped
+            if self.stopped or len(self.cases) + self.dropped.total() >= count or fruitless > 3 * count:
+                break
+        else:
+            self.stopped = "few"
+        if not self.cases:
+            self.dropped += self._emptied
+        self._even_out()
+        self._drop_huge()
+        order = sorted(range(len(self.cases)), key=lambda n: (case_size(self.cases[n]), n))
+        self.cases, self.answers = [self.cases[n] for n in order], [self.answers[n] for n in order]
+        given = [value for answers in self.answers for _, value in answers if value is not None or not block.scenario]
+        self.bools = bool(given) and all(type(value) is bool for value in given)
+
+    def _add(self, case: Case) -> None:
+        block, self.current = self.block, case
+        _packed(block, case, [])  # says which line gives what cannot be written down, or even copied
+        answers, took = self._timed(case)
+        if block.scenario and len(answers) == len(case["steps"]):
+            good = [step for step, (kind, _) in zip(case["steps"], answers, strict=True) if kind != "refused"]
+            if len(good) < len(answers):  # ``pop`` of an empty stack
+                if not good:
+                    self._emptied[self._why(answers)] += 1
+                    return
+                self.current = case = case | {"steps": good}
+                answers, took = self._timed(case)
+            key = _fingerprint(block, case)
+            if key in self._seen:
+                return
+            self._seen.add(key)
+        why = self._why(answers) or ("slow" if took > self._budget / 3 else "") or self._shaky(case, answers)
+        if why:
+            self.dropped[why] += 1
+            if self.dropped["slow"] == 5:
+                self.stopped = "slow"
+            return
+        self.cases.append(case)
+        self.answers.append(answers)
+        self._size += len(_packed(block, case, answers))
+        self._spent += took
+        if self._size > MAX_RECORD:
+            self.stopped = "big"
+        elif self._spent >= self._budget:
+            self.stopped = "slow"
+
+    def _timed(self, case: Case) -> tuple[Answers, float]:
+        """Only measured: a program that is stopped in the middle of its work cannot be asked again."""
+        start = self._spent_ms()
+        answers = ask(self.block, case, self.program)
+        spent = self._spent_ms() - start
+        if self.block.scenario:  # ``push`` may return the stack: this is not compared
+            answers = [("ok", None) if kind == "object" else (kind, value) for kind, value in answers]
+        return answers, spent
+
+    def _why(self, answers: Answers) -> str:
+        """Why these answers cannot be compared with others."""
+        for kind, value in answers:
+            if kind in ("refused", "object"):
+                self.refusal = self.refusal or value
+                return f"refused:{value.partition(':')[0]}" if kind == "refused" else kind
+            if kind == "endless":
+                return kind
+            mark = value[0] if type(value) is tuple else ""
+            if self.block.raises and mark != "raised":
+                return "answered"
+            if mark == "held" and not value[1]:
+                example = self.block.show(self.current).replace("\n", "; ")
+                text = f"еталон не виконує цієї умови: {said(self.block, answers)}. Приклад: {_short(example, 200)}. "
+                hint = "Якщо це запитання з відповіддю «так» чи «ні», а не умова, візьміть його в bool(...)"
+                raise LineError(self.block.last_line, text + hint)
+        if not _finite(value for _, value in answers) and _finite(_plain_data(self.current)):
+            return "infinite"
+        return ""
+
+    def _shaky(self, case: Case, answers: Answers) -> str:
+        block, scale, seed = self.block, scale_of(self.block, case), self._chance.random()
+        for way in (1, -1):  # every number goes up once and down once
+            with self._moving(way):
+                again = ask(block, _nudged(case, seed, way), self.program, answers)
+            if not agree(again, answers, self._rule, scale, scenario=block.scenario):
+                again = ask(block, case, self.program, answers)
+                return "edge" if agree(again, answers, self._rule, scale, scenario=block.scenario) else "unstable"
+        return ""
+
+    @contextlib.contextmanager
+    def _moving(self, way: int) -> Iterator[None]:
+        """Meanwhile ``round`` gets a trifle bigger or smaller numbers: 0.125 is rounded in two ways."""
+        numpy, pandas = sys.modules.get("numpy"), sys.modules.get("pandas")
+        places: list[tuple[Any, str]] = [(builtins, "round")]
+        if numpy is not None:
+            places += [(numpy, "round"), (numpy, "around")]
+        if pandas is not None:
+            places += [(pandas.Series, "round"), (pandas.DataFrame, "round")]
+        with pytest.MonkeyPatch.context() as patch:
+            for owner, name in places if self.moved < MAX_MOVED else ():
+                patch.setattr(owner, name, self._moved(getattr(owner, name), way, patch))
+            yield
+
+    def _moved(self, real: Callable[..., Any], way: int, patch: pytest.MonkeyPatch) -> Callable[..., Any]:
+        def moved(value: Any, *digits: Any, **named: Any) -> Any:
+            self.moved += 1
+            if self.moved >= MAX_MOVED:
+                patch.undo()
+            if type(value) is int:  # 25 is between 20 and 30
+                tens = bool(digits) and type(digits[0]) is int and digits[0] < 0
+                return int(real(fractions.Fraction(4 * value + way, 4), *digits)) if tens else real(value, *digits, **named)
+            return real(_shifted(value, lambda: way), *digits, **named)
+
+        return moved
+
+    def _even_out(self) -> None:
+        """What a function changes in one example, or prints, is looked at in all of them.
+
+        A list that is already sorted stays as it is, and the program has to leave it so.
+        """
+        changing: dict[int, set[str]] = collections.defaultdict(set)
+        printing: set[int] = set()
+        silent = True
+        for case, answers in zip(self.cases, self.answers, strict=True):
+            for (number, _), (_, value) in zip(case["steps"], answers, strict=True):
+                if _mark(value) == "changed":
+                    changing[number] |= {name for name, _ in value[1]}
+                elif _mark(value) == "printed" and value[1].strip():
+                    printing.add(number)
+                silent = silent and (value is None or (_mark(value) == "printed" and not value[1].strip()))
+        if silent and self.cases:
+            self.dropped["silent"] += len(self.cases)
+            self.cases, self.answers = [], []
+
+        def looked_at(number: int, answer: tuple[str, Any]) -> tuple[str, Any]:
+            kind, value = answer
+            names = sorted(changing[number])
+            if names and (value is None or _mark(value) == "printed" or (_mark(value) == "changed" and [name for name, _ in value[1]] != names)):
+                return "ok", ("changed", [[name, None] for name in names], "")
+            return ("ok", ("printed", "", "")) if value is None and number in printing else (kind, value)
+
+        for index, (case, answers) in enumerate(zip(self.cases, self.answers, strict=True)):
+            like = [looked_at(number, answer) for (number, _), answer in zip(case["steps"], answers, strict=True)]
+            if like != answers:
+                self.answers[index] = ask(self.block, case, self.program, like)
+
+    def _drop_huge(self) -> None:
+        """A system without a solution gives 3e16 or an exception: that depends on how the program rounds.
+
+        ``energy(mass)`` is always that big, so an answer is also compared with the usual one here.
+        """
+        sizes = [
+            max((abs(x) for _, value in answers for x in _numbers_in(value) if isinstance(x, float) and math.isfinite(x)), default=0.0)
+            for answers in self.answers
+        ]
+        usual = statistics.median(sizes) if sizes else 0.0
+        good = [n for n, size in enumerate(sizes) if size <= HUGE * max(1.0, usual, scale_of(self.block, self.cases[n]))]
+        if len(good) < len(sizes):
+            self.dropped["huge"] = len(sizes) - len(good)
+            self.cases, self.answers = [self.cases[n] for n in good], [self.answers[n] for n in good]
+
+
+def _plain_data(case: Case) -> Iterator[Any]:
+    for _, value in _all_data(case):
+        with contextlib.suppress(_Unclear):
+            yield _Reader().read(value)
+
+
+def _finite(values: Iterable[Any]) -> bool:
+    floats = (number for value in values for number in _numbers_in(value) if isinstance(number, (float, complex)))
+    return all(map(cmath.isfinite, floats))
+
+
+# --- the record as text -----------------------------------------------------------------
+
+
+class _Writer(wire.Codec):
+    """Functions and classes that a description may name are written by their names: ``math.sin``."""
+
+    def encode_other(self, value: Any, depth: int) -> Any:
+        module, path = libraries.place_of(value)
+        owner = getattr(value, "__objclass__", None)
+        if not path and owner is not None and getattr(owner, value.__name__, None) is value:  # ``str.upper``
+            module, path = libraries.place_of(owner)
+            path = [*path, value.__name__]
+        if path:
+            return {"t": "place", "v": [module, *path]}
+        return super().encode_other(value, depth)
+
+    def decode_other(self, tag: str, data: dict[str, Any]) -> Any:
+        if tag != "place":
+            return super().decode_other(tag, data)
+        module, *path = data["v"]
+        if module.partition(".")[0] not in _KNOWN:
+            raise wire.ProtocolError("unknown module")
+        return functools.reduce(getattr, path, importlib.import_module(module))
+
+
+_KNOWN = frozenset({"builtins", *MODULES, *LIBRARIES.values()})
+
+
+def _packed(block: Block, case: Case, answers: Answers) -> bytes:
+    try:
+        return b"".join(_Writer().message([case, answers]))
+    except wire.NotPlainError:
+        for name, value in _all_data(case):
+            try:
+                _Writer().message(value)
+            except wire.NotPlainError as error:
+                kind = re.search(r"of type (\w+)$", str(error))
+                why = f"є значення типу {kind[1]}, а записати можна лише звичайні дані: числа, тексти, списки" if kind else "надто глибоко вкладені або завеликі дані"
+                raise LineError(block.lines.get(name, block.last_line), f"у прикладі {why}") from None
+        raise LineError(block.last_line, "відповідь еталона завелика або надто глибоко вкладена") from None
+
+
+def store(record: Record) -> str:
+    """The examples and the answers as a text: the format of messages, one for each example, nothing that is run."""
+    parts = [_packed(record.block, *pair) for pair in zip(record.cases, record.answers, strict=True)]
+    return base64.b64encode(bytes([record.bools]) + b"".join(parts)).decode("ascii")
+
+
+def restore(text: str) -> tuple[list[Case], list[Answers], bool]:
+    data = memoryview(base64.b64decode(text, validate=True))
+    cases, answers, start = [], [], 1
+    while start < len(data):
+        size, raw = wire._HEADER.unpack_from(data, start)
+        start += wire._HEADER.size
+        message = wire.parse(bytes(data[start : start + size]), bytes(data[start + size : start + size + raw]))
+        case, given = _Writer().unpack(message)
+        cases.append(case)
+        answers.append(given)
+        start += size + raw
+    return cases, answers, data[0] == 1

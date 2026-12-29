@@ -1,17 +1,36 @@
-"""Arrays and tables in a description of data: what is shown to a student gives the same data again.
+"""Arrays and tables in a description of data and in the answers of a program.
 
 Runs inside the image, see ``test_libraries_integration.py``.
 """
 
 from __future__ import annotations
 
+import datetime
 import itertools
+import types
+from collections.abc import Callable
 from typing import Any
 
 import numpy as np
 import pandas as pd
+import pygrader_arrays
+import pygrader_libraries
+import pygrader_tables
 import pytest
-from pygrader_random import Block, Case, LineError, case_size, examples
+from pygrader_random import (
+    Block,
+    Case,
+    LineError,
+    Record,
+    Rule,
+    agree,
+    ask,
+    case_size,
+    examples,
+    restore,
+    said,
+    store,
+)
 
 NUMPY = """
 arrays(floats(-9, 9), 3, 3) + 50 * np.eye(3)
@@ -40,6 +59,13 @@ one_of(pd.NA, 1)
 """
 
 
+@pytest.fixture(autouse=True)
+def _libraries_of_the_task(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(pygrader_libraries, "_allowed", frozenset({"numpy", "pandas"}))
+    pygrader_arrays.register()
+    pygrader_tables.register()
+
+
 def _cases(text: str) -> tuple[Block, list[Case]]:
     block = Block(text, ["f"], 1)
     return block, list(itertools.islice(examples(block, "seed"), 100))
@@ -52,6 +78,8 @@ def _same(a: Any, b: Any) -> bool:
         return a.equals(b) and a.index.equals(b.index)
     if isinstance(a, list):
         return len(a) == len(b) and all(map(_same, a, b))
+    if isinstance(a, dict):
+        return a.keys() == b.keys() and all(_same(a[name], b[name]) for name in a)
     return type(a) is type(b) and (a is b or bool(a == b))
 
 
@@ -91,3 +119,108 @@ def test_big_arrays() -> None:
     assert len(cases) == 100  # numpy shows only the ends of such an array, so all would look the same
     with pytest.raises(LineError, match="10 000"):
         _cases("f(arrays(integers(0, 9), 101, 100))")
+
+
+# --- answers ----------------------------------------------------------------------------
+
+
+def _answers(line: str, *values: object) -> tuple[Block, list[Any]]:
+    """What programs that return these values answer."""
+    block = Block(f"x = integers(1, 1)\n{line}", ["f"], 1)
+    case = next(examples(block, "seed"))
+    return block, [ask(block, case, types.SimpleNamespace(f=lambda _x, value=value: value)) for value in values]
+
+
+def _equal(right: object, got: object, line: str = "f(x)") -> bool:
+    block, (expected, answers) = _answers(line, right, got)
+    return agree(answers, expected, Rule(step=block.unit), 1.0, scenario=False)
+
+
+def _record(text: str, function: Callable[..., Any]) -> Record:
+    return Record(Block(text, ["f"], 1), "seed", 100, types.SimpleNamespace(f=function), 1000, lambda: 0.0)
+
+
+def test_answers_with_arrays() -> None:
+    assert _equal(np.array([[1.0, 2.0]]), [[1, 2]]) and _equal([1, 2], np.array([1.0, 2.0])) and _equal((np.float64(1.5), np.int8(2)), [1.5, 2])
+    assert not _equal(np.array([1.0, 2.0]), [2.0, 1.0]) and not _equal(np.array([1.0]), 1.0) and not _equal(np.eye(2), [1, 0, 0, 1])
+    assert _equal(np.array([0.1 + 0.2, np.nan]), [0.3, float("nan")]) and _equal(np.bool_(True), True) and _equal(np.array(5), 5)
+    assert _equal(np.array([0.12]), np.array([0.13]), "np.round(f(x), 2)") and not _equal(np.array([0.12]), np.array([0.14]), "np.round(f(x), 2)")
+    assert _equal(np.array(["2026-01-05"], "datetime64[D]"), np.array(["2026-01-05T00:00"], "datetime64[s]"))
+    assert _equal(np.longdouble(1.5), 1.5) and _equal(np.sin, np.sin) and not _equal(np.sin, np.cos) and _equal(np.str_("ab"), "ab")
+    block, [answer, many] = _answers("f(x)", np.array([[1, 2], [3, 4]]), np.broadcast_to(0.0, 10**10))
+    assert said(block, answer) == "[[1, 2], [3, 4]]" and many[0][0] == "endless"
+
+
+def test_answers_with_tables() -> None:
+    table = pd.DataFrame({"city": ["Львів", None], "price": [1.5, np.nan]})
+    assert _equal(table, table.set_index(pd.Index([7, 3])))  # numbers of rows are not compared
+    assert _equal(table, pd.DataFrame({"price": [1.5, None], "city": ["Львів", np.nan]}))  # None and nan are the same empty cell
+    assert not _equal(table, table[::-1]) and not _equal(table, table.fillna({"price": 0})) and not _equal(table, table[["city"]])
+    assert not _equal(table, table.rename(columns={"city": "town"})) and not _equal(table, table.to_dict("list"))
+    assert _equal(pd.Series([1, 2]), [1, 2]) and _equal(pd.Series([1, 2]), pd.Series([1.0, 2.0], index=[5, 6])) and not _equal(pd.Series([1, 2]), [2, 1])
+    assert _equal(pd.Series([1.5, None]), [1.5, None]) and _equal([1.5, float("nan")], pd.Series([1.5, None]))
+    day = pd.DataFrame({"day": pd.to_datetime(["2026-01-05", None])})
+    assert _equal(day, day.copy()) and not _equal(day, day + pd.Timedelta(days=1))
+    monday = datetime.datetime(2026, 1, 5)
+    assert _equal(day, pd.DataFrame({"day": [monday, None]}, dtype=object)) and _equal(day["day"][0], monday)
+    assert _equal(pd.Timedelta(days=1), datetime.timedelta(days=1)) and _equal(pd.Series([1, pd.NA], dtype="Int64"), [1, None])
+    block, [answer, labels] = _answers("f(x)", table, pd.Series([1, 2], index=["a", "b"]))
+    assert said(block, answer) == "pd.DataFrame({'city': ['Львів', nan], 'price': [1.5, nan]})" and said(block, labels) == "{'a': 1, 'b': 2}"
+
+
+def test_rows_with_labels_stand_in_any_order() -> None:
+    """``groupby`` sorts the labels, a loop with a dictionary does not. Both are right."""
+    prices = pd.DataFrame({"city": ["b", "a", "b"], "price": [1.5, 2, 3]})
+    for right in (prices.groupby("city")["price"].sum(), prices.groupby("city").sum(), prices.groupby(["city", "price"]).sum()):
+        assert _equal(right, right[::-1])
+        assert not _equal(right, right + 1 if right.size else right.reset_index())
+    total = prices.groupby("city").sum()
+    assert not _equal(total, total.rename(index={"a": "c"})) and not _equal(total, total.reset_index())
+    twice = pd.DataFrame({"n": [1, 2, 3], "k": [5, 5, 4]}, index=["a", "a", "b"])
+    assert _equal(twice, twice.iloc[[1, 2, 0]]) and not _equal(twice, pd.DataFrame({"n": [2, 1, 3], "k": [5, 5, 5]}, index=["a", "a", "b"]))
+    empty = prices[:0]
+    assert _equal(empty.groupby("city")["price"].sum(), pd.Series({}, dtype=float)) and _equal(empty.groupby("city").sum(), pd.DataFrame({"price": []}))
+
+
+@pytest.mark.parametrize("function", [
+    lambda x: np.round(x / 8, 2), lambda x: np.around(np.array([x / 8]), 2), lambda x: pd.Series([x / 8]).round(2),
+    lambda x: pd.DataFrame({"a": [x / 8]}).round(2), lambda x: round(pd.Series([x / 8]), 2),
+], ids=["round", "around", "series", "table", "built-in"])
+def test_edge_of_rounding(function: Callable[..., Any]) -> None:
+    before = np.round, np.around, pd.Series.round, pd.DataFrame.round
+    record = _record("f(integers(0, 9))", function)
+    assert record.dropped == {"edge": 5} and len(record.cases) == 5
+    assert (np.round, np.around, pd.Series.round, pd.DataFrame.round) == before
+
+
+def test_edge_in_arrays_and_tables() -> None:
+    """The data moves inside of them too, every number in both directions."""
+    record = _record("f(one_of(np.array([0.3, 7.25]), np.array([0.25, 7.25])))", lambda xs: xs * 10 // 1)
+    assert record.dropped == {"edge": 1} and len(record.cases) == 1
+    record = _record("f(pd.DataFrame({'a': [one_of(0.3, 0.25)], 'b': ['x']}))", lambda t: t["a"] * 10 // 1)
+    assert record.dropped == {"edge": 1} and len(record.cases) == 1
+
+
+def test_changed_array_and_table() -> None:
+    def add(xs: Any) -> None:
+        xs[0] += 1
+
+    record = _record("f(arrays(integers(0, 9), 2))", add)
+    assert len(record.cases) == 100 and said(record.block, record.answers[0]).startswith("дані стали [")
+
+    def column(table: Any) -> None:
+        table["b"] = table["a"] * 2
+
+    record = _record("t = pd.DataFrame({'a': [integers(0, 9)]})\nf(t)", column)
+    assert len(record.cases) == 10 and said(record.block, record.answers[0]) == "t = pd.DataFrame({'a': [0], 'b': [0]})"
+
+
+@pytest.mark.parametrize("text", [
+    "f(arrays(floats(-9, 9), 2, 2))", "f(pd.DataFrame({'city': [one_of('Львів', None)], 'price': [floats(0, 9)]}))",
+    "f(pd.Series([integers(0, 9)], index=['a']))", "f(one_of(np.sin, np.linalg.norm, pd.concat))", "f(pd.Timestamp(2026, 1, integers(1, 28)))",
+])
+def test_record_survives_text(text: str) -> None:
+    record = _record(text, lambda x: [x, 1])
+    cases, answers, _ = restore(store(record))
+    assert record.cases and repr(answers) == repr(record.answers)
+    assert all(_same(one["steps"][0][1], other["steps"][0][1]) for one, other in zip(record.cases, cases, strict=True))
