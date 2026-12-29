@@ -59,6 +59,8 @@ class ReferenceFailsError(InfraConfigError):
             for case in result.cases
             if case.status != "passed"
         ]
+        if any("No module named 'hypothesis'" in problem for problem in problems):  # an image of an older PyGrader
+            problems.insert(0, "В образах ще немає бібліотеки Hypothesis. Виконайте `pygrader build-images`")
         self.details = "; ".join(problems)[:1000]
 
 

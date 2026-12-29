@@ -179,6 +179,23 @@ def test_failing_reference_stores_nothing_and_shows_where(
     assert not task[2].contracts_root.exists()
 
 
+def test_old_image_names_the_command(task: Task, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The images from before the last version have no Hypothesis: the teacher has to build them again."""
+
+    def fails(message: str) -> str:
+        case = CaseResult(name="test_x", status="error", duration_ms=1, message=message)
+        result = VisibleSuiteResult(verdict="OK", duration_ms=1, passed=0, total=1, cases=[case])
+        monkeypatch.setattr(contracts, "record_contract", lambda *_args, **_kwargs: (result, None, {"modules": {}}))
+        with pytest.raises(ReferenceFailsError) as caught:
+            ensure_contracts(*task)
+        return caught.value.details
+
+    details = fails("ImportError while importing test module\n" * 50 + "E   ModuleNotFoundError: No module named 'hypothesis'")
+    assert details.startswith("В образах ще немає бібліотеки Hypothesis. Виконайте `pygrader build-images`; tests_visible: test_x")
+    assert len(details) == 1000
+    assert "build-images" not in fails("E   ModuleNotFoundError: No module named 'hypothesis_of_mine'")
+
+
 def test_refused_test_files_are_no_failure_of_the_reference(task: Task) -> None:
     """Rules may become stricter after a task was published: its teacher has to read what to repair."""
     for suite in ("tests_visible", "tests_hidden"):

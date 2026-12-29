@@ -24,6 +24,8 @@ RESERVED_MODULES = frozenset(sys.stdlib_module_names).union(*MODULES.values()) |
     "packaging",
     "pygments",
 }
+# Only tests import these, so a submission may have such a module as long as the tests do not ask for it.
+TEST_LIBRARIES = frozenset({"hypothesis", "sortedcontainers"})
 
 SAFE_TASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
 

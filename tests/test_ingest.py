@@ -265,6 +265,14 @@ def test_ingest_zip_rejects_top_level_modules_shadowing_pytest_or_stdlib(tmp_pat
         )
 
 
+def test_a_work_may_have_a_module_named_like_a_library_of_the_tests(tmp_path):
+    """Hypothesis is in the image only for the tests of a teacher; a lab of statistics may have such a file."""
+    archive = _make_zip([("solution.py", b"import hypothesis\n", None), ("hypothesis.py", b"ALPHA = 0.05\n", None)])
+    result = ingest_submission(tmp_path / "work", "solution.py", file_name="work.zip", file_bytes=archive)
+    assert (result.submission_dir / "hypothesis.py").read_bytes() == b"ALPHA = 0.05\n"
+
+
+
 def test_ingest_zip_allows_stdlib_names_inside_own_package(tmp_path):
     archive = _make_zip(
         [

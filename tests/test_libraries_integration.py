@@ -6,6 +6,7 @@ import os
 import subprocess
 import uuid
 from pathlib import Path
+from typing import Any
 
 import pytest
 from local_pair import write_files
@@ -166,6 +167,41 @@ def total(n): return float(np.sum(np.arange(float(n))))
     every = ("numpy", "pandas", "scipy", "matplotlib")
     suite = "import solution\ndef test_a(): assert solution.total(5) == 10.0\n"
     _grade(tmp_path, program, suite, libraries=every, limits=TaskLimits(timeout_s=1))
+
+
+@pytest.mark.parametrize("libraries", [(), ("numpy",)], ids=["base image", "image with libraries"])
+def test_hypothesis_in_the_tests(tmp_path: Path, libraries: tuple[str, ...]) -> None:
+    """Both images have it, with its tables ready and read-only. Every program gets the same data."""
+    suite = """
+import hashlib, os
+from hypothesis import given, strategies as st
+from solution import size
+SEEN = []
+@given(st.text(), st.floats())
+def test_size(text, number):
+    SEEN.append(repr((text, number)))
+    assert size(text) == len(text)
+def test_data():
+    folder = os.environ["HYPOTHESIS_STORAGE_DIRECTORY"]
+    tables = [name for _path, _folders, names in os.walk(folder) for name in names]
+    raise AssertionError(f"{len(SEEN)} examples {hashlib.sha256(''.join(SEEN).encode()).hexdigest()} "
+                         f"{sorted(tables)} {os.access(folder, os.W_OK)} {os.listdir()}")
+"""
+    image, limits = LIBS if libraries else BASE, TaskLimits()
+    tests, right = write_files(tmp_path / "suite", suite, "test_t.py"), "def size(text): return len(text)\n"
+    planted = "import os\nos.makedirs('.hypothesis/unicode_data')\nLIMIT = 7919\n"
+    reference = write_files(tmp_path / "a", right)
+    first, error, contract = record_contract(reference, tests, limits, image, libraries=libraries)
+    assert error is None and contract is not None
+    options: dict[str, Any] = {"contract": contract, "include_cases": True, "libraries": libraries}
+    program = write_files(tmp_path / "b", planted + right)
+    second, error = run_sandboxed_pytest(program, tests, limits, image, **options)
+    assert error is None and isinstance(second, VisibleSuiteResult)
+    (size, data), (size_again, data_again) = first.cases, second.cases
+    assert (size.status, size_again.status) == ("passed", "passed"), (size, size_again)
+    said, said_again = data.message or "", data_again.message or ""
+    assert "100 examples" in said and "charmap.json.gz" in said and "False []" in said, said
+    assert said.replace("[]", "['.hypothesis']") == said_again
 
 
 @pytest.mark.parametrize("file", sorted(path.stem for path in IN_IMAGE.glob("test_*.py")))

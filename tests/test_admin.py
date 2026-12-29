@@ -328,6 +328,13 @@ def samples(page: str) -> list[str]:
     return [html.unescape(sample) for sample in re.findall(r'<pre class="sample">(.*?)</pre>', explained, re.DOTALL)]
 
 
+def test_form_explains_tests_with_hypothesis(admin: SimpleNamespace) -> None:
+    login(admin.client)
+    page = plain(admin.client.get("/admin/tasks/new").text)
+    help_text = page.split("Що можуть робити тести")[1].split("Тести з numpy")[0]
+    assert "from hypothesis import given, strategies as st" in help_text and "Випадкові дані" in help_text
+
+
 def test_form_explains_the_words(admin: SimpleNamespace) -> None:
     login(admin.client)
     page = admin.client.get("/admin/tasks/new").text

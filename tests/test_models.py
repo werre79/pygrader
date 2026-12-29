@@ -71,7 +71,9 @@ def test_old_file_with_a_profile_is_read():
     assert "profile" not in TaskSpec.model_validate_json(old).model_dump()
 
 
-@pytest.mark.parametrize("name", ["numpy", "pandas", "scipy", "matplotlib", "mpl_toolkits", "pylab", "PIL"])
+@pytest.mark.parametrize(
+    "name", ["numpy", "pandas", "scipy", "matplotlib", "mpl_toolkits", "pylab", "PIL", "hypothesis", "sortedcontainers"]
+)
 def test_entry_file_must_not_be_named_like_a_library(name):
     for entry_file in (f"{name}.py", f"{name}/core.py"):
         with pytest.raises(ValidationError, match="named like a module"):

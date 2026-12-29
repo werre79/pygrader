@@ -1012,6 +1012,34 @@ def imported_names(tests_dir: Path) -> set[tuple[str, str]]:
     return found
 
 
+def _uses_hypothesis(tests_dir: Path) -> bool:
+    """Whether the tests import it, also as ``pytest.importorskip("hypothesis")``."""
+    names = {module for module, _name in imported_names(tests_dir)}
+    names.update(str(node.value) for node in replaced.syntax(tests_dir) if isinstance(node, ast.Constant))
+    return any(name.partition(".")[0] == "hypothesis" for name in names)
+
+
+def _prepare_hypothesis(budget_s: float) -> None:
+    """The same data for every submission, however fast it is, and one example for a failure.
+
+    Looking for a simpler example runs the submission hundreds of times: its time is for all tests.
+    """
+    hypothesis: Any = importlib.import_module("hypothesis")
+    phases = [hypothesis.Phase[name] for name in ("explicit", "generate", "target", "shrink")]
+    hypothesis.settings.register_profile(
+        "pygrader",
+        derandomize=True,  # and no database of examples
+        deadline=None,
+        max_examples=100,
+        phases=phases,
+        report_multiple_bugs=False,
+        suppress_health_check=[hypothesis.HealthCheck.too_slow],
+    )
+    hypothesis.settings.load_profile("pygrader")
+    engine: Any = importlib.import_module("hypothesis.internal.conjecture.engine")
+    engine.MAX_SHRINKING_SECONDS = min(1.0, budget_s / 10)
+
+
 PEER: StudentPeer  # set once by main(); StudentFinder.get_code() reaches it through sys.modules
 
 
@@ -1056,6 +1084,9 @@ def main() -> None:
     )
     if job := config.get("random"):
         PEER.job, PEER._answers = job, None  # nothing is left to the comparisons of numpy there
+    if _uses_hypothesis(tests_dir):
+        with contextlib.suppress(ModuleNotFoundError):  # an older image: the tests will say so
+            _prepare_hypothesis(config["budget_s"])
     sys.meta_path.insert(-1, StudentFinder(PEER))  # before the one that refuses
     if libraries.is_library("matplotlib"):
         sys.meta_path.insert(0, PlotFinder(PEER))
