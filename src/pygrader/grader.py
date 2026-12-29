@@ -18,6 +18,7 @@ from pygrader.ingest import InvalidSubmissionError, ingest_files, ingest_submiss
 from pygrader.models import (
     GradingResult,
     HiddenSuiteResult,
+    RandomSuiteResult,
     ScoreBreakdown,
     StaticAnalysisResult,
     SubmissionStatus,
@@ -103,6 +104,7 @@ def _derive_result(
     breakdown: ScoreBreakdown | None = None,
     visible_suite: VisibleSuiteResult | None = None,
     hidden_suite: HiddenSuiteResult | None = None,
+    random_suite: RandomSuiteResult | None = None,
     static_analysis: StaticAnalysisResult | None = None,
 ) -> GradingResult:
     """Return a new state of ``base`` keeping its identity fields and replacing the outcome."""
@@ -123,6 +125,7 @@ def _derive_result(
         breakdown=breakdown,
         visible_suite=visible_suite,
         hidden_suite=hidden_suite,
+        random_suite=random_suite,
         static_analysis=static_analysis,
     )
 
@@ -350,6 +353,43 @@ def prepare_submission(
     return pending, ingested.submission_dir
 
 
+def _scored(
+    task: TaskSpec,
+    visible: VisibleSuiteResult,
+    hidden: HiddenSuiteResult,
+    random_suite: RandomSuiteResult | None,
+    static: StaticAnalysisResult,
+    max_score: float,
+) -> tuple[SubmissionStatus, float, ScoreBreakdown]:
+    """The status and the score of a submission whose suites have all run to the end."""
+    weights = task.weights
+    suites = [visible, hidden, *([random_suite] if random_suite is not None else [])]
+    dynamic_passed = sum(suite.passed for suite in suites)
+    dynamic_total = sum(suite.total for suite in suites)
+
+    visible_score = round(weights.visible_tests * (visible.passed / visible.total), 2)
+    hidden_score = round(weights.hidden_tests * (hidden.passed / hidden.total), 2)
+    random_score = 0.0
+    if random_suite is not None:
+        random_score = round(weights.random_data * (random_suite.passed / random_suite.total), 2)
+    penalty_sum = sum(issue.penalty for issue in static.ruff_issues)
+    # Style points are earned only by working code: no passing test means no static score.
+    static_score = round(max(0.0, weights.static_analysis - penalty_sum), 2) if dynamic_passed > 0 else 0.0
+    total_score = min(max_score, round(visible_score + hidden_score + static_score + random_score, 2))
+
+    status: SubmissionStatus = "FAILED"
+    if dynamic_passed == dynamic_total:
+        status = "PASSED"
+    elif dynamic_passed > 0:
+        status = "PARTIAL"
+    return status, total_score, ScoreBreakdown(
+        visible_score=visible_score,
+        hidden_score=hidden_score,
+        static_score=static_score,
+        random_score=random_score,
+    )
+
+
 def _run_phases(
     *,
     base: GradingResult,
@@ -457,34 +497,14 @@ def _run_phases(
             static_analysis=static_res,
         )
 
-    dynamic_passed = visible_suite.passed + hidden_suite.passed
-    dynamic_total = visible_suite.total + hidden_suite.total
-
-    visible_score = round(task.weights.visible_tests * (visible_suite.passed / visible_suite.total), 2)
-    hidden_score = round(task.weights.hidden_tests * (hidden_suite.passed / hidden_suite.total), 2)
-    penalty_sum = sum(issue.penalty for issue in static_res.ruff_issues)
-    # Style points are earned only by working code: no passing test means no static score.
-    static_score = (
-        round(max(0.0, task.weights.static_analysis - penalty_sum), 2) if dynamic_passed > 0 else 0.0
+    final_status, total_score, breakdown = _scored(
+        task, visible_suite, hidden_suite, None, static_res, max_score
     )
-    total_score = min(max_score, round(visible_score + hidden_score + static_score, 2))
-
-    if dynamic_passed == dynamic_total:
-        final_status: SubmissionStatus = "PASSED"
-    elif dynamic_passed > 0:
-        final_status = "PARTIAL"
-    else:
-        final_status = "FAILED"
-
     return make_result(
         final_status,
         score=total_score,
         error_reason=trial_details,
-        breakdown=ScoreBreakdown(
-            visible_score=visible_score,
-            hidden_score=hidden_score,
-            static_score=static_score,
-        ),
+        breakdown=breakdown,
         visible_suite=visible_suite,
         hidden_suite=hidden_suite,
         static_analysis=static_res,

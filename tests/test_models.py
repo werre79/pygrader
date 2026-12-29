@@ -165,3 +165,50 @@ def test_grading_result_without_snapshot_fields_still_parses():
     assert result.task_version is None
     assert result.task_title is None
     assert result.weights is None
+
+
+# ``task.json`` and a report as the version before random data has saved them.
+OLD_TASK = (
+    '{"id": "top_numbers", "title": "Найбільші числа", "description": "Поверніть k найбільших чисел.",'
+    ' "libraries": ["numpy"], "entry_file": "solution.py",'
+    ' "limits": {"timeout_s": 10, "memory_mb": 256, "cpus": 1.0, "pids_limit": 64},'
+    ' "weights": {"visible_tests": 40.0, "hidden_tests": 40.0, "static_analysis": 20.0},'
+    ' "ruff_rules": {"select": ["E", "F"], "max_complexity": 10, "banned_apis": ["socket"],'
+    ' "penalty_per_issue": 2.0, "block_codes": ["TID251"], "block_on_violation": false}}'
+)
+OLD_REPORT = (
+    '{"submission_id": "s1", "task_id": "top_numbers", "student_name": "Олена Зразкова",'
+    ' "filename": "solution.py", "created_at": "2026-12-28T10:00:00+00:00", "graded_at": null,'
+    ' "duration_ms": 900, "status": "PARTIAL", "error_reason": null, "score": 80.0, "max_score": 100.0,'
+    ' "breakdown": {"visible_score": 20.0, "hidden_score": 40.0, "static_score": 20.0},'
+    ' "visible_suite": {"verdict": "OK", "duration_ms": 400, "passed": 1, "total": 2, "cases": []},'
+    ' "hidden_suite": {"verdict": "OK", "duration_ms": 400, "passed": 3, "total": 3},'
+    ' "static_analysis": {"syntax_valid": true, "syntax_error": null, "ruff_issues": []},'
+    ' "ai_feedback": null, "task_version": 2, "task_title": "Найбільші числа",'
+    ' "weights": {"visible_tests": 40.0, "hidden_tests": 40.0, "static_analysis": 20.0}}'
+)
+
+
+def test_old_files_read_as_before():
+    spec = TaskSpec.model_validate_json(OLD_TASK)
+    assert (spec.random_data, spec.weights.random_data, spec.weights.total) == ("", 0, 100)
+    report = GradingResult.model_validate_json(OLD_REPORT)
+    assert report.random_suite is None and report.breakdown.random_score == 0
+    assert (report.score, report.weights.total, report.weights.random_data) == (80, 100, 0)
+
+
+def test_description_and_weight_go_together():
+    lines, four = "f(integers(0, 9))", {"visible_tests": 30, "hidden_tests": 30, "static_analysis": 20, "random_data": 20}
+    spec = _spec(random_data=lines, weights=four)
+    assert TaskSpec.model_validate_json(spec.model_dump_json()) == spec and spec.weights.total == 100
+    for fields in ({"random_data": lines}, {"weights": four}, {"random_data": " \n", "weights": four}):
+        with pytest.raises(ValidationError, match="random data"):
+            _spec(**fields)
+
+
+@pytest.mark.parametrize("weight", [-1, float("nan"), float("inf")])
+def test_weight_of_random_data_is_a_part_of_the_sum(weight):
+    with pytest.raises(ValidationError):
+        TaskWeights(visible_tests=40, hidden_tests=40, static_analysis=20, random_data=weight)
+    with pytest.raises(ValidationError, match="sum to 100"):
+        TaskWeights(visible_tests=40, hidden_tests=40, static_analysis=20, random_data=20)

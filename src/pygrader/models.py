@@ -47,19 +47,20 @@ class TaskWeights(BaseModel):
     visible_tests: float = Field(default=40.0, allow_inf_nan=False)
     hidden_tests: float = Field(default=40.0, allow_inf_nan=False)
     static_analysis: float = Field(default=20.0, allow_inf_nan=False)
+    random_data: float = Field(default=0.0, allow_inf_nan=False)
 
     @property
     def total(self) -> float:
         """Return total maximum score configured by weights."""
-        return self.visible_tests + self.hidden_tests + self.static_analysis
+        return self.visible_tests + self.hidden_tests + self.static_analysis + self.random_data
 
     @model_validator(mode="after")
     def _validate_weights(self) -> TaskWeights:
-        values = (self.visible_tests, self.hidden_tests, self.static_analysis)
+        values = (self.visible_tests, self.hidden_tests, self.static_analysis, self.random_data)
         if not all(math.isfinite(val) for val in values):
             raise ValueError("Task weights must be finite numbers")
-        if self.visible_tests <= 0 or self.hidden_tests <= 0 or self.static_analysis < 0:
-            raise ValueError("Test weights must be positive and static_analysis non-negative")
+        if self.visible_tests <= 0 or self.hidden_tests <= 0 or self.static_analysis < 0 or self.random_data < 0:
+            raise ValueError("Test weights must be positive, static_analysis and random_data non-negative")
         if abs(self.total - 100.0) >= 1e-6:
             raise ValueError(f"Task weights must sum to 100.0, got {self.total}")
         return self
@@ -86,6 +87,7 @@ class TaskSpec(BaseModel):
     description: str
     libraries: tuple[str, ...] = ()  # what programs and tests may import besides the standard library
     entry_file: str
+    random_data: str = ""  # lines of Python that describe what the functions take, see random_data.py
     limits: TaskLimits = Field(default_factory=TaskLimits)
     weights: TaskWeights = Field(default_factory=TaskWeights)
     ruff_rules: RuffRulesConfig = Field(default_factory=RuffRulesConfig)
@@ -125,6 +127,12 @@ class TaskSpec(BaseModel):
                 f"A task with libraries needs at least {MIN_LIBRARY_MEMORY_MB} MB of memory "
                 f"and {MIN_LIBRARY_CPUS:g} of a CPU"
             )
+        return self
+
+    @model_validator(mode="after")
+    def _random_data_has_a_weight(self) -> TaskSpec:
+        if bool(self.random_data.strip()) != (self.weights.random_data > 0):
+            raise ValueError("The description of random data and its weight are needed together")
         return self
 
 
@@ -184,12 +192,37 @@ class HiddenSuiteResult(BaseModel):
     total: int
 
 
+class RandomCheckResult(BaseModel):
+    """One check with random data; the example is the simplest one where the submission is wrong."""
+
+    title: str
+    status: Literal["passed", "failed"]
+    examples: int = 0  # how many the check has
+    wrong: int = 0  # on how many of them the submission is wrong
+    example: str | None = None  # code to run, or the lines to type in when ``typed``
+    typed: bool = False
+    got: str | None = None
+    expected: str | None = None
+    note: str | None = None  # a ready text in place of an answer: "не відповіла за 10 с"
+
+
+class RandomSuiteResult(BaseModel):
+    """Outcome of the checks with random data, in the order of the task's description."""
+
+    verdict: Literal["OK", "INFRA_ERROR"]
+    duration_ms: int
+    passed: int
+    total: int
+    checks: list[RandomCheckResult] = Field(default_factory=list)
+
+
 class ScoreBreakdown(BaseModel):
     """Component score breakdown summing to the overall score."""
 
     visible_score: float
     hidden_score: float
     static_score: float
+    random_score: float = 0.0
 
 
 class GradingResult(BaseModel):
@@ -209,6 +242,7 @@ class GradingResult(BaseModel):
     breakdown: ScoreBreakdown | None = None
     visible_suite: VisibleSuiteResult | None = None
     hidden_suite: HiddenSuiteResult | None = None
+    random_suite: RandomSuiteResult | None = None  # only where the task describes random data
     static_analysis: StaticAnalysisResult | None = None
     ai_feedback: str | None = None
     # Snapshot of the task as graded, so history stays correct after the task is edited.
