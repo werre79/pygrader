@@ -1553,7 +1553,7 @@ class Record:
         self.answers: list[Answers] = []
         self.bools = False
         self.dropped: collections.Counter[str] = collections.Counter()
-        self.refusal = ""  # the first of them, or the object that the reference gives
+        self.refusal = ""  # what the reference has said, or its object, where that is the most frequent reason
         self.stopped: str | None = None
         self.current: Case = {"data": {}, "steps": []}
         self.moved = 0
@@ -1562,6 +1562,7 @@ class Record:
         self._rule = Rule(step=block.unit)
         self._seen: set[bytes] = set()
         self._emptied: collections.Counter[str] = collections.Counter()
+        self._said: dict[str, str] = {}  # with the first of the examples that were dropped for this reason
 
     def make(self) -> Record:
         """``current`` is the example that the program works on: it may hang, and then there is no end."""
@@ -1582,6 +1583,7 @@ class Record:
             self.dropped += self._emptied
         self._even_out()
         self._drop_huge()
+        self.refusal = next((self._said[why] for why, _ in self.dropped.most_common() if why in self._said), "")
         order = sorted(range(len(self.cases)), key=self._place)
         self.cases, self.answers = [self.cases[n] for n in order], [self.answers[n] for n in order]
         given = [value for answers in self.answers for _, value in answers if value is not None or not block.scenario]
@@ -1637,8 +1639,9 @@ class Record:
         """Why these answers cannot be compared with others."""
         for kind, value in answers:
             if kind in ("refused", "object"):
-                self.refusal = self.refusal or value
-                return f"refused:{value.partition(':')[0]}" if kind == "refused" else kind
+                why = f"refused:{value.partition(':')[0]}" if kind == "refused" else kind
+                self._said.setdefault(why, value)
+                return why
             if kind == "endless":
                 return kind
             mark = value[0] if type(value) is tuple else ""

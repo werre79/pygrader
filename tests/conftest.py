@@ -29,6 +29,11 @@ def _no_real_contracts(request: pytest.FixtureRequest, monkeypatch: pytest.Monke
     if request.node.get_closest_marker("integration") is None:
         contracts = {suite: {"modules": {}, "places": []} for suite in ("tests_visible", "tests_hidden")}
         monkeypatch.setattr("pygrader.grader.ensure_contracts", lambda *_a, **_kw: contracts)
+        monkeypatch.setattr("pygrader.grader.ensure_random", _no_random_data)
+
+
+def _no_random_data(*_args: object, **_options: object) -> None:
+    raise AssertionError("a unit test has to say what stands in for the examples")
 
 
 @pytest.fixture(autouse=True)

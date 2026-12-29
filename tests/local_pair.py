@@ -35,7 +35,7 @@ def run_local(
     libraries: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     """The judge's report. Without ``contract`` this is a recording run, only for a reference."""
-    return _run_pair(submission, judge_config(submission, suite, contract, libraries), budget_s, libraries)
+    return run_pair(submission, judge_config(submission, suite, contract, libraries), budget_s, libraries)
 
 
 def run_random(
@@ -49,12 +49,13 @@ def run_random(
     libraries: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     """The judge's report about the checks with random data."""
-    return _run_pair(submission, random_config(submission, entry_file, job, contract, libraries), budget_s, libraries, hash_seed)
+    return run_pair(submission, random_config(submission, entry_file, job, contract, libraries), budget_s, libraries, hash_seed)
 
 
-def _run_pair(
+def run_pair(
     submission: Path, config: dict[str, Any], budget_s: float, libraries: tuple[str, ...], hash_seed: int = 0
 ) -> dict[str, Any]:
+    """The report of the judge with this input; ``container_pair.run_pair`` does the same with Docker."""
     run_dir = Path(tempfile.mkdtemp(prefix="pg_"))  # short: a socket path fits in 107 bytes
     files, judge_tmp = run_dir / "files", run_dir / "tmp"
     files.mkdir()

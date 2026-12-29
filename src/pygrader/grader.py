@@ -12,7 +12,12 @@ from pathlib import Path
 from typing import cast
 
 from pygrader.config import Settings
-from pygrader.contracts import ReferenceFailsError, ensure_contracts
+from pygrader.contracts import (
+    RandomDataError,
+    ReferenceFailsError,
+    ensure_contracts,
+    ensure_random,
+)
 from pygrader.explainer import FeedbackExplainer, NoOpExplainer
 from pygrader.ingest import InvalidSubmissionError, ingest_files, ingest_submission
 from pygrader.models import (
@@ -25,6 +30,7 @@ from pygrader.models import (
     TaskSpec,
     VisibleSuiteResult,
 )
+from pygrader.random_suite import run_checks
 from pygrader.sandbox import RUN_DIR_PREFIX, sandbox_image
 from pygrader.sandbox_runtime import Contract
 from pygrader.static_analysis import InfraToolError, analyze_submission
@@ -390,6 +396,21 @@ def _scored(
     )
 
 
+def _run_random_suite(
+    task: TaskSpec, submission_dir: Path, settings: Settings, image: str, owner: str, tests_root: Path, trial: bool
+) -> tuple[RandomSuiteResult, str | None]:
+    """The checks with random data. A trial makes their examples and shows what is wrong with the reference."""
+    try:
+        checks, contract = ensure_random(task, tests_root, settings, image, owner=owner, make=trial)
+    except RandomDataError as exc:
+        if not trial:
+            raise
+        return exc.result, None
+    return run_checks(
+        submission_dir, task, checks, image, contract=contract, owner=owner, docker_bin=settings.docker_bin
+    )
+
+
 def _run_phases(
     *,
     base: GradingResult,
@@ -411,6 +432,7 @@ def _run_phases(
         breakdown: ScoreBreakdown | None = None,
         visible_suite: VisibleSuiteResult | None = None,
         hidden_suite: HiddenSuiteResult | None = None,
+        random_suite: RandomSuiteResult | None = None,
         static_analysis: StaticAnalysisResult | None = None,
     ) -> GradingResult:
         return _derive_result(
@@ -422,6 +444,7 @@ def _run_phases(
             breakdown=breakdown,
             visible_suite=visible_suite,
             hidden_suite=hidden_suite,
+            random_suite=random_suite,
             static_analysis=static_analysis,
         )
 
@@ -497,8 +520,24 @@ def _run_phases(
             static_analysis=static_res,
         )
 
+    random_suite: RandomSuiteResult | None = None
+    if task.random_data and not failed_trial:
+        random_suite, random_error = _run_random_suite(
+            task, submission_dir, settings, image, owner, tests_root, trial
+        )
+        if random_suite.verdict != "OK":
+            return make_result(
+                random_suite.verdict,
+                score=None,
+                error_reason=_sanitize_error_reason(random_error, settings),
+                visible_suite=visible_suite,
+                hidden_suite=hidden_suite,
+                random_suite=random_suite,
+                static_analysis=static_res,
+            )
+
     final_status, total_score, breakdown = _scored(
-        task, visible_suite, hidden_suite, None, static_res, max_score
+        task, visible_suite, hidden_suite, random_suite, static_res, max_score
     )
     return make_result(
         final_status,
@@ -507,6 +546,7 @@ def _run_phases(
         breakdown=breakdown,
         visible_suite=visible_suite,
         hidden_suite=hidden_suite,
+        random_suite=random_suite,
         static_analysis=static_res,
     )
 

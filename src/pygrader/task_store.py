@@ -2,7 +2,8 @@
 
 Built-in tasks live in ``tasks/<id>/`` (tracked in git, never written here). Web tasks live in
 ``data/tasks/<id>/`` as immutable ``versions/vN`` directories plus a ``meta.json`` naming the
-published version. Students only ever see a published, non-hidden version.
+published version. The first trial run adds the examples with random data to its version, and they
+never change either. Students only ever see a published, non-hidden version.
 """
 
 from __future__ import annotations
@@ -13,11 +14,12 @@ import threading
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, Field, ValidationError
 
 from pygrader.models import TaskSpec
+from pygrader.random_data import RECORD_FILE
 from pygrader.tasks import InfraConfigError, TaskNotFoundError, load_task
 from pygrader.utils import SAFE_TASK_ID_RE
 
@@ -52,6 +54,28 @@ class _Trial(BaseModel):
     submission_id: str
 
 
+class _RecordedCheck(BaseModel):
+    """Lines of a description, the examples that they gave, and the answers of the reference."""
+
+    title: str
+    text: str
+    line: int
+    uses: list[str]
+    examples: int
+    typed: bool  # the program reads the examples from the keyboard
+    dropped: dict[str, int]  # {"refused:ValueError": 36}: examples that nobody is asked about
+    refusal: str
+    stopped: str | None  # why there are less examples than usual
+    shown: list[list[str]]  # some examples with their answers, for the teacher
+    data: str  # all of them, only the judge reads this
+
+
+class _RandomRecord(BaseModel):
+    format: Literal[1]
+    clock: list[str]  # where the reference looks at the clock
+    checks: list[_RecordedCheck] = Field(min_length=1)
+
+
 @dataclass(frozen=True, slots=True)
 class ResolvedTask:
     """A task spec plus the directory holding its ``tests_visible``/``tests_hidden``."""
@@ -76,6 +100,23 @@ def _atomic_write(path: Path, data: bytes) -> None:
     tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
     tmp.write_bytes(data)
     os.replace(tmp, path)
+
+
+def read_random(version_root: Path) -> dict[str, Any] | None:
+    """The recorded examples of a version, or ``None`` before its first trial run."""
+    try:
+        return _RandomRecord.model_validate_json((version_root / RECORD_FILE).read_bytes()).model_dump()
+    except FileNotFoundError:
+        return None
+    except (OSError, ValidationError) as exc:
+        raise InfraConfigError(
+            f"Файл {RECORD_FILE} із випадковими даними цієї версії пошкоджено. "
+            "Відкрийте завдання, збережіть завдання ще раз і запустіть пробний запуск нової версії"
+        ) from exc
+
+
+def write_random(version_root: Path, record: dict[str, Any]) -> None:
+    _atomic_write(version_root / RECORD_FILE, _RandomRecord.model_validate(record).model_dump_json().encode())
 
 
 def _highest_version(versions_dir: Path) -> int:

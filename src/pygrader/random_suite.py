@@ -1,20 +1,30 @@
-"""The third suite: a submission answers the examples with random data that a trial run has recorded."""
+"""The third suite: a submission answers the examples with random data that a trial run has recorded.
+
+``make_record`` and ``repeat_answers`` are the two runs of the reference in the first trial, and
+``run_checks`` is what every submission goes through.
+"""
 
 from __future__ import annotations
 
 import time
 from collections import Counter
 from collections.abc import Mapping, Sequence
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
 from pygrader.container_pair import PairResult, run_pair
 from pygrader.models import RandomCheckResult, RandomSuiteResult, TaskLimits, TaskSpec
+from pygrader.random_data import EXAMPLES, names_of, parse
 from pygrader.sandbox_runtime import Contract, random_config
+from pygrader.tasks import InfraConfigError
 from pygrader.utils import sanitize_utf8_text, start_stopwatch
 
+SLOWER = 20  # a right program may be so many times slower than the reference
+REFERENCE_TIME = 4  # the reference has so many times more: nobody loses points while the examples are made
 
-class _Infrastructure(Exception):
+
+class _Infrastructure(InfraConfigError):
     """Docker or the judge has failed, so nobody knows whether the submission is right."""
 
 
@@ -118,6 +128,131 @@ def _why(state: str, limits: TaskLimits) -> str:
         "protocol": "порушила зв'язок із перевіркою",
         "silent": "відповіді завеликі, щоб їх порівняти",
     }[state]
+
+
+# --- the reference ----------------------------------------------------------------------
+
+# Why an example is left out, and what a teacher can do when none is left.
+DROPPED = {
+    "refused": ("еталон відмовився", "Якщо так і має бути, опишіть це через raises(...)"),
+    "object": ("еталон відповів об'єктом", "Порівняти можна лише звичайні дані: візьміть їх з об'єкта в останньому рядку"),
+    "answered": ("еталон не кинув винятку", "А raises(...) каже, що він має це зробити"),
+    "silent": ("еталон нічого не повернув, не змінив і не надрукував", "Порівнювати нема чого"),
+    "infinite": ("еталон відповів нескінченністю або NaN", "Опишіть дані, на яких відповідь є числом"),
+    "huge": ("відповідь завелика проти даних", "Так буває, коли похибка округлення сховала нуль"),
+    "edge": ("відповідь «на межі»", "Її змінює 12-й знак числа: порівнюйте округлене або запишіть умову"),
+    "unstable": ("еталон відповів по-різному на ті самі дані", "Такий еталон не може судити інших"),
+    "endless": ("відповідь без кінця", "Візьміть з неї кілька перших значень"),
+    "slow": ("еталон думав надто довго", f"На всі приклади разом він має 1/{SLOWER} від «Час, с»: зменште дані"),
+}
+
+
+def make_record(
+    submission_dir: Path, spec: TaskSpec, seed: str, image: str, *, owner: str = "cli", docker_bin: str = "docker"
+) -> tuple[dict[str, Any], RandomSuiteResult]:
+    """Make the examples and ask the reference for its answers. A failed check has a note for the teacher."""
+    names = names_of(submission_dir, spec.entry_file)
+    parsed, errors = parse(spec.random_data, names, spec.libraries)
+    if errors:
+        return {}, _suite([RandomCheckResult(title="опис", status="failed", note=error) for error in errors], 0)
+    checks = [asdict(check) for check in parsed]
+    budget_ms = spec.limits.timeout_s * 1000 / SLOWER / len(checks)
+    job = {"mode": "make", "seed": seed, "count": EXAMPLES, "budget_ms": budget_ms}
+    result, report = _ask_reference(submission_dir, spec, checks, job, image, 0, owner, docker_bin)
+    made = [check | report.get("random", {}).get(str(number), {}) for number, check in enumerate(checks)]
+    return {"format": 1, "clock": list(names.clock), "checks": made}, result
+
+
+def repeat_answers(
+    submission_dir: Path,
+    spec: TaskSpec,
+    checks: Sequence[Mapping[str, Any]],
+    image: str,
+    *,
+    owner: str = "cli",
+    docker_bin: str = "docker",
+) -> tuple[Contract, RandomSuiteResult]:
+    """Ask the reference once more, with another order of its sets. This run also records the contract."""
+    result, report = _ask_reference(submission_dir, spec, checks, {"mode": "check"}, image, 1, owner, docker_bin)
+    return report.get("contract", {}), result
+
+
+def _ask_reference(
+    submission_dir: Path,
+    spec: TaskSpec,
+    checks: Sequence[Mapping[str, Any]],
+    job: dict[str, Any],
+    image: str,
+    hash_seed: int,
+    owner: str,
+    docker_bin: str,
+) -> tuple[RandomSuiteResult, dict[str, Any]]:
+    elapsed_ms = start_stopwatch(clock=time.monotonic)
+    limits = spec.limits.model_copy(update={"timeout_s": REFERENCE_TIME * spec.limits.timeout_s})
+    job = job | {"checks": [dict(check) for check in checks], "only": [*range(len(checks))]}
+    config = random_config(submission_dir, spec.entry_file, job, None, spec.libraries)
+    pair = run_pair(
+        submission_dir, config, limits, image, libraries=spec.libraries, owner=owner, docker_bin=docker_bin, hash_seed=hash_seed
+    )
+    state, report = _end_of(pair), pair.report or {}
+    if report.get("errors"):
+        raise _Infrastructure(f"The judge has failed: {report['errors']}")
+    results, tests = report.get("random", {}), {test["name"]: test for test in report.get("tests", [])}
+    found = [
+        _of_reference(check, results.get(str(number)), tests.get(f"test_{number}", {}), state, limits)
+        for number, check in enumerate(checks)
+    ]
+    return _suite(found, elapsed_ms()), report
+
+
+def _of_reference(
+    check: Mapping[str, Any], result: Mapping[str, Any] | None, test: Mapping[str, Any], state: str, limits: TaskLimits
+) -> RandomCheckResult:
+    """The result of one check, with a note if the reference cannot judge others by it."""
+    note = None
+    if state == "silent":
+        note = "не вдалося скласти приклади: дані завеликі або рядок опису рахується надто довго"
+    elif result is None:
+        note = "не перевірено: еталон зупинився раніше"
+    elif "error" in result:
+        note = f"рядок {result['line']}: {result['error']}"
+    elif result.get("stopped") == "big":
+        note = "приклади й відповіді завеликі, разом понад 4 МіБ: зменште довжину списків або текстів"
+    elif "broke_on" in result:
+        note = _why_reference(state, limits)
+    elif result.get("wrong"):
+        note = "еталон відповідає по-різному: цього разу інакше, ніж коли приклади записували"
+    elif result.get("examples") == 0:
+        note = _no_examples(result)
+    if (state == "ok" and result is None) or (note is None and test.get("outcome") != "passed"):
+        raise _Infrastructure(f"The judge has failed in {check['title']}: {test.get('message')}")
+    return _result({**check, "examples": (result or {}).get("examples", 0)}, {"wrong": 0, **(result or {})}, note)
+
+
+def _why_reference(state: str, limits: TaskLimits) -> str:
+    return "еталон " + {
+        "timeout": f"не відповів за {limits.timeout_s:g} с",
+        "memory": f"вичерпав пам'ять ({limits.memory_mb} МіБ)",
+        "lost": "завершився посеред перевірки",
+        "protocol": "порушив зв'язок із перевіркою",
+    }[state]
+
+
+def _no_examples(result: Mapping[str, Any]) -> str:
+    if not result["dropped"]:
+        return "жодного прикладу: опис не дає даних. Перевірте межі: в integers(5, 1) немає жодного числа"
+    reason = max(result["dropped"], key=result["dropped"].get).partition(":")[0]
+    what, advice = DROPPED[reason]
+    text = f"{what}: {result['refusal']}" if reason in ("refused", "object") else what
+    return f"жодного прикладу: {text}. {advice}"
+
+
+def _suite(checks: list[RandomCheckResult], duration_ms: int) -> RandomSuiteResult:
+    passed = sum(check.status == "passed" for check in checks)
+    return RandomSuiteResult(verdict="OK", duration_ms=duration_ms, passed=passed, total=len(checks), checks=checks)
+
+
+# --- one check --------------------------------------------------------------------------
 
 
 def _verdict(check: Mapping[str, Any], test: Mapping[str, Any], result: Mapping[str, Any]) -> RandomCheckResult:
