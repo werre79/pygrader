@@ -240,8 +240,9 @@ def test_docker_gets_two_containers(monkeypatch: pytest.MonkeyPatch, tmp_path: P
 
 
 def test_why_dropped() -> None:
-    assert why_dropped({"slow": 5}) == "еталон думав надто довго"
+    assert why_dropped({"dropped": {"slow": 5}, "edge": ""}) == "еталон думав надто довго"
+    assert why_dropped({"dropped": {"edge": 1}, "edge": "grade(60.0)"}) == "відповідь «на межі», наприклад grade(60.0)"
     given = {"edge": 3, "refused:ValueError": 9, "object": 1, "later": 1}  # the last one is not known to this version
-    assert why_dropped(given) == (
-        "еталон відмовився, ValueError (9); відповідь «на межі» (3); еталон відповів об'єктом (1); later (1)"
+    assert why_dropped({"dropped": given, "edge": "grade(60.0)"}) == (
+        "еталон відмовився, ValueError (9); відповідь «на межі», наприклад grade(60.0) (3); еталон відповів об'єктом (1); later (1)"
     )

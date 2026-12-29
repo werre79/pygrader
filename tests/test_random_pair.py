@@ -42,10 +42,9 @@ class Stack:
     trial = Trial(tmp_path, "s = Stack()\ns.push(integers(0, 9)) | s.pop() | s.size()", stack.format(""))
     assert trial.again["random"]["0"] == {"examples": 100, "wrong": 0}
     # Nothing is shown after the step that differs. The simplest examples end there, so only long ones are left.
-    cases, answers, bools = restore(trial.checks[0]["data"])
-    long = [n for n, case in enumerate(cases) if len(case["steps"]) == 12]
-    check = SimpleNamespace(block=None, cases=[cases[n] for n in long], answers=[answers[n] for n in long], bools=bools)
-    trial.checks[0]["data"] = store(check)
+    examples, bools = restore(trial.checks[0]["data"])
+    long = [one for one in examples if len(one.case["steps"]) == 12]
+    trial.checks[0]["data"] = store(SimpleNamespace(block=None, examples=long, bools=bools))
     [same] = trial.results(stack.format("").replace("self.items.append(x)", "self.items.append(x); return self"))
     assert same["wrong"] == 0
     [queue] = trial.results(stack.format("0"))
@@ -100,7 +99,9 @@ def even(n): return n % 2 == 0
 """
     trial = Trial(tmp_path, text, right)
     assert [result["wrong"] for result in trial.again["random"].values()] == [0] * 10
-    assert trial.made["random"]["5"]["dropped"] == {"edge": 5}  # 1 / 8 is 0.125: ``round`` of the program is moved too
+    rounded = trial.made["random"]["5"]
+    assert rounded["dropped"] == {"edge": 5} and rounded["edge"] == "rounded(1)"  # 1 / 8 is 0.125: ``round`` of the program is moved too
+    assert trial.made["random"]["4"]["edge"] == ""
     other = """
 class Point:
     def __init__(self, x, y): self.x, self.y = x, y
@@ -222,6 +223,15 @@ def test_objects_do_not_agree(tmp_path: Path) -> None:
     [thing] = trial.results(yes.format(base="object") + "def f(xs): return Yes()")
     [built] = trial.results(yes.format(base="int") + "def f(xs): return Yes(-5)")
     assert thing["wrong"] == thing["examples"] == built["wrong"] and (thing["got"], built["got"]) == ("об'єкт Yes", "-5")
+
+
+def test_small_answers_beside_big_data(tmp_path: Path) -> None:
+    text = "f(floats(4e14, 8e14))\n\nkeyboard(floats(4e14, 8e14))\n\nf(integers(1, 9))"
+    code = "def f(x): return 6.626e-34 * x{0}\nif __name__ == '__main__': print('E =', f(float(input())))"
+    trial = Trial(tmp_path, text, code.format(""))
+    assert [trial.made["random"][n]["tiny"] for n in "012"] == [False, False, True]
+    assert [result["wrong"] for result in trial.results(code.format(" / 2 * 2"))] == [0, 0, 0]
+    assert [result["wrong"] for result in trial.results(code.format(" * 1.001"))] == [100, 100, 0]
 
 
 def test_refusal_is_of_the_program(tmp_path: Path) -> None:

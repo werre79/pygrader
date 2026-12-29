@@ -264,6 +264,11 @@ class _Reader:
         for node in tree.body:
             if reason := _wrong_statement(node, node is last):
                 return self.mistake(node.lineno, reason)
+        for line, name in _new_names(tree):
+            if name in WORDS or name in _SHORT_NAMES:
+                self.mistake(line, f"{name} - слово опису, назвіть змінну інакше")
+            elif name[0] == "_" != name:
+                self.mistake(line, f"{name}: імена з «_» на початку зайняті, назвіть змінну інакше")
         if unsafe := unsafe_construct(tree, _SHORT_NAMES):
             what, does, line = unsafe
             what, done = what.partition(" that ")[0], {"returns": "повернула", "writes": "записала"}[does]
@@ -278,8 +283,6 @@ class _Reader:
         loaded = self._names_in(node)
         self._words_in(node, None)
         given, changed = _given(node)
-        for word in sorted(given & WORDS.keys()):
-            self.mistake(node.lineno, f"{word} - слово опису, назвіть змінну інакше")
         if self._asks(loaded) or (loaded & self.seen and not (given and _describes(node))):
             self.from_program |= given | changed
             self.seen |= loaded | given
@@ -432,6 +435,12 @@ def _given(node: ast.stmt) -> tuple[set[str], set[str]]:
                 if isinstance(owner, ast.Name):
                     changed.add(owner.id)
     return given, changed
+
+
+def _new_names(tree: ast.Module) -> list[tuple[int, str]]:
+    """Every name that the lines give to something, also inside a loop or as an argument of ``lambda``."""
+    found = {(n.lineno, n.id) for n in ast.walk(tree) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)}
+    return sorted(found | {(n.lineno, n.arg) for n in ast.walk(tree) if isinstance(n, ast.arg)})
 
 
 def _named_inside(node: ast.AST) -> set[str]:

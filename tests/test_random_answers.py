@@ -18,6 +18,7 @@ import pytest
 from pygrader_proxies import StudentGoneError
 from pygrader_random import (
     Block,
+    Example,
     LineError,
     Record,
     Rule,
@@ -27,7 +28,7 @@ from pygrader_random import (
     examples,
     restore,
     said,
-    scale_of,
+    scales_of,
     store,
 )
 from pygrader_wire import ProtocolError
@@ -61,11 +62,15 @@ def _said(text: str, reference: str, program: str) -> tuple[str, str, bool]:
 
 def _wrong(record: Record, code: str) -> int:
     program, rule = _program(code), Rule(step=record.block.unit, bools=record.bools)
-    pairs = zip(record.cases, record.answers, strict=True)
     return sum(
-        not agree(ask(record.block, case, program, expected), expected, rule, 1.0, scenario=record.block.scenario)
-        for case, expected in pairs
+        not agree(ask(record.block, one.case, program, one.answers), one.answers, rule, one.scale, scenario=record.block.scenario)
+        for one in record.examples
     )
+
+
+def _given(record: Record) -> list[Any]:
+    """The arguments in the examples that are left, where each of them has one."""
+    return [value for one in record.examples for _, data in one.case["steps"] for value in data.values()]
 
 
 # --- two answers ------------------------------------------------------------------------
@@ -106,14 +111,121 @@ def test_big_numbers_in_the_data() -> None:
     assert agree(other, one, Rule(), 1e9, scenario=False) and not agree(other, one, Rule(), 1.0, scenario=False)
 
 
-@pytest.mark.parametrize(("line", "size"), [
-    ("f(one_of([1, (-2.5, {3: 40.5})]), 'a99', {7})", 40.5), ("f(one_of(10**400), one_of(float('inf')), one_of([[3, float('nan')]]))", 3),
-    ("f('a')", 0), ("x = [1, -200]\nf(x[0], one_of(5))", 200), ("f(-7.5, integers(1, 1))", 7.5), ("s = set()\ns.add(f(3)) | len(s)", 3),
-    ("keyboard(-250.5, 'x 300', [1, 2])", 300), ("f(one_of(2j), one_of(True))", 2),
+MEAN, REST = "sum(x) / len(x)", "sum(i - sum(x) / len(x) for i in x)"
+
+
+@pytest.mark.parametrize(("word", "reference", "right", "wrong"), [
+    ("floats(4e14, 8e14)", "6.626e-34 * x", "x * 6.626e-34", "6.626e-34 * x / 2"),  # the energy of a photon
+    ("floats(4e14, 8e14)", "x and 299792458 / x", "1 / x * 299792458", "0"),
+    ("floats(1.6e9, 1.8e9)", "x / 86400", "x / 3600 / 24", "x / 86400 + 1"),  # seconds and days
+    ("floats(1.6e9, 1.8e9)", "x % 86400 / 3600", "x / 3600 % 24", "x % 86400 / 3600 + 0.1"),
+    ("integers(1_600_000_000, 1_800_000_000)", "x / 86400", "x / 3600 / 24", "x // 86400"),
+    ("integers(1, 10**6)", "x / 2**30", "x / 1024 / 1024 / 1024", "x / 10**9"),
+    ("integers(1, 10**12)", "x / 2**30", "x / 1024 / 1024 / 1024", "x / 10**9"),  # bytes and gigabytes
+    ("integers(1, 10**12)", "sum(map(int, str(x))) / len(str(x))", "sum(int(i) / len(str(x)) for i in str(x))", "sum(map(int, str(x))) / (len(str(x)) + 1)"),
+    ("integers(1, 10**12)", "sum(map(int, str(x)))", "float(sum(map(int, str(x))))", "1.5 + sum(map(int, str(x)))"),
+    ("integers(10**15, 10**16)", "sum(map(int, str(x)))", "float(sum(map(int, str(x))))", "1.5 + sum(map(int, str(x)))"),  # whole answers are exact
+    ("integers(10**12, 10**13)", "int(x % 17 == 0)", "float(x % 17 == 0)", "0.3"),  # nearly always zero
+    ("integers(1, 10**12)", "(x, x / 2**30)", "[x, x / 1024 / 1024 / 1024]", "(x, x / 10**9)"),  # the whole number is compared exactly
+    ("integers(1, 10**12)", "print(x, x / 2**30)", "print(x, x / 1024 / 1024 / 1024)", "print(x, x / 10**9)"),
+    ("integers(1, 10**12)", "complex(1, x / 2**30)", "1 + 1j * (x / 1024 ** 3)", "complex(1, x / 10**9)"),
+    ("integers(1, 10**11)", "x % 7 / 7", "x / 7 % 1", "x % 7 / 7 + 0.001"),
+    ("integers(10**12, 10**13)", "1e15 if x == 10**12 else x % 1000 / 7", "1e15 if x == 10**12 else 1 / 7 * (x % 1000)", "x % 1000 / 6"),  # one of them is huge
+    ("floats(4e14, 8e14)", "{x * 6.626e-34, -x * 6.626e-34}", "[-x * 6.626e-34, x * 6.626e-34]", "{0.0, -x * 6.626e-34}"),
+    ("(floats(1, 9), floats(1, 9))", "x[0] * x[1] * 1e-12", "x[1] * 1e-12 * x[0]", "x[0] * 1e-12"),
+    ("(299792458, floats(4e8, 4e9))", "x[0] / x[1]", "1 / x[1] * x[0]", "x[0] / x[1] / 2"),
 ])
-def test_biggest_number_of_the_data(line: str, size: float) -> None:
+def test_answers_much_smaller_than_the_data(word: str, reference: str, right: str, wrong: str) -> None:
+    """Or than one: a mistake in them is as big as they are."""
+    record = _record(f"f({word})", f"def f(x): return {reference}")
+    assert len(record.examples) > 90 and not record.tiny and _wrong(record, f"def f(x): return {right}") == 0
+    assert _wrong(record, f"def f(x): return {wrong}") > 60
+
+
+@pytest.mark.parametrize(("word", "reference", "right"), [
+    ("lists(floats(-1e9, 1e9), 1, 9)", "sum(x)", "sum(sorted(x))"), ("lists(floats(-1e9, 1e9), 1, 9)", MEAN, "sum(i / len(x) for i in x)"),
+    ("lists(floats(0, 5_000.3), 1, 9)", f"sum((i - {MEAN}) ** 2 for i in x) / len(x)", f"sum(i * i for i in x) / len(x) - ({MEAN}) ** 2"),
+    ("lists(integers(999_990, 10**6), 1, 9)", f"sum((i - {MEAN}) ** 2 for i in x) / len(x)", f"sum(i * i for i in x) / len(x) - ({MEAN}) ** 2"),
+    ("lists(floats(-9, 9), 1, 9)", REST, "0"), ("lists(integers(0, 10**6), 1, 9)", REST, "0"),  # nothing but what rounding has left
+    ("(lists(integers(0, 10**6), 1, 9), floats(1, 2))", REST.replace("x", "x[0]"), "0"),  # a trifle in the second one changes nothing
+    ("(lists(integers(0, 10**6), 1, 9), floats(1, 2))", "x[1] * " + REST.replace("x", "x[0]"), "0"),
+    ("lists(floats(0, 0.01), 1, 9)", REST, f"sum((i + 273.15) - ({MEAN} + 273.15) for i in x)"), ("lists(floats(-9, 9), 1, 9)", "0.0", REST),
+    ("lists(integers(0, 100), 2, 9)", "sum(i**4 for i in x) / 7 - sum(i**4 / 7 for i in x)", "0"),
+    ("floats(0, 9)", "x * 1e-6", "(10_000 + x * 1e-6) - 10_000"), ("floats(0, 50)", "math.sin(math.pi * math.ceil(x / 100))", "0"),
+    ("one_of([n + 0.5 for n in range(40)] + [1e11 + 0.9])", "math.sin(x)", "math.sin(x / 180 * 180)"),  # one number is big
+    ("(floats(1e8, 1e9), floats(1e8, 1e9))", "max(0.0, x[0] - x[1])", "(abs(x[0] - x[1]) + x[0] - x[1]) / 2"),  # a trifle does not change zero
+    ("lists(integers(10**6, 10**6 + 1), 1, 9)", f"sum((i - {MEAN}) ** 2 for i in x) / len(x)", f"sum(i * i for i in x) / len(x) - ({MEAN}) ** 2"),
+    ("(lists(integers(999_990, 10**6), 1, 9), floats(1, 2))", f"x[1] * sum((i - {MEAN}) ** 2 for i in x[0]) / len(x[0])".replace("(x)", "(x[0])"),
+     f"x[1] * (sum(i * i for i in x[0]) / len(x[0]) - ({MEAN}) ** 2)".replace("(x)", "(x[0])")),
+    ("integers(0, 50)", "math.sin(math.pi * x)", "0"), ("floats(0, 1e6)", "x - x / 3 * 3", "0"),
+    ("floats(-50, 50)", "1 / (1 + math.exp(-x))", "1 - 1 / (1 + math.exp(x))"), ("integers(-50, 50)", "1 / (1 + math.exp(-x))", "1 - 1 / (1 + math.exp(x))"),
+    ("integers(0, 0)", "x * 1.0", "-0.0"), ("floats(0, 0)", "x", "0"),
+])
+def test_what_rounding_leaves_is_forgiven(word: str, reference: str, right: str) -> None:
+    record = _record(f"f({word})", f"import math\ndef f(x): return {reference}")
+    assert record.examples and _wrong(record, f"import math\ndef f(x): return {right}") == 0
+
+
+@pytest.mark.parametrize(("word", "reference", "wrong", "noticed"), [
+    ("floats(0, 1e9)", "x", "x + 0.01", 30), ("integers(1, 9)", "x ** 9", "x ** 9 + 0.1", 3),
+])
+def test_small_answers_among_big_ones(word: str, reference: str, wrong: str, noticed: int) -> None:
+    """Each example is compared as exactly as its own numbers allow."""
+    assert _wrong(_record(f"f({word})", f"def f(x): return {reference}"), f"def f(x): return {wrong}") >= noticed
+
+
+@pytest.mark.parametrize(("line", "reference", "bigger"), [
+    ("f(integers(1, 100))", "x * 1.602e-19", "* 1e20"), ("f(integers(1, 9)) + f(floats(4e14, 8e14))", "x * 6.626e-34", "* 10**20"),
+    ("f(integers(10**14, 10**15))", "sum(map(int, str(x))) / len(str(x))", "/ 0.001"), ("print(f(integers(1, 9)))", "x * 1.602e-19", ""),
+])
+def test_tiny_answers_are_told(line: str, reference: str, bigger: str) -> None:
+    """Rounding leaves as much of whole numbers, so nobody can be asked about such answers until they are made bigger."""
+    record = _record(line, f"def f(x): return {reference}")
+    assert record.tiny and _wrong(record, "def f(x): return 0.0") == 0
+    if bigger:
+        record = _record(f"({line}) {bigger}", f"def f(x): return {reference}")
+        assert not record.tiny and _wrong(record, "def f(x): return 0.0") == _wrong(record, f"def f(x): return 1.1 * {reference}") == len(record.examples)
+
+
+def test_tiny_number_beside_a_big_one_is_told() -> None:
+    line, reference = "f(floats(4e14, 8e14))", "def f(x): return x, 'E', 6.626e-34 * x"
+    record = _record(line, reference)
+    assert record.tiny and _wrong(record, "def f(x): return x, 'E', 0") == 0
+    record = _record(f"{line}[2]", reference)
+    assert not record.tiny and _wrong(record, "def f(x): return x, 'E', 0") == 100
+
+
+def test_usual_answers_are_not_tiny() -> None:
+    for text, code in (
+        ("f(integers(0, 9))", "def f(x): return 0"), ("f(floats(0, 9))", "def f(x): return x"), ("f(one_of('a', 'b'))", "def f(x): return x"),
+        ("round(f(integers(0, 9)), 2)", "def f(x): return x / 7"), ("f(floats(1, 9))", "def f(x): return [x, 1e-15 if x > 5 else 1.0]"),
+        ("f(integers(1, 9))", "def f(x): return [1e-15] * x + [1.0]"), ("f(integers(1, 10**12))", "def f(x): return len(str(x)) // 13"),
+        ("f(integers(1, 9))", "def f(x): return 0.0, x / 7"),
+        ("f(integers(10**14, 10**15))", "def f(x): return x % 2, x // 2"), ("f(integers(1, 10**12))", "def f(x): return x == 10**12"),
+    ):
+        assert not _record(text, code).tiny, code
+    assert _record("round(f(integers(0, 9)), 2)", "def f(x): return x / 1000").tiny
+
+
+@pytest.mark.parametrize(("line", "size"), [
+    ("f(5, 10**9) * 1e20", 1e9), ("f(-2 * 10**6)", 2e6), ("x = 7\nf(x, 1) / 1000 - 40", 40), ("[-70, 'a90', 0.5][f(8)]", 70), ("x = 5\nf(x % 9)", 5), ("f(6)[70:80][90] ** 70", 6),
+    ("f(1 / 0, 3)", 3),
+])
+def test_biggest_number_of_the_lines(line: str, size: float) -> None:
+    """The factor of an answer is not one of the data: it makes tiny answers bigger."""
+    assert Block(line, ["f"], 1).biggest == size
+
+
+@pytest.mark.parametrize(("line", "size", "whole"), [
+    ("f(one_of([1, (-2.5, {3: 40.5})]), 'a99', {7})", 40.5, 7), ("f(one_of(10**400), one_of(float('inf')), one_of([[3, float('nan')]]))", 3, 3),
+    ("f('a', one_of(0.5))", 1, 0), ("x = [1, -200]\nf(x[0], one_of(5))", 200, 200), ("f(-7.5, integers(1, 1))", 7.5, 7.5),  # a constant
+    ("s = set()\ns.add(f(3)) | len(s)", 3, 3), ("keyboard(-250.5, 'x 300', [1, 2])", 300, 300), ("keyboard(-350.5, 300, '1e999')", 350.5, 300),
+    ("f(one_of(2j), one_of(True))", 2, 2),
+])
+def test_biggest_number_of_the_data(line: str, size: float, whole: float) -> None:
+    """And the biggest of those that stay the same when each fraction is moved by a trifle."""
     block = Block(line, [] if "keyboard" in line else ["f"], 1)
-    assert scale_of(block, next(examples(block, "seed"))) == size
+    assert scales_of(block, next(examples(block, "seed"))) == (size, whole)
 
 
 def test_long_sets_are_compared_quickly() -> None:
@@ -245,19 +357,19 @@ class Stack:
     right = stack.format(push="", last="")
     text = "s = Stack()\ns.push(integers(0, 9)) | s.pop() | len(s) | s.show()"
     record = _record(text, right)
-    assert len(record.cases) == 100 and max(len(case["steps"]) for case in record.cases) > 8
-    assert not any(kind == "refused" for answers in record.answers for kind, _ in answers)  # ``pop`` of an empty stack is left out
+    assert len(record.examples) == 100 and max(len(one.case["steps"]) for one in record.examples) > 8
+    assert not any(kind == "refused" for one in record.examples for kind, _ in one.answers)  # ``pop`` of an empty stack is left out
     assert _wrong(record, right) == 0
     assert _wrong(record, stack.format(push="; return self", last="")) == 0  # nobody asks what ``push`` returns
     assert _wrong(record, stack.format(push="; print(x)", last="")) == 0
     assert _wrong(record, stack.format(push="", last="0")) > 0
     assert _wrong(record, right.replace('"size"', '"length"')) > 0
     assert _wrong(record, right.replace("def push", "def add")) > 0
-    assert len({repr(case["steps"]) for case in record.cases}) == 100  # also after some steps are left out
+    assert len({repr(one.case["steps"]) for one in record.examples}) == 100  # also after some steps are left out
     chain = _record(text, stack.format(push="; return self", last=""))
-    assert len(chain.cases) == 100 and not chain.dropped and _wrong(chain, right) == 0  # the same when the reference returns it
+    assert len(chain.examples) == 100 and not chain.dropped and _wrong(chain, right) == 0  # the same when the reference returns it
     nothing = _record("s = Stack()\ns.push(integers(0, 9)) | s.push(1)", right)
-    assert not nothing.cases and nothing.dropped == {"silent": 100}
+    assert not nothing.examples and nothing.dropped == {"silent": 100}
 
 
 def test_yes_or_no_among_actions() -> None:
@@ -269,7 +381,7 @@ def test_yes_or_no_among_actions() -> None:
 
 def test_actions_that_are_always_refused() -> None:
     record = _record("s = S()\ns.take(integers(0, 10**6)) | s.take(0)", "class S:\n    def take(self, x): raise KeyError(x)")
-    assert not record.cases and 100 <= record.dropped["refused:KeyError"] <= 301 and record.refusal.startswith("KeyError: ")
+    assert not record.examples and 100 <= record.dropped["refused:KeyError"] <= 301 and record.refusal.startswith("KeyError: ")
 
 
 def test_condition_shows_what_the_program_gave() -> None:
@@ -316,50 +428,56 @@ def test_said_is_short_and_printable() -> None:
 
 def test_name_that_gets_two_values() -> None:
     record = _record("g = lambda xs: 0\ng = one_of(len, sum)\nf(g([1, 5]))", "def f(x): return x")
-    assert sorted(value for [(_, value)] in record.answers) == [2, 6]
+    assert sorted(value for one in record.examples for _, value in one.answers) == [2, 6]
 
 
 def test_simplest_example_is_first() -> None:
     record = _record("f(lists(integers(-99, 99), 0, 9))", "def f(xs): return xs[::-1]")
-    sizes = [case_size(case) for case in record.cases]
-    assert len(sizes) == len(record.answers) == 100 and sizes == sorted(sizes)
+    sizes = [case_size(one.case) for one in record.examples]
+    assert len(sizes) == 100 and sizes == sorted(sizes)
     assert record.stopped is None and not record.dropped and not record.bools
     assert _wrong(record, "def f(xs): return list(reversed(xs))") == 0
 
 
+@pytest.mark.parametrize("name", ["typed", "data", "steps", "space", "held"])
+def test_names_of_variables(name: str) -> None:
+    record = _record(f"{name} = lists(integers(0, 9), 1, 3)\nf({name}, integers(0, 9))", "def f(xs, n): return sum(xs) + n")
+    assert len(record.examples) == 100 and _wrong(record, "def f(xs, n): return max(xs) + n") > 30
+
+
 def test_refusals_are_counted() -> None:
     record = _record("f(integers(-9, 9))", "def f(x):\n    if x < 0: raise ValueError('negative')\n    return x")
-    assert record.dropped["refused:ValueError"] == 9 and len(record.cases) == 10 and record.stopped == "few"
+    assert record.dropped["refused:ValueError"] == 9 and len(record.examples) == 10 and record.stopped == "few"
     assert record.refusal == "ValueError: negative"
     record = _record("f(integers(-9, 9))", "import math\ndef f(x): return math.inf if x == 3 else x")
-    assert record.dropped == {"infinite": 1} and len(record.cases) == 18
+    assert record.dropped == {"infinite": 1} and len(record.examples) == 18
     record = _record("raises(ValueError, f(integers(-9, 9)))", "def f(x):\n    if x < 0: raise ValueError('negative')\n    return x")
-    assert record.dropped == {"answered": 10} and len(record.cases) == 9
+    assert record.dropped == {"answered": 10} and len(record.examples) == 9
     record = _record("f(integers(0, 9))", "class A: pass\ndef f(x): return A()")
-    assert record.dropped == {"object": 10} and not record.cases
+    assert record.dropped == {"object": 10} and not record.examples
     record = _record("f(integers(0, 9))", "import itertools\ndef f(x): return itertools.count(x)")
-    assert record.dropped == {"endless": 10} and not record.cases
+    assert record.dropped == {"endless": 10} and not record.examples
 
 
 def test_nothing_to_compare() -> None:
     """Points for nothing would be worse than a message to the teacher."""
     record = _record("f(integers(0, 999))", "def f(x): pass")
-    assert not record.cases and record.dropped == {"silent": 100}
+    assert not record.examples and record.dropped == {"silent": 100}
 
 
 def test_example_where_nothing_changes() -> None:
     """A sorted list has to stay as it is: what is changed in one example is looked at in all of them."""
     two = "f(lists(integers(0, 3), 2))"
     record = _record(two, "def f(xs): xs.sort()")
-    assert len(record.cases) == 16 and not record.dropped
+    assert len(record.examples) == 16 and not record.dropped
     assert _wrong(record, "def f(xs): xs[:] = sorted(xs)") == 0
     assert _wrong(record, "def f(xs): xs.reverse()") == 6
-    sorted_one = next(answers for case, answers in zip(record.cases, record.answers, strict=True) if case["steps"][0][1]["_1"] == [0, 1])
+    sorted_one = next(one.answers for one in record.examples if one.case["steps"][0][1]["_1"] == [0, 1])
     assert said(record.block, sorted_one) == "дані не змінилися"
 
     quiet = "def f(xs):\n    if xs[0] > xs[1]: print(xs[0])"
     record = _record(two, quiet)
-    assert len(record.cases) == 16 and _wrong(record, quiet) == 0
+    assert len(record.examples) == 16 and _wrong(record, quiet) == 0
     assert _wrong(record, "def f(xs): print(max(xs))") == 10
     mixed = _record(two, "def f(xs): return xs[0] if xs[0] > xs[1] else xs.sort()")
     assert _wrong(mixed, "def f(xs): return xs[0] if xs[0] > xs[1] else xs.reverse()") == 0  # equal ones or a number
@@ -368,19 +486,112 @@ def test_example_where_nothing_changes() -> None:
 def test_edge_of_rounding() -> None:
     """1 / 8 is 0.125: rounded to two digits it is 0.12 in one correct program and 0.13 in another."""
     record = _record("f(integers(0, 9))", "def f(x): return round(x / 8, 2)")
-    inside = {case["steps"][0][1]["_1"] for case in record.cases}
-    assert record.dropped == {"edge": 5} and inside == {0, 2, 4, 6, 8}
+    inside = {one.case["steps"][0][1]["_1"] for one in record.examples}
+    assert record.dropped == {"edge": 5} and inside == {0, 2, 4, 6, 8} and record.edge == {"data": {}, "steps": [(0, {"_1": 1})]}
     record = _record("round(f(integers(0, 9)), 2)", "def f(x): return x / 8")
-    assert not record.dropped and len(record.cases) == 10
+    assert not record.dropped and len(record.examples) == 10 and record.edge is None
     tenths = ", ".join(str(n / 10) for n in range(1, 10))  # 0.3 * 10 is not quite 3, and every float goes both ways
     record = _record(f"f(one_of({tenths}, 0.25, 0.55))", "def f(x): return x * 10 // 1")
-    assert record.dropped == {"edge": 9} and len(record.cases) == 2
+    assert record.dropped == {"edge": 9} and len(record.examples) == 2
+    for number in ("fractions.Fraction(x, 8)", "decimal.Decimal(x) / 8"):
+        assert _record("f(integers(0, 9))", f"import decimal, fractions\ndef f(x): return round({number}, 2)").dropped == {"edge": 5}
+    record = _record("f(integers(0, 9))", "def f(x): return round(x / 8 + 1e-14, 2)")  # another way of counting gives 0.125
+    assert record.dropped == {"edge": 5}
     assert round.__module__ == "builtins" and round(0.125, 2) == 0.12
+
+
+GRADE = "def f(x):\n    if not 0 <= x <= 100: {beyond}\n    return 'A' if x >= 90 else 'B'"
+
+
+@pytest.mark.parametrize("beyond", ["raise ValueError(x)", "return", "return -1"])
+def test_end_of_a_range(beyond: str) -> None:
+    """The data never leave it, so what the reference says about 100.0000000001 is not important."""
+    record = _record("f(floats(0, 100))", GRADE.format(beyond=beyond))
+    assert {0.0, 100.0} <= set(_given(record)) and not record.dropped
+    assert _wrong(record, GRADE.format(beyond=beyond).replace("<= 100", "< 100")) == 1
+    record = _record("f(floats(-9, -1))", f"def f(x):\n    if not -9 <= x <= -1: {beyond}\n    return 'inside'")
+    assert {-9.0, -1.0} <= set(_given(record)) and not record.dropped
+    record = _record("f(lists(floats(0, 100), 3, 5))", f"def f(xs):\n    if not 0 <= min(xs) <= max(xs) <= 100: {beyond}\n    return 'inside'")
+    assert [100.0] * 3 in _given(record) and not record.dropped
+
+
+def test_end_of_a_range_that_depends_on_data() -> None:
+    inside = "def f(xs, x):\n    if not xs[0] <= x <= xs[-1]: raise ValueError(x)\n    return len(xs)"
+    record = _record("xs = sorted(lists(floats(-9, 9), 2, 4, unique=True))\nf(xs, floats(xs[0], xs[-1]))", inside)
+    data = [(one.case["data"]["xs"], one.case["steps"][0][1]["_1"]) for one in record.examples]
+    ends = [(xs.index(x) if x in xs else None) for xs, x in data]
+    assert not record.dropped and ends.count(0) > 5 and len(ends) - ends.count(0) - ends.count(None) > 5
+    record = _record("f(one_of(floats(0, 1), floats(1, 2), floats(5, 5)))", "def f(x):\n    if not 0 <= x <= 1 and x != 5: raise ValueError\n    return 1")
+    assert {0.0, 1.0, 5.0} <= set(_given(record)) and record.dropped["edge"] == 0
+
+
+@pytest.mark.parametrize(("text", "low", "high"), [
+    ("n = integers(1, 9)\nf(floats(0, 5 * n), n)", "0", "5 * n"), ("f(floats(0, 100.0), 1)", "0", "100"), ("f(floats(-1e2, -1), -1)", "-100", "n"),
+    ("n = floats(1, 9)\nf(floats(0, n), n)", "0", "n"), ("n = one_of(0.1, 0.7)\nf(lists(floats(0, n), 1)[0], n)", "0", "n"),
+])
+def test_exact_end_of_a_range(text: str, low: str, high: str) -> None:
+    """A whole number, or one of the data."""
+    code = f"def f(x, n):\n    if not {low} <= x <= {high}: raise ValueError\n    return 'inside'"
+    record = _record(text, code)
+    assert not record.dropped and _wrong(record, code.replace("<= x <=", "<= x <")) >= 1
+
+
+@pytest.mark.parametrize(("text", "beyond", "another"), [
+    ("x = lists(floats(1, 9.9), 2, 6)\nf(x, floats(0, sum(x)))", "c > sum(x)", "c > functools.reduce(operator.add, x)"),
+    ("x = (floats(0.1, 9.7), floats(0.3, 9.9))\nf(x, floats(0, x[0] + x[1]))", "c > x[0] + x[1]", "c - x[0] > x[1]"),
+    ("x = integers(1, 40)\nf(x, floats(0, x * 0.1))", "c > x * 0.1", "c > x / 10"), ("f(1, floats(0, 0.07))", "c > 0.07", "c * 100 > 7"),
+    ("x = integers(1, 40)\nf(x, lists(floats(0, x * 0.1), 1, 3))", "max(c) > x * 0.1", "max(c) > x / 10"),
+])
+def test_computed_end_of_a_range_is_an_edge(text: str, beyond: str, another: str) -> None:
+    """Every program computes it in its own way, and the last digit may differ."""
+    code = "import functools, operator\ndef f(x, c):\n    if {}: raise ValueError\n    return 'inside'"
+    for seed in range(16):
+        record = _record(f"{text}  # {seed}", code.format(beyond))
+        assert record.dropped["edge"] >= 1 and _wrong(record, code.format(another)) == 0
+        assert _wrong(record, code.format(beyond.replace(">", ">="))) == 0  # none of them has stayed
+
+
+def test_whole_end_of_a_range_may_be_an_edge() -> None:
+    code = "def f(x):\n    if x > 100: raise ValueError\n    return int({})"
+    record = _record("f(floats(0, 100))", code.format("x * 29 / 100"))
+    assert record.dropped["edge"] == 1 and _wrong(record, code.format("x * 0.29")) == 0
+
+
+def test_end_of_a_range_may_be_an_edge() -> None:
+    """100 * 0.29 is 28.999999999999996, and another right program gets 29."""
+    record = _record("f(floats(1, 100))", "def f(x): return int(x * 0.29)")
+    assert 100.0 not in _given(record) and record.dropped["edge"] >= 1
+    record = _record("f(floats(0, 0.3), floats(0.1, 0.2))", "def f(x, y):\n    if x <= y + 0.1: raise ValueError\n    return 1")
+    assert all(x > 0.300001 or x - y > 0.100001 for x, y in itertools.batched(_given(record), 2))
+
+
+def test_equal_by_chance_is_an_edge() -> None:
+    """0.1 + 0.2 is more than 0.3, but 0.3 - 0.1 is less than 0.2: right programs answer in two ways."""
+    sums = "f(one_of((0.11, 0.03, 0.08), (1.7, 0.5, 1.2), (3.9, 0.5, 3.4), (0.8, 0.4, 0.4)))"
+    lists_ = "f(one_of([0.47, 3.0, 5.0, 3.53], [4.08] * 3, [4.08] * 6, [0.1, 0.1, 0.1, 0.1, 5.0]))"
+    for seed in range(20):
+        assert _record(f"{sums}  # {seed}", "def f(x): return x[0] < x[1] + x[2]").dropped == {"edge": 4}
+        assert _record(f"{lists_}  # {seed}", "def f(xs): return sum(x > sum(xs) / len(xs) for x in xs)").dropped["edge"] >= 3
+        record = _record(f"f(lists(floats(0.1, 0.7), 3, 9))  # {seed}", "def f(xs): return sum(x > sum(xs) / len(xs) for x in xs)")
+        assert all(len(set(xs)) > 1 for xs in _given(record))
+
+
+def test_two_equal_numbers_may_be_needed() -> None:
+    """One of them is looked for among the others."""
+    find = "def f(xs, x): return xs.index(x)"
+    assert not _record("xs = lists(floats(0, 9), 5, unique=True)\nf(xs, xs[integers(0, 4)])", find).dropped
+    assert _record("xs = lists(floats(0, 9), 1, 9)\nf(xs, one_of(xs))", find).dropped["edge"] < 30  # there are three of them
+    kinds = "def f(a, b, c): return len({a, b, c})"
+    record = _record("a = floats(0.1, 9.9)\nf(a, one_of(a, a + 1), -1)", kinds)
+    assert not record.dropped and _wrong(record, "def f(a, b, c): return 3") > 30
+    for seed in range(20):  # with equal grades their sum may be a little more than each of them
+        record = _record(f"f(*one_of((0.9, 0.9), (1.7, 1.7), (1.8, 1.8), (3.4, 3.4), (3.6, 3.6)))  # {seed}", "def f(a, b): return 0.4 * a + 0.6 * b > a")
+        assert _wrong(record, "def f(a, b): return b > a") == 0
 
 
 def test_edge_of_tens() -> None:
     record = _record("f(integers(20, 29))", "def f(x): return round(x, -1)")  # 25 is between 20 and 30
-    assert record.dropped == {"edge": 1} and len(record.cases) == 9
+    assert record.dropped == {"edge": 1} and len(record.examples) == 9
 
 
 def test_edge_of_typed_numbers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -388,7 +599,14 @@ def test_edge_of_typed_numbers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
     (tmp_path / "typed_floor.py").write_text("print('Цілих:', float(input()) * 10 // 1)\n")
     program = types.SimpleNamespace(__name__="typed_floor")
     record = Record(Block("keyboard(one_of(0.3, 0.25, 7))", [], 1), "seed", 100, program, 1000, lambda: 0.0).make()
-    assert record.dropped == {"edge": 1} and len(record.cases) == 2
+    assert record.dropped == {"edge": 1} and len(record.examples) == 2
+
+
+def test_reference_is_asked_three_times_for_a_usual_example() -> None:
+    calls = []
+    program = types.SimpleNamespace(f=lambda x: calls.append(x) or x)
+    assert len(Record(Block("f(floats(0, 9))", ["f"], 1), "seed", 100, program, 1000, lambda: 0.0).make().examples) == 100
+    assert len(calls) == 300
 
 
 def test_many_roundings_do_not_take_all_the_time() -> None:
@@ -402,7 +620,7 @@ def test_many_roundings_do_not_take_all_the_time() -> None:
         return real(*args)
 
     record = Record(Block("f(integers(1, 9))", ["f"], 1), "seed", 100, program, 1000, lambda: 0.0).make()
-    assert len(record.cases) == 9
+    assert len(record.examples) == 9
     assert record.moved <= 10_000
 
 
@@ -421,14 +639,15 @@ def f(rows):
     return [m[i][n] / m[i][i] for i in range(n)]
 """
     record = _record("f(one_of([[4, -2, 2, 5], [6, 0, 2, -4], [-2, -2, 0, 6]], [[2, 0, 1], [0, 4, 1]], [[1, 1, 3], [1, -1, 1]]))", gauss)
-    assert record.dropped == {"huge": 1} and len(record.cases) == len(record.answers) == 2
+    assert record.dropped == {"huge": 1} and len(record.examples) == 2
     assert _record("f(floats(1, 9))", "def f(m): return m * 9e16").dropped == {}
+    assert _record("f(one_of(1.5, 2.5, 3.5, 1e14))", "def f(x): return x").dropped == {}
     assert _record("f(integers(1, 9))", "def f(n): return 10 ** (n * 20)").dropped == {}  # whole numbers are exact
 
 
 def test_empty_cells_are_not_huge() -> None:
     record = _record("f(lists(one_of(1.5, float('nan')), 1, 3))", "def f(xs): return xs + [max(xs)]")
-    assert record.cases and not record.dropped["infinite"] and not record.dropped["huge"]
+    assert record.examples and not record.dropped["infinite"] and not record.dropped["huge"]
 
 
 def test_reference_breaks_a_condition() -> None:
@@ -436,7 +655,7 @@ def test_reference_breaks_a_condition() -> None:
         _record("i = f(integers(1, 1))\n0 <= i <= 2", "def f(x): return 5")
     assert caught.value.line == 2 and "f(1)" in str(caught.value)
     record = _record("is_prime(integers(1, 9))", "def is_prime(n): return n in (2, 3, 5, 7)")
-    assert len(record.cases) == 9 and record.bools  # False is an ordinary answer
+    assert len(record.examples) == 9 and record.bools  # False is an ordinary answer
 
 
 @pytest.mark.parametrize("code", [
@@ -444,16 +663,18 @@ def test_reference_breaks_a_condition() -> None:
 ])
 def test_unsteady_reference(code: str) -> None:
     record = _record("f(integers(0, 999))", code)
-    assert record.dropped == {"unstable": 100} and not record.cases
+    assert record.dropped == {"unstable": 100} and not record.examples
 
 
 def test_slow_reference_gets_fewer() -> None:
     clock = itertools.count(step=50)  # it is read before and after each question
     record = _record("f(integers(0, 999))", "def f(x): return x", spent_ms=lambda: float(next(clock)))
-    assert record.stopped == "slow" and 10 <= len(record.cases) <= 20
+    assert record.stopped == "slow" and 10 <= len(record.examples) <= 20
+    record = _record("f(integers(0, 999))", "import random\ndef f(x): return random.random()", spent_ms=lambda: float(next(clock)))
+    assert record.stopped == "slow" and 10 <= record.dropped["unstable"] <= 20  # it works on them as long as on the others
     clock = itertools.count(step=400)  # more than a third of the budget
     record = _record("f(integers(0, 999))", "def f(x): return x", spent_ms=lambda: float(next(clock)))
-    assert record.stopped == "slow" and record.dropped == {"slow": 5} and not record.cases
+    assert record.stopped == "slow" and record.dropped == {"slow": 5} and not record.examples
 
 
 def test_close_numbers_are_a_condition() -> None:
@@ -477,7 +698,7 @@ def test_big_record_stops_early() -> None:
     assert record.stopped == "big" and time.perf_counter() - start < 10
     program = _program("def f(xs): return 1")
     small = Record(Block("f(texts('ab', 100))", ["f"], 1), "seed", 100, program, 1000, lambda: 0.0, room=5_000).make()
-    assert small.stopped == "big" and len(small.cases) < 50
+    assert small.stopped == "big" and len(small.examples) < 50
 
 
 def test_record_does_not_take_all_the_time_of_the_judge() -> None:
@@ -485,7 +706,7 @@ def test_record_does_not_take_all_the_time_of_the_judge() -> None:
     program, start = _program("def f(rows): return rows"), time.perf_counter()
     block = Block("f(lists(lists(integers(0, 9), 2), 3000))", ["f"], 1)
     record = Record(block, "seed", 100, program, 1000, lambda: 0.0, own_s=0.2).make()
-    assert record.stopped == "slow" and 0 < len(record.cases) < 100 and time.perf_counter() - start < 5
+    assert record.stopped == "slow" and 0 < len(record.examples) < 100 and time.perf_counter() - start < 5
     waits = _program("import time\ndef f(x): time.sleep(0.01)")
     record = Record(Block("f(integers(0, 99))", ["f"], 1), "seed", 30, waits, 1e6, lambda: time.perf_counter() * 1000).make()
     assert record.stopped is None and record.dropped == {"silent": 30}  # the time of the program is not counted here
@@ -518,24 +739,24 @@ def test_example_in_work_is_known() -> None:
 ])
 def test_record_survives_text(text: str, code: str) -> None:
     record = _record(text, code)
-    cases, answers, bools = restore(written := store(record))
-    assert type(written) is str and written.isascii()
-    assert repr(cases) == repr(record.cases) and repr(answers) == repr(record.answers) and bools is record.bools
-    assert _wrong(record, code) == 0 and record.cases
+    found, bools = restore(written := store(record))
+    assert type(written) is str and written.isascii() and bools is record.bools
+    assert [repr((one.case, one.answers, one.scale)) for one in found] == [repr((one.case, one.answers, one.scale)) for one in record.examples]
+    assert _wrong(record, code) == 0 and record.examples
 
 
 def test_record_of_many_lists() -> None:
     """In one message there may be 500 000 of them, so each example is a message of its own."""
     record = _record("f(lists(lists(integers(0, 9), 1), 9_990))", "def f(rows): return rows", count=1)
-    record.cases, record.answers = record.cases * 26, record.answers * 26
-    cases, answers, _ = restore(store(record))
-    assert len(cases) == 26 and cases == record.cases and answers == record.answers
+    record.examples *= 26
+    found, _ = restore(store(record))
+    assert len(found) == 26 and found == [Example(one.case, one.answers, one.scale) for one in record.examples]
 
 
 def test_record_names_only_known_modules() -> None:
     record = _record("f(one_of(math.sin))", "def f(function): return 1")
     data = base64.b64decode(store(record))
-    assert data.count(b'"math"') == 1 and restore(base64.b64encode(data).decode())[0][0]["steps"][0][1]["_1"] is math.sin
+    assert data.count(b'"math"') == 1 and restore(base64.b64encode(data).decode())[0][0].case["steps"][0][1]["_1"] is math.sin
     with pytest.raises(ProtocolError):
         restore(base64.b64encode(data.replace(b'"math"', b'"os"  ')).decode())
 

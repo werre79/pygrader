@@ -140,7 +140,7 @@ def test_a_trial_makes_the_record_once(settings: Settings, pairs: LocalPairs) ->
     assert (record["format"], record["clock"], record["checks"]) == (1, [], checks)
     [check] = checks
     assert check.keys() == {
-        "title", "text", "line", "uses", "examples", "typed", "dropped", "refusal", "stopped", "shown", "data"
+        "title", "text", "line", "uses", "examples", "typed", "dropped", "refusal", "edge", "tiny", "stopped", "shown", "data"
     }  # fmt: skip
     assert (check["title"], check["text"], check["line"], check["uses"]) == ("top_k", TEXT, 1, ["top_k"])
     assert check["examples"] == 100 and len(check["shown"]) == 10 and base64.b64decode(check["data"])
@@ -250,6 +250,7 @@ def _refused(task: ResolvedTask, settings: Settings) -> list[RandomCheckResult]:
     ("def f(xs): return xs", "f(lists(texts('ab', 1000), 90))", "завеликі"),
     ("def f(x): return float('nan')", "f(integers(0, 9))", "нескінченніст"),
     ("def f(x): pass", "f(integers(0, 9))", "нічого не повернув"),
+    ("def f(xs): return xs[0] * 10 // 1", "xs = [one_of(0.3, 0.7), 1]\nxs.sort()\nf(xs)", "жодного прикладу: відповідь «на межі», наприклад f([0.3, 1]). Її"),
     ("import os\ndef f(x): os._exit(1)", "f(integers(0, 9))", "еталон завершився"),
 ])  # fmt: skip
 def test_what_the_reference_cannot(settings: Settings, pairs: LocalPairs, reference: str, text: str, words: str) -> None:

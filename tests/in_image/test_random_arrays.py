@@ -189,16 +189,16 @@ def test_rows_with_labels_stand_in_any_order() -> None:
 def test_edge_of_rounding(function: Callable[..., Any]) -> None:
     before = np.round, np.around, pd.Series.round, pd.DataFrame.round
     record = _record("f(integers(0, 9))", function)
-    assert record.dropped == {"edge": 5} and len(record.cases) == 5
+    assert record.dropped == {"edge": 5} and len(record.examples) == 5
     assert (np.round, np.around, pd.Series.round, pd.DataFrame.round) == before
 
 
 def test_edge_in_arrays_and_tables() -> None:
     """The data moves inside of them too, every number in both directions."""
     record = _record("f(one_of(np.array([0.3, 7.25]), np.array([0.25, 7.25])))", lambda xs: xs * 10 // 1)
-    assert record.dropped == {"edge": 1} and len(record.cases) == 1
+    assert record.dropped == {"edge": 1} and len(record.examples) == 1
     record = _record("f(pd.DataFrame({'a': [one_of(0.3, 0.25)], 'b': ['x']}))", lambda t: t["a"] * 10 // 1)
-    assert record.dropped == {"edge": 1} and len(record.cases) == 1
+    assert record.dropped == {"edge": 1} and len(record.examples) == 1
 
 
 def test_changed_array_and_table() -> None:
@@ -206,13 +206,13 @@ def test_changed_array_and_table() -> None:
         xs[0] += 1
 
     record = _record("f(arrays(integers(0, 9), 2))", add)
-    assert len(record.cases) == 100 and said(record.block, record.answers[0]).startswith("дані стали [")
+    assert len(record.examples) == 100 and said(record.block, record.examples[0].answers).startswith("дані стали [")
 
     def column(table: Any) -> None:
         table["b"] = table["a"] * 2
 
     record = _record("t = pd.DataFrame({'a': [integers(0, 9)]})\nf(t)", column)
-    assert len(record.cases) == 10 and said(record.block, record.answers[0]) == "t = pd.DataFrame({'a': [0], 'b': [0]})"
+    assert len(record.examples) == 10 and said(record.block, record.examples[0].answers) == "t = pd.DataFrame({'a': [0], 'b': [0]})"
 
 
 @pytest.mark.parametrize("text", [
@@ -221,6 +221,6 @@ def test_changed_array_and_table() -> None:
 ])
 def test_record_survives_text(text: str) -> None:
     record = _record(text, lambda x: [x, 1])
-    cases, answers, _ = restore(store(record))
-    assert record.cases and repr(answers) == repr(record.answers)
-    assert all(_same(one["steps"][0][1], other["steps"][0][1]) for one, other in zip(record.cases, cases, strict=True))
+    found, _ = restore(store(record))
+    assert record.examples and [repr(one.answers) for one in found] == [repr(one.answers) for one in record.examples]
+    assert all(_same(one.case["steps"][0][1], other.case["steps"][0][1]) for one, other in zip(record.examples, found, strict=True))

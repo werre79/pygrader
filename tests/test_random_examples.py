@@ -66,8 +66,11 @@ def test_edges_are_there() -> None:
 @pytest.mark.parametrize(("word", "right"), [
     ("integers(-3, 10**40)", lambda x: type(x) is int and -3 <= x <= 10**40),
     ("floats(-1, 2.5)", lambda x: type(x) is float and -1 <= x <= 2.5),
+    ("floats(0.3, 9.6)", lambda x: 0.3 <= x <= 9.6),  # also after it is rounded
+    ("floats(-2, 2)", lambda x: str(x) != "-0.0"),
     ("one_of('red', None, integers(5, 9))", lambda x: x in ("red", None, 5, 6, 7, 8, 9)),
     ("one_of([1, 2, 3])", lambda x: x in (1, 2, 3)),
+    ("one_of(1.0, 2.0)", lambda x: type(x) is float),
     ("one_of([7], [7, 7])", lambda x: x in ([7], [7, 7])),
     ("one_of('one')", lambda x: x == "one"),
     ("texts('aбв ', 2, 5)", lambda x: 2 <= len(x) <= 5 and set(x) <= set("aбв ")),
@@ -103,6 +106,38 @@ def test_items_are_made_one_by_one() -> None:
 
 def test_narrow_range_has_many_numbers() -> None:
     assert all(len(set(_arguments(f"f(floats({limits}))"))) > 50 for limits in ("0, 0.001", "0.5, 0.6", "-1e-9, 1e-9", "0, 1e300"))
+
+
+@pytest.mark.parametrize("word", ["integers(1, 10**6)", "floats(1, 10**6)", "integers(-10**6, -1)", "floats(-1e6, -1)"])
+def test_wide_range_has_numbers_of_every_size(word: str) -> None:
+    """``is_prime`` may be wrong about 49 and 121 only: there are few such numbers in a million."""
+    sizes = [abs(x) for x in _arguments(f"f({word})")]
+    assert all(1 <= x <= 10**6 for x in sizes)
+    assert sum(x < 200 for x in sizes) >= 10 and sum(200 <= x < 20_000 for x in sizes) >= 10 and sum(x > 200_000 for x in sizes) >= 20
+
+
+def test_range_up_to_a_thousand_is_covered_evenly() -> None:
+    assert sum(x > 450 for x in _arguments("f(floats(0, 900))")) > 37
+
+
+def test_first_examples_are_simple_but_not_all_the_same() -> None:
+    usual = _arguments("f(lists(integers(0, 9), 5))")[1:6:2]  # every second one
+    assert {2, 3} <= {x for xs in usual for x in xs} <= {0, 1, 2, 3}
+
+
+def test_small_range_gives_all_its_numbers() -> None:
+    for seed in range(20):
+        assert len([*examples(Block("f(integers(0, 20))", ["f"], 1), f"seed {seed}")]) == 21
+
+
+@pytest.mark.parametrize("limits", ["4e14, 8e14", "-8e14, -4e14"])
+def test_range_far_from_zero_is_not_crowded_at_its_end(limits: str) -> None:
+    assert sum(abs(x) > 5e14 for x in _arguments(f"f(floats({limits}))")) > 60
+
+
+def test_enormous_range() -> None:
+    numbers = _arguments("f(integers(0, 10**400))")
+    assert len(numbers) == 100 and min(numbers[10:]) < 10**200 < 10**399 < max(numbers)
 
 
 def test_lists_have_nothing_in_common() -> None:

@@ -373,18 +373,20 @@ FIRST = WRONG.model_copy(update={"status": "passed", "wrong": 0, "example": None
 def test_trial_shows_examples(admin: SimpleNamespace) -> None:
     record = json.loads(json.dumps(RECORD))
     record["clock"] = ["рядок 4: date.today()", "helpers.py, рядок 2: time.time()"]
-    record["checks"][0]["dropped"] = {"edge": 3, "refused:ValueError": 9}
-    record["checks"][1]["stopped"] = "slow"
+    record["checks"][0] |= {"dropped": {"edge": 3, "refused:ValueError": 9}, "edge": "top_k([0.5], 1)"}
+    record["checks"][1] |= {"stopped": "slow", "tiny": True}
     page = tried(admin, FIRST, RIGHT, record=record, status="PASSED", score=100.0)
     text = plain(page)
     assert "Випадкові дані: 2 / 2" in text and REMINDER in text
-    assert "найбільші числа пройдено 100 прикладів. Ще 12 відкинуто: еталон відмовився, ValueError (9); відповідь «на межі» (3)." in text
+    assert "найбільші числа пройдено 100 прикладів. Ще 12 відкинуто: еталон відмовився, ValueError (9); " in text
+    assert "відповідь «на межі», наприклад top_k([0.5], 1) (3)." in text
     assert "корені рівняння пройдено 64 приклади. Ще 36 відкинуто: еталон відмовився, ValueError." in text
     assert "top_k([0], 1) [0] top_k([7, 7], 1) [7]" in text and "roots(0) [0.0]" in text
     for line in ("top_k(lists(integers(0, 9), 1, 6), 1)", "roots(integers(-9, 9))"):
         assert text.count(line) == 2, line  # beside the examples and in the whole description
     assert "рядок 4: date.today()" in text and "helpers.py, рядок 2: time.time()" in text
     assert text.count("не вмістилося в час") == 1 and "двадцяту частину" in text
+    assert text.count("зарахувався б і нуль") == 1 and "помножте їх в останньому рядку" in text
     assert "ALL_EXAMPLES" not in page and "видимі 40 · приховані 20 · випадкові дані 20 · стиль 20" in text
 
 

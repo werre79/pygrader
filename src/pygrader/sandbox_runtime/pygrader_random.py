@@ -21,6 +21,7 @@ import cmath
 import collections
 import contextlib
 import copy
+import dataclasses
 import datetime
 import decimal
 import fractions
@@ -29,6 +30,7 @@ import hashlib
 import importlib
 import io
 import math
+import operator
 import random
 import re
 import runpy
@@ -38,7 +40,7 @@ import sys
 import time
 import traceback
 import types
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from typing import Any
 
@@ -104,7 +106,12 @@ class Source:
 
     def __init__(self, chance: random.Random, edge: bool, size: float) -> None:
         self.chance, self.edge, self.size = chance, edge, size
+        self.ends: dict[float, int] = {}  # whole ones of the ranges of ``floats``: 1 is lower, -1 is upper, 0 is both
         self._made = [0]  # items in all lists and texts
+
+    def takes_all_sizes(self, reach: float, simplest: float) -> bool:
+        """In a wide range every second number has a random order of magnitude: few numbers up to a million are like 49."""
+        return reach > 100 * max(10, abs(simplest)) and self.chance.random() < 0.5
 
     @property
     def items(self) -> int:
@@ -164,7 +171,10 @@ class integers(Data):
             few = {low, low + 1, high - 1, high, -1, 0, 1, 2}
             return source.chance.choice(sorted(n for n in few if low <= n <= high))
         simplest = min(max(0, low), high)
-        reach = max(3, (high - low) * int(source.size * 100) // 100)
+        reach = (high - low) * int(source.size * 100) // 100
+        if source.takes_all_sizes(reach, simplest):
+            reach >>= source.chance.randrange(reach.bit_length())
+        reach = max(3, reach)
         return source.chance.randint(max(low, simplest - reach), min(high, simplest + reach))
 
 
@@ -173,16 +183,24 @@ class floats(Data):
         self.low, self.high = low, high
 
     def draw(self, source: Source) -> float:
-        low, high = map(float, source.limits(self.low, self.high))
+        limits = source.limits(self.low, self.high)
+        low, high = map(float, limits)
         if not (math.isfinite(low) and math.isfinite(high)):
             raise Refusal("межі floats мають бути звичайними числами")
+        for end, limit, way in zip((low, high), limits, (1, -1), strict=True):
+            if type(limit) is int:  # every program computes ``a + b`` or ``0.07 * 100`` in its own way
+                source.ends[end] = way if source.ends.get(end, way) == way else 0
         if source.edge:
             few = {low, high, -1.0, -0.5, 0.0, 0.1, 0.5, 1.0, 2.0}
             return source.chance.choice(sorted(x for x in few if low <= x <= high))
         digits = source.chance.randint(0, 2)
         if 0 < high - low < 1:  # 0.001 needs more of them
             digits += math.ceil(-math.log10(high - low))
-        return min(max(round(source.chance.uniform(low, high), digits) + 0.0, low), high)  # never -0.0
+        simplest, reach = min(max(0.0, low), high), high - low
+        if source.takes_all_sizes(reach, simplest):
+            reach **= source.chance.random()
+        number = source.chance.uniform(max(low, simplest - reach), min(high, simplest + reach))
+        return min(max(round(number, digits) + 0.0, low), high)  # never -0.0
 
 
 class booleans(Data):
@@ -374,6 +392,25 @@ def _given(node: ast.stmt) -> tuple[set[str], set[str]]:
     return given, changed
 
 
+def _constants(node: ast.AST) -> Iterator[Any]:
+    """``5`` and a billion of ``f(5, 10**9)[7] * 1000``: nothing is added to an index or a factor, so their size does not matter."""
+    if isinstance(node, ast.Constant):
+        yield node.value
+    elif isinstance(node, ast.BinOp) and _is_constant(node):
+        with contextlib.suppress(Exception):  # ``1 / 0``
+            yield eval(compile(ast.Expression(node), _FILE, "eval"))
+    else:
+        factors = isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Mult, ast.Div, ast.FloorDiv, ast.Mod, ast.Pow))
+        for part in [node.value] if isinstance(node, ast.Subscript) else ast.iter_child_nodes(node):
+            if not (factors and _is_constant(part)):
+                yield from _constants(part)
+
+
+def _is_constant(node: ast.AST) -> bool:
+    kinds = (ast.Constant, ast.UnaryOp, ast.BinOp, ast.unaryop, ast.operator)
+    return all(isinstance(part, kinds) for part in ast.walk(node))
+
+
 def _is_word(node: ast.AST) -> bool:
     return isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in WORDS
 
@@ -423,6 +460,9 @@ class _Values(ast.NodeTransformer):
             node.value = self.visit(node.value)
         elif _is_word(node):
             node.args = [self._item(arg) for arg in node.args]
+            for part in ast.walk(node) if node.func.id == "floats" else ():  # ``1e6`` is as exact as a million
+                if isinstance(part, ast.Constant) and type(part.value) is float and part.value.is_integer():
+                    part.value = int(part.value)
         elif isinstance(node, (ast.List, ast.Tuple, ast.Set)) and not any(isinstance(e, ast.Starred) for e in node.elts):
             node.elts = [self._item(one) for one in node.elts]
         elif isinstance(node, ast.Dict) and None not in node.keys:
@@ -534,7 +574,8 @@ class Block:
         word = value.func.id if isinstance(value, ast.Call) and isinstance(value.func, ast.Name) else ""
         self.script = word == "keyboard"
         self.last_line = line + last.lineno - 1
-        self.lines = {"typed": self.last_line}  # where each piece of data comes from
+        self.lines = {"_typed": self.last_line}  # where each piece of data comes from
+        self.ends: Mapping[float, int] = {}  # of ``floats`` in the latest example: see ``Source``
         self.raises: str | None = None
         self.errors: set[str] = set()
         actions = _actions(last)
@@ -563,15 +604,14 @@ class Block:
         self.unit = max(_unit(action, answers) for action in actions)
         if self.script:
             actions = []
-            self._prepared.append(("typed", self.compiled(_Values().visit(value), "eval")))
+            self._prepared.append(("_typed", self.compiled(_Values().visit(value), "eval")))
         self.actions = [_Line(self, action) for action in actions]
         self.questions: list[ast.expr] = []  # of a condition to the program
         if self.condition:
             self.actions[0].code = self.compiled(_Noted(self).visit(copy.deepcopy(self.actions[0].tree)), "eval")
         self._drop_what_nobody_needs()
         lines = [*self.repeated, *self.asked, *self.actions]
-        numbers = (n.value for one in lines for n in ast.walk(one.tree) if isinstance(n, ast.Constant))
-        self.biggest = _biggest(filter(_is_number, numbers))
+        self.biggest = _biggest(filter(_is_number, (number for one in lines for number in _constants(one.tree))))
         names = dict.fromkeys(name for one in lines for name in sorted(one.data))
         self._kept = [name for name in names if name in self._drawn]
         givers = collections.Counter(name for one in self.repeated for name in one.given)
@@ -636,7 +676,7 @@ class Block:
     def new(self, source: Source) -> Case:
         """One example. ``NoData`` if there is none for these random numbers."""
         space = self.space() | WORDS | {"keyboard": keyboard, "_later": _Later, "_from": source}
-        data = {}
+        data, self.ends = {}, source.ends
         for name, code in (*self._prepared, *(hole for line in self.asked for hole in line.holes)):
             value = self._made(code, space)
             if name:
@@ -664,7 +704,7 @@ class Block:
     def show(self, case: Case) -> str:
         """The example as code that a student can run; for a program with a keyboard, what is typed in."""
         if self.script:
-            return "\n".join(case["steps"][0][1]["typed"])
+            return "\n".join(case["steps"][0][1]["_typed"])
         data = case["data"]
         done = [(line, data) for line in (*self.repeated, *self.asked)]
         done += [(self.actions[number], data | holes) for number, holes in case["steps"]]
@@ -1014,7 +1054,7 @@ def ask(block: Block, case: Case, program: Any, like: Answers | None = None) -> 
     out = io.StringIO()
     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
         if block.script:
-            return [_typed(case["steps"][0][1]["typed"], program.__name__, out)]
+            return [_typed(case["steps"][0][1]["_typed"], program.__name__, out)]
         space = block.space()
         for name in block.uses:  # only these: each of them is a question to the program
             try:
@@ -1301,15 +1341,16 @@ def _is_nan(value: Any) -> bool:
 class Rule:
     """How two answers are compared.
 
-    Floats are the same when they differ by ``near`` of their size. ``step`` is one unit of the last digit
-    where the line has ``round(f(x), 2)``. ``bools``: the reference says only yes or no, so ``None`` is a no.
+    Floats are the same when they differ by ``near`` of their size, or of a thousandth of ``scale``: rounding makes
+    such differences between right programs, see ``Record._find_scales``. ``step`` is one unit of the last digit where
+    the line has ``round(f(x), 2)``. ``bools``: the reference says only yes or no, so ``None`` is a no.
     """
 
     def __init__(self, near: float = 1e-6, step: float = 0.0, bools: bool = False) -> None:
         self.near, self.step, self.bools = near, step, bools
 
     def agree(self, right: Any, value: Any, scale: float) -> bool:
-        """``right`` is from the reference. ``scale``: how big the numbers of the data are."""
+        """``right`` is from the reference."""
         kind, other = _mark(right), _mark(value)
         if kind == "printed":
             return kind == other and self._printed(right[1], value[1], scale)
@@ -1357,7 +1398,7 @@ class Rule:
             return x == y
         if self.step:  # the teacher has said how exact the answer is
             return distance <= max(self.step, 1e-12 * size)
-        return distance <= self.near * max(size, 1e-3 * scale, 1e-3)
+        return distance <= self.near * max(size, 1e-3 * scale)
 
     def _any_order(self, a: list[Any], b: list[Any], scale: float) -> bool:
         if len(a) != len(b):
@@ -1478,14 +1519,19 @@ def _biggest(numbers: Iterable[Any]) -> float:
     return big
 
 
-def scale_of(block: Block, case: Case) -> float:
-    """The biggest number of the data: a sum of such numbers cannot be more exact than they are."""
-    big = block.biggest
+def scales_of(block: Block, case: Case) -> tuple[float, float]:
+    """The biggest number of the data, but not less than 1, and the biggest of those that ``_nudged`` does not move.
+
+    A sum of such numbers cannot be more exact than they are.
+    """
+    big, still = max(1.0, block.biggest), block.biggest
     for name, value in _all_data(case):
         with contextlib.suppress(_Unclear):
-            numbers = _NUMBER.findall("\n".join(value)) if name == "typed" else _numbers_in(_Reader().read(value))
-            big = max(big, _biggest(numbers))
-    return big
+            moves: Callable[[Any], Any] = _TYPED_FLOAT.fullmatch if name == "_typed" else _is_fraction
+            numbers = [*(_NUMBER.findall("\n".join(value)) if name == "_typed" else _numbers_in(_Reader().read(value)))]
+            still = max(still, _biggest(number for number in numbers if not moves(number)))
+            big = max(big, still, _biggest(filter(moves, numbers)))
+    return big, still
 
 
 def _all_data(case: Case) -> Iterator[tuple[str, Any]]:
@@ -1494,46 +1540,91 @@ def _all_data(case: Case) -> Iterator[tuple[str, Any]]:
         yield from holes.items()
 
 
+def _is_fraction(number: Any) -> bool:
+    return isinstance(number, (float, fractions.Fraction, decimal.Decimal))
+
+
+def _measured(answers: Answers) -> list[float]:
+    """The numbers of an answer that are compared approximately: its fractions, or the whole ones if there are no others."""
+    whole: list[float] = []
+    broken: list[float] = []
+    for _, value in answers:
+        if _mark(value) == "printed":
+            for word in _NUMBER.findall(value[1]):
+                (whole if word.removeprefix("-").isdecimal() else broken).append(float(word))
+        for one in _numbers_in(value):
+            with contextlib.suppress(OverflowError):  # 10 ** 400
+                if isinstance(one, complex):
+                    broken += [one.real, one.imag]
+                else:
+                    (whole if isinstance(one, int) else broken).append(float(one))
+    return [*filter(math.isfinite, broken or whole)]
+
+
 # --- the record of the reference --------------------------------------------------------
 
 
-def _shifted(value: Any, way: Callable[[], int]) -> Any:
-    """The same data with every float changed by about 1e-12 of it. ``way`` gives 1 or -1."""
+def _shifted(value: Any, step: Callable[[Any], int]) -> Any:
+    """The same data with every float changed by about 1e-12 of it. ``step`` says for each one: how many thousandths of ``TINY``."""
     kind = type(value)
     if isinstance(value, float):
-        return value * (1 + way() * TINY)
+        return value * (1 + step(value) * TINY / 1000)
     if kind is fractions.Fraction or kind is decimal.Decimal:
-        return value * (1 + way() * kind(1) / 2**40)
+        return value * (1 + step(value) * kind(1) / 2**40 / 1000)
     if kind in (list, tuple, set, frozenset):
-        return kind(_shifted(one, way) for one in value)
+        return kind(_shifted(one, step) for one in value)
     if kind is dict:
-        return {key: _shifted(one, way) for key, one in value.items()}
+        return {key: _shifted(one, step) for key, one in value.items()}
     if hasattr(kind, "columns"):  # a table
-        return value.apply(lambda column: _shifted(column, way))
+        return value.apply(lambda column: _shifted(column, step))
     if hasattr(kind, "__array__") and value.dtype.kind == "f":
-        signs = importlib.import_module("numpy").array([way() for _ in range(value.size)])
-        return value * (1 + signs.reshape(value.shape) * TINY)
+        numpy = importlib.import_module("numpy")
+        steps = numpy.array([*map(step, numpy.asarray(value).ravel().tolist())])
+        return value * (1 + steps.reshape(value.shape) * TINY / 1000)
     return value
 
 
 _TYPED_FLOAT = re.compile(r"(?<![\w.])-?\d+\.\d+(?![\w.])")
 
 
-def _nudged(case: Case, seed: float, way: int) -> Case:
-    """The same example, but each float is a trifle bigger or smaller. ``way`` -1 changes them the other way."""
-    chance = random.Random(seed)
+def _nudged(case: Case, way: int, seed: float, ends: Mapping[float, int] | None = None) -> Case:
+    """The same example, but each float is a trifle bigger, or smaller when ``way`` is -1.
 
-    def sign() -> int:
-        return way * chance.choice((-1, 1))
+    Each goes its own part of the way, or the sum of two would still be equal to the third. With ``ends`` two equal
+    numbers go together: one of them may be looked for among the others. Three do not, their mean depends on rounding.
+    The numbers of ``ends`` go only up (1) or down (-1), or stay (0).
+    """
+    chance = random.Random(seed)
+    last: dict[Any, int] = {}
+    pairs: set[Any] = set()
+
+    def step(number: Any) -> int:
+        size = chance.randint(1000, 1999)
+        if ends is not None and number in last:
+            size = -last[number] if number in pairs else last[number]
+            pairs.add(number)
+        last[number] = size
+        return ends[number] * abs(size) * (1 if number > 0 else -1) if ends and number in ends else way * size
 
     def moved(data: dict[str, Any]) -> dict[str, Any]:
         return {
-            name: [_TYPED_FLOAT.sub(lambda found: repr(_shifted(float(found[0]), sign)), line) for line in value]
-            if name == "typed" else _shifted(value, sign)
+            name: [_TYPED_FLOAT.sub(lambda found: repr(_shifted(float(found[0]), step)), line) for line in value]
+            if name == "_typed" else _shifted(value, step)
             for name, value in data.items()
         }
 
     return {"data": moved(case["data"]), "steps": [(number, moved(holes)) for number, holes in case["steps"]]}
+
+
+@dataclasses.dataclass(slots=True)
+class Example:
+    """A question with the answers of the reference."""
+
+    case: Case
+    answers: Answers
+    scale: float = 1.0  # how exact the answers are, for ``Rule``
+    still: float = 0.0  # the biggest number that no trifle has changed: a whole one
+    change: float = 0.0  # how far the numbers of the answers go when the data change by a trifle
 
 
 class Record:
@@ -1549,11 +1640,12 @@ class Record:
     ) -> None:
         self.block, self.program, self._seed, self._count = block, program, seed, count
         self._room, self._own_s = room, own_s
-        self.cases: list[Case] = []
-        self.answers: list[Answers] = []
+        self.examples: list[Example] = []
         self.bools = False
         self.dropped: collections.Counter[str] = collections.Counter()
         self.refusal = ""  # what the reference has said, or its object, where that is the most frequent reason
+        self.edge: Case | None = None  # the simplest of the examples that were dropped as an edge
+        self.tiny = False  # some number of the answers is so small that zero would be accepted too
         self.stopped: str | None = None
         self.current: Case = {"data": {}, "steps": []}
         self.moved = 0
@@ -1569,35 +1661,35 @@ class Record:
         block, fruitless = self.block, 0
         started, waited = time.perf_counter(), self._spent_ms()
         for case in examples(block, self._seed):
-            kept, dropped = len(self.cases), self.dropped.total()
+            kept, dropped = len(self.examples), self.dropped.total()
             self._add(case)
-            fruitless += len(self.cases) == kept and self.dropped.total() == dropped
-            if self.stopped or len(self.cases) + self.dropped.total() >= self._count or fruitless > 3 * self._count:
+            fruitless += len(self.examples) == kept and self.dropped.total() == dropped
+            if self.stopped or len(self.examples) + self.dropped.total() >= self._count or fruitless > 3 * self._count:
                 break
             if time.perf_counter() - started - (self._spent_ms() - waited) / 1000 > self._own_s:
                 self.stopped = "slow"
                 break
         else:
             self.stopped = "few"
-        if not self.cases:
+        if not self.examples:
             self.dropped += self._emptied
         self._even_out()
         self._drop_huge()
+        self._find_scales()
         self.refusal = next((self._said[why] for why, _ in self.dropped.most_common() if why in self._said), "")
-        order = sorted(range(len(self.cases)), key=self._place)
-        self.cases, self.answers = [self.cases[n] for n in order], [self.answers[n] for n in order]
-        given = [value for answers in self.answers for _, value in answers if value is not None or not block.scenario]
+        self.examples.sort(key=lambda one: self._place(one.case))
+        given = [value for one in self.examples for _, value in one.answers if value is not None or not block.scenario]
         self.bools = bool(given) and all(type(value) is bool for value in given)
         return self
 
-    def _place(self, number: int) -> tuple[int, str]:
+    def _place(self, case: Case) -> tuple[int, str]:
         """Short examples go in the order of a dictionary: ``f(0)``, ``f(1)``, ``f(2)``."""
-        size = case_size(self.cases[number])
-        return size, self.block.show(self.cases[number]) if size < 100 else ""
+        size = case_size(case)
+        return size, self.block.show(case) if size < 100 else ""
 
     def _add(self, case: Case) -> None:
         block, self.current = self.block, case
-        _packed(block, case, [])  # says which line gives what cannot be written down, or even copied
+        _packed(block, case, [], 1.0)  # says which line gives what cannot be written down, or even copied
         answers, took = self._timed(case)
         if block.scenario and len(answers) == len(case["steps"]):
             good = [step for step, (kind, _) in zip(case["steps"], answers, strict=True) if kind != "refused"]
@@ -1611,20 +1703,24 @@ class Record:
             if key in self._seen:
                 return
             self._seen.add(key)
-        why = self._why(answers) or ("slow" if took > self._budget / 3 else "") or self._shaky(case, answers)
+        why = self._why(answers) or ("slow" if took > self._budget / 3 else "")
+        (scale, still), change = scales_of(block, case), 0.0
+        if not why:
+            why, change = self._shaky(case, answers, scale)
+            self._spent += took
+            if self._spent >= self._budget:
+                self.stopped = "slow"
         if why:
             self.dropped[why] += 1
             if self.dropped["slow"] == 5:
                 self.stopped = "slow"
+            if why == "edge":
+                self.edge = min(case, self.edge or case, key=self._place)
             return
-        self.cases.append(case)
-        self.answers.append(answers)
-        self._size += len(_packed(block, case, answers))
-        self._spent += took
+        self.examples.append(Example(case, answers, scale, still, change))
+        self._size += len(_packed(block, case, answers, scale))
         if self._size > self._room:
             self.stopped = "big"
-        elif self._spent >= self._budget:
-            self.stopped = "slow"
 
     def _timed(self, case: Case) -> tuple[Answers, float]:
         """Only measured: a program that is stopped in the middle of its work cannot be asked again."""
@@ -1656,15 +1752,29 @@ class Record:
             return "infinite"
         return ""
 
-    def _shaky(self, case: Case, answers: Answers) -> str:
-        block, scale, seed = self.block, scale_of(self.block, case), self._chance.random()
-        for way in (1, -1):  # every number goes up once and down once
-            with self._moving(way):
-                again = ask(block, _nudged(case, seed, way), self.program, answers)
-            if not agree(again, answers, self._rule, scale, scenario=block.scenario):
-                again = ask(block, case, self.program, answers)
-                return "edge" if agree(again, answers, self._rule, scale, scenario=block.scenario) else "unstable"
-        return ""
+    def _shaky(self, case: Case, answers: Answers, scale: float) -> tuple[str, float]:
+        """Whether a trifle in the data changes the answer, and if not, how far the numbers in it go."""
+        block, chance, numbers, change = self.block, self._chance, sorted(_measured(answers)), 0.0
+
+        def ask_moved(ends: Mapping[float, int] | None = None) -> Iterator[Answers]:
+            seed = chance.random()
+            for way in (1, -1):
+                with self._moving(way):
+                    yield ask(block, _nudged(case, way, seed, ends), self.program, answers)
+
+        def good(again: Answers) -> bool:
+            return agree(again, answers, self._rule, scale, scenario=block.scenario)
+
+        moved = [*ask_moved()]
+        if not all(map(good, moved)):  # equal numbers may have to stay equal, and the data never leave their ranges
+            ends = block.ends if any(_is_beyond(again, answers) for again in moved) else {}
+            moved = [*ask_moved(ends), *ask_moved(dict.fromkeys(ends, 0))]
+        if not all(map(good, moved)):
+            return "edge" if good(ask(block, case, self.program, answers)) else "unstable", 0.0
+        for again in moved:
+            if len(others := sorted(_measured(again))) == len(numbers):
+                change = max([change, *(abs(a - b) for a, b in zip(numbers, others, strict=True))])
+        return "", change
 
     @contextlib.contextmanager
     def _moving(self, way: int) -> Iterator[None]:
@@ -1688,7 +1798,7 @@ class Record:
             if type(value) is int:  # 25 is between 20 and 30
                 tens = bool(digits) and type(digits[0]) is int and digits[0] < 0
                 return int(real(fractions.Fraction(4 * value + way, 4), *digits)) if tens else real(value, *digits, **named)
-            return real(_shifted(value, lambda: way), *digits, **named)
+            return real(_shifted(value, lambda _: 1000 * way), *digits, **named)
 
         return moved
 
@@ -1700,18 +1810,18 @@ class Record:
         changing: dict[int, set[str]] = collections.defaultdict(set)
         printing: set[int] = set()
         silent = True
-        for case, answers in zip(self.cases, self.answers, strict=True):
-            for (number, _), (_, value) in zip(case["steps"], answers, strict=True):
+        for one in self.examples:
+            for (number, _), (_, value) in zip(one.case["steps"], one.answers, strict=True):
                 if _mark(value) == "changed":
                     changing[number] |= {name for name, _ in value[1]}
                 elif _mark(value) == "printed" and value[1].strip():
                     printing.add(number)
                 silent = silent and (value is None or (_mark(value) == "printed" and not value[1].strip()))
-        if silent and self.cases:
-            self.dropped["silent"] += len(self.cases)
-            self.cases, self.answers = [], []
+        if silent and self.examples:
+            self.dropped["silent"] += len(self.examples)
+            self.examples = []
 
-        empty = sorted({n for answers in self.answers for _, value in answers if _mark(value) == "held" for n in value[3]})
+        empty = sorted({n for one in self.examples for _, value in one.answers if _mark(value) == "held" for n in value[3]})
 
         def looked_at(number: int, answer: tuple[str, Any]) -> tuple[str, Any]:
             kind, value = answer
@@ -1722,10 +1832,10 @@ class Record:
                 return "ok", ("changed", [[name, None] for name in names], "")
             return ("ok", ("printed", "", "")) if value is None and number in printing else (kind, value)
 
-        for index, (case, answers) in enumerate(zip(self.cases, self.answers, strict=True)):
-            like = [looked_at(number, answer) for (number, _), answer in zip(case["steps"], answers, strict=True)]
-            if like != answers:
-                self.answers[index] = like if self.block.condition else ask(self.block, case, self.program, like)
+        for one in self.examples:
+            like = [looked_at(number, answer) for (number, _), answer in zip(one.case["steps"], one.answers, strict=True)]
+            if like != one.answers:
+                one.answers = like if self.block.condition else ask(self.block, one.case, self.program, like)
 
     def _drop_huge(self) -> None:
         """A system without a solution gives 3e16 or an exception: that depends on how the program rounds.
@@ -1733,14 +1843,53 @@ class Record:
         ``energy(mass)`` is always that big, so an answer is also compared with the usual one here.
         """
         sizes = [
-            max((abs(x) for _, value in answers for x in _numbers_in(value) if isinstance(x, float) and math.isfinite(x)), default=0.0)
-            for answers in self.answers
+            max((abs(x) for _, value in one.answers for x in _numbers_in(value) if isinstance(x, float) and math.isfinite(x)), default=0.0)
+            for one in self.examples
         ]
         usual = statistics.median(sizes) if sizes else 0.0
-        good = [n for n, size in enumerate(sizes) if size <= HUGE * max(1.0, usual, scale_of(self.block, self.cases[n]))]
+        good = [one for one, size in zip(self.examples, sizes, strict=True) if size <= HUGE * max(usual, one.scale)]
         if len(good) < len(sizes):
             self.dropped["huge"] = len(sizes) - len(good)
-            self.cases, self.answers = [self.cases[n] for n in good], [self.answers[n] for n in good]
+            self.examples = good
+
+    def _find_scales(self) -> None:
+        """For each example, a number whose billionth part does not matter in the answer.
+
+        A sum cannot be more exact than the biggest number in it. But an answer may be much smaller than the data,
+        such as the days in 1.7e9 seconds, and then a billionth of the data hides any mistake. How exact such answers
+        are is seen from what a trifle in the data changes in them.
+
+        Whole numbers are never changed. There the usual size of the answers has to tell, but the squares of numbers
+        up to ten million may leave more, and in answers from them less than a tenth is rare. Of ``sum(x - mean)``
+        rounding leaves nothing but its own mistakes, other ones in every right program. They are as small as the
+        charge of an electron, so in both cases nobody is asked for more than before.
+        """
+        numbers = [[*map(abs, _measured(one.answers))] for one in self.examples]
+        sizes = [max(some, default=0.0) for some in numbers]
+        exact = all(number.is_integer() for some in numbers for number in some)
+        size = max(sizes, default=0.0) if exact else _nearly_biggest(sizes)
+        change = _nearly_biggest([one.change for one in self.examples])
+        whole = max((one.still for one in self.examples), default=0.0)
+        unsure = not exact and (whole > 0 or change < size * TINY / 100)
+        if change < size / 100 and not (unsure and size < max(1e-6, 1e-13 * whole)):
+            least, usual = min(1.0, 1000 * size), 10_000 * size
+            for one in self.examples:
+                still = one.still if size > 0.1 and one.still < 1e7 else min(one.still, usual)
+                one.scale = max(least, min(one.scale, max(still, change / TINY, one.change / TINY)))
+        near = [self._rule.step or self._rule.near * 1e-3 * one.scale for one in self.examples]
+        same_place = zip(*numbers, strict=True) if len({*map(len, numbers)}) == 1 else [sizes]  # ``E`` of each ``wave, E``
+        self.tiny = not exact and any(any(some) and all(map(operator.le, some, near)) for some in same_place)
+
+
+def _nearly_biggest(numbers: list[float]) -> float:
+    """One of ten may be bigger: it does not say much about the others."""
+    return sorted(numbers)[len(numbers) * 9 // 10] if numbers else 0.0
+
+
+def _is_beyond(again: Answers, answers: Answers) -> bool:
+    """Whether the reference refuses now, or gives an answer of another kind: ``None`` instead of a number."""
+    kinds, others = ([type(value) if kind == "ok" else kind for kind, value in some] for some in (again, answers))
+    return kinds != others
 
 
 def _plain_data(case: Case) -> Iterator[Any]:
@@ -1782,9 +1931,9 @@ class _Writer(wire.Codec):
 _KNOWN = frozenset({"builtins", *MODULES, *LIBRARIES.values()})
 
 
-def _packed(block: Block, case: Case, answers: Answers) -> bytes:
+def _packed(block: Block, case: Case, answers: Answers, scale: float) -> bytes:
     try:
-        return b"".join(_Writer().message([case, answers]))
+        return b"".join(_Writer().message([case, answers, scale]))
     except wire.NotPlainError:
         for name, value in _all_data(case):
             try:
@@ -1798,22 +1947,20 @@ def _packed(block: Block, case: Case, answers: Answers) -> bytes:
 
 def store(record: Record) -> str:
     """The examples and the answers as a text: the format of messages, one for each example, nothing that is run."""
-    parts = [_packed(record.block, *pair) for pair in zip(record.cases, record.answers, strict=True)]
+    parts = [_packed(record.block, one.case, one.answers, one.scale) for one in record.examples]
     return base64.b64encode(bytes([record.bools]) + b"".join(parts)).decode("ascii")
 
 
-def restore(text: str) -> tuple[list[Case], list[Answers], bool]:
+def restore(text: str) -> tuple[list[Example], bool]:
     data = memoryview(base64.b64decode(text, validate=True))
-    cases, answers, start = [], [], 1
+    found, start = [], 1
     while start < len(data):
         size, raw = wire._HEADER.unpack_from(data, start)
         start += wire._HEADER.size
         message = wire.parse(bytes(data[start : start + size]), bytes(data[start + size : start + size + raw]))
-        case, given = _Writer().unpack(message)
-        cases.append(case)
-        answers.append(given)
+        found.append(Example(*_Writer().unpack(message)))
         start += size + raw
-    return cases, answers, data[0] == 1
+    return found, data[0] == 1
 
 
 # --- the two runs -----------------------------------------------------------------------
@@ -1862,12 +2009,14 @@ def _make(check: dict[str, Any], name: str, peer: Any, result: dict[str, Any]) -
         result["stopped"] = "big"
         pytest.fail("the examples are too big", pytrace=False)
     result.update(
-        examples=len(record.cases),
+        examples=len(record.examples),
         typed=block.script,
         dropped=dict(record.dropped),
         refusal=_short(_visible(record.refusal), MAX_SAID),
+        tiny=record.tiny,
+        edge=_short(_example(block, record.edge).replace("\n", "; "), 200) if record.edge else "",
         stopped=record.stopped,
-        shown=[[_example(block, record.cases[n]), said(block, record.answers[n])] for n in _ten(len(record.cases))],
+        shown=[[_example(block, one.case), said(block, one.answers)] for one in map(record.examples.__getitem__, _ten(len(record.examples)))],
         data=store(record),
     )
 
@@ -1876,18 +2025,19 @@ def _compare(check: dict[str, Any], name: str, result: dict[str, Any]) -> None:
     """A submission gets the same examples, from the simplest one."""
     __tracebackhide__ = True
     block = Block(check["text"], check["uses"], check["line"])
-    cases, answers, bools = restore(check["data"])
+    recorded, bools = restore(check["data"])
     rule = Rule(step=block.unit, bools=bools)
-    result.update(examples=len(cases), wrong=0)
+    result.update(examples=len(recorded), wrong=0)
     program = _loaded(name, check["uses"])
-    for case, expected in zip(cases, answers, strict=True):
+    for one in recorded:
+        case, expected = one.case, one.answers
         try:
             got = ask(block, case, program, expected)
         except StudentGoneError:
             result["broke_on"] = _example(block, case)
             result.setdefault("expected", said(block, expected))
             raise
-        step = differs_at(got, expected, rule, scale_of(block, case), scenario=block.scenario)
+        step = differs_at(got, expected, rule, one.scale, scenario=block.scenario)
         if step is None:
             continue
         result["wrong"] += 1
@@ -1899,7 +2049,7 @@ def _compare(check: dict[str, Any], name: str, result: dict[str, Any]) -> None:
                 expected="без винятку" if nothing else said(block, expected[: step + 1]),
             )
     if result["wrong"]:
-        pytest.fail(f"{result['wrong']} of {len(cases)} examples", pytrace=False)
+        pytest.fail(f"{result['wrong']} of {len(recorded)} examples", pytrace=False)
 
 
 def _example(block: Block, case: Case) -> str:

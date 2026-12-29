@@ -147,14 +147,19 @@ DROPPED = {
 }
 
 
-def why_dropped(dropped: Mapping[str, int]) -> str:
-    """For the teacher, the most frequent reason first: ``еталон відмовився, ValueError (9); відповідь «на межі» (3)``."""
-    reasons = []
+def why_dropped(check: Mapping[str, Any]) -> str:
+    """For the teacher, the most frequent reason first: ``еталон відмовився, ValueError (9); еталон думав надто довго (3)``."""
+    dropped, reasons = check["dropped"], []
     for reason, count in sorted(dropped.items(), key=lambda item: -item[1]):
         kind, _, error = reason.partition(":")
-        words = DROPPED[kind][0] if kind in DROPPED else kind
+        words = _what_is_wrong(kind, check) if kind in DROPPED else kind
         reasons.append(words + (f", {error}" if error else "") + (f" ({count})" if len(dropped) > 1 else ""))
     return "; ".join(reasons)
+
+
+def _what_is_wrong(kind: str, check: Mapping[str, Any]) -> str:
+    """The teacher may have named 60.0 to see what a program says about it, so an example on the edge is told."""
+    return DROPPED[kind][0] + (f", наприклад {check['edge']}" if kind == "edge" and check["edge"] else "")
 
 
 def make_record(
@@ -252,7 +257,7 @@ def _no_examples(result: Mapping[str, Any]) -> str:
     if not result["dropped"]:
         return "жодного прикладу: опис не дає даних. Перевірте межі: в integers(5, 1) немає жодного числа"
     reason = max(result["dropped"], key=result["dropped"].get).partition(":")[0]
-    what, advice = DROPPED[reason]
+    what, advice = _what_is_wrong(reason, result), DROPPED[reason][1]
     text = f"{what}: {result['refusal']}" if reason in ("refused", "object") else what
     return f"жодного прикладу: {text}. {advice}"
 

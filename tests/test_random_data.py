@@ -84,6 +84,11 @@ f(1)  # коментар у кінці рядка - не назва
     ("x = 1\nassert f(x) == 2", ["рядок 2", "assert"]),
     ("f(eval('1'))", ["рядок 1", "eval"]),
     ("texts = 3\nf(texts)", ["рядок 1", "texts"]),              # a word of the description as a variable
+    ("f((integers := 5), booleans())", ["рядок 1", "integers", "інакше"]),
+    ("f(lambda texts: 1, booleans())", ["рядок 1", "texts", "інакше"]),
+    ("np = integers(0, 9)\nf(np)", ["рядок 1", "np", "інакше"]),
+    ("x = 1\n_from = integers(0, 9)\nf(_from, x)", ["рядок 2", "_from", "інакше"]),    # PyGrader has such names itself
+    ("f([_x for _x in lists(integers(0, 9), 1, 3)])", ["рядок 1", "_x", "інакше"]),
     ("f(lists(integers(0, 9)))", ["рядок 1", "lists(що, від, до)"]),    # without the length
     ("f(\n  lists(integers, 0, 9))", ["рядок 2", "integers(від, до)"]),
     ("f(lists(integers(0, 9), 1, max_size=3))", ["рядок 1", "lists(що, від, до)"]),
@@ -134,6 +139,7 @@ def test_every_mistake_has_a_message() -> None:
     "f(*lists(integers(0, 9), 1, 5), key=booleans())",
     "f(integers(*[0, 9]), (y := 3), y)",
     "a, (b, *c) = 1, (2, 3)\nf(a, b, c)",
+    "_, x = one_of((1, 2), (3, 4))\nf([0 for _ in range(x)], lambda _: x)",
     "xs = lists(integers(0, 9), 1, 5, unique=True)\nxs.sort()\nxs[0] = 5\nxs += [1]\nf(xs)",
     "xs = [1]\nf(xs)\nxs",                      # what the program has done to its argument
     "s = Stack()\ns.limit = 3\ns.push(1) | len(s)",
