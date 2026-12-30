@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import datetime
 import itertools
+import sys
 import types
 from collections.abc import Callable
 from typing import Any
@@ -23,6 +24,7 @@ from pygrader_random import (
     LineError,
     Record,
     Rule,
+    _compare,
     agree,
     ask,
     case_size,
@@ -166,6 +168,37 @@ def test_answers_with_tables() -> None:
     assert _equal(pd.Timedelta(days=1), datetime.timedelta(days=1)) and _equal(pd.Series([1, pd.NA], dtype="Int64"), [1, None])
     block, [answer, labels] = _answers("f(x)", table, pd.Series([1, 2], index=["a", "b"]))
     assert said(block, answer) == "pd.DataFrame({'city': ['Львів', nan], 'price': [1.5, nan]})" and said(block, labels) == "{'a': 1, 'b': 2}"
+
+
+def test_labels_that_are_whole_numbers() -> None:
+    """``value_counts()`` gives its index a name: it holds marks or years, and not the numbers of rows."""
+    marks = pd.Series([3, 5, 3, 4], name="mark")
+    counts, plain = marks.value_counts(), pd.Series([3, 5, 3, 4]).value_counts()
+    for same in (marks.groupby(marks).size(), counts.sort_index(), {4: 1, 5: 1, 3: 2}, pd.Series({5: 1, 4: 1, 3: 2}), plain):
+        assert _equal(counts, same) and _equal(same, counts)
+    for other in ([2, 1, 1], counts.reset_index(drop=True), pd.Series([2, 1, 1], index=[4, 6, 5]), counts.rename(index={3: 2}), {2: 2, 4: 1, 5: 1}):
+        assert not _equal(counts, other)
+    assert not _equal(plain, plain.sort_values()) and not _equal(plain, plain[::-1]) and _equal(plain, [2, 1, 1]) and _equal([2, 1, 1], plain)
+    assert not _equal(plain, pd.Series([2, 1, 1], index=["a", "b", "c"]))
+    empty = marks[:0]
+    assert _equal(empty.value_counts(), {}) and _equal({}, empty.value_counts()) and _equal(empty.value_counts(), []) and _equal(empty, {})
+    assert _equal(pd.Series([1, 2]), pd.Series([1, 2], index=pd.Index([1, None], dtype="Int64")))
+
+    years = pd.DataFrame({"year": [2026, 2025, 2026], "sum": [1, 2, 3]}).groupby("year").sum()
+    by_hand = pd.DataFrame({"sum": [4, 2]}, index=[2026, 2025])
+    assert _equal(years, by_hand) and _equal(by_hand, years) and _equal(by_hand, by_hand.rename_axis("year")) and not _equal(by_hand, by_hand[::-1])
+    assert not _equal(years, years.reset_index(drop=True)) and not _equal(years, years.set_index(years.index + 1)) and not _equal(years, years.reset_index())
+    assert not _equal(by_hand, by_hand.set_index(pd.Index(["a", "b"])))
+
+
+@pytest.mark.parametrize(("answer", "seen"), [(pd.Series([1], index=[4]), "{4: 1}"), (pd.Series([2]), "{0: 2}"), ([1], "[1]")])
+def test_labels_are_shown_when_they_matter(monkeypatch: pytest.MonkeyPatch, answer: Any, seen: str) -> None:
+    record = _record("f(pd.DataFrame({'mark': [integers(3, 3)]}))", lambda t: t["mark"].value_counts())
+    monkeypatch.setitem(sys.modules, "program", types.SimpleNamespace(f=lambda _: answer))  # type: ignore[arg-type]
+    result: dict[str, Any] = {}
+    with pytest.raises(pytest.fail.Exception):
+        _compare({"text": record.block.text, "uses": ["f"], "line": 1, "live": [], "data": store(record)}, "program", result)
+    assert (result["got"], result["expected"]) == (seen, "{3: 1}")
 
 
 def test_rows_with_labels_stand_in_any_order() -> None:

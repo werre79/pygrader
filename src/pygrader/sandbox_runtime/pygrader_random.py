@@ -985,8 +985,9 @@ class _Unclear(Exception):
 class _Reader:
     """Makes plain data of an answer: numbers, texts and lists, and a tuple with the kind for all the rest.
 
-    ``("tuple", [1, 2])``, ``("set", [1, 2])``, ``("map", [[key, value], ...])``, ``("table", columns, index)``,
-    ``("other", "datetime.date(2026, 1, 5)")``. It takes ``longest`` items of an iterator, and ``room`` in all.
+    ``("tuple", [1, 2])``, ``("set", [1, 2])``, ``("map", [[key, value], ...])``, ``("other", "datetime.date(2026, 1, 5)")``,
+    ``("table", columns, labels, False)``. Labels that may be only the numbers of rows: ``("table", columns, [0, 1], True)``,
+    ``("rows", [1.5, 2.5], [0, 1])``. It takes ``longest`` items of an iterator, and ``room`` in all.
     """
 
     def __init__(self, longest: int = MAX_ITEMS, room: int = MAX_ALL_ITEMS) -> None:
@@ -1067,13 +1068,16 @@ class _Reader:
             if isinstance(value, pandas.Timedelta):
                 return self.read(value.to_pytimedelta(), depth)
             if isinstance(value, (pandas.DataFrame, pandas.Series)):
-                # The numbers of rows are not compared: two correct programs often have different ones.
-                counted = value.index.nlevels == 1 and pandas.api.types.is_integer_dtype(value.index.dtype)
-                index = None if counted or not len(value.index) else self._items(value.index, depth)
+                index = value.index
+                counted = index.nlevels == 1 and index.name is None and pandas.api.types.is_integer_dtype(index.dtype)
+                if counted:
+                    labels = [one if type(one) is int else EMPTY for one in index[: max(self.room, 0)].tolist()]
+                else:  # ``groupby`` and ``value_counts`` name the index: it holds marks or years
+                    labels = self._items(index, depth)
                 if isinstance(value, pandas.DataFrame):
-                    return "table", [[self.read(name, depth + 1), self._cells(one, depth)] for name, one in value.items()], index
+                    return "table", [[self.read(name, depth + 1), self._cells(one, depth)] for name, one in value.items()], labels, counted
                 cells = self._cells(value, depth)
-                return cells if index is None else ("map", [list(pair) for pair in zip(index, cells, strict=False)])
+                return _labelled(cells, labels) if labels and not counted else ("rows", cells, labels)
         if numpy is not None and isinstance(value, (numpy.ndarray, numpy.generic)):
             if value.dtype.kind in "mM":
                 value = value.astype(f"{value.dtype.kind}8[us]")
@@ -1094,6 +1098,10 @@ class _Reader:
         """``None`` and ``nan`` are the same empty cell of a table."""
         cells = self._items(column.array, depth)
         return [EMPTY if one is None or _is_nan(one) else one for one in cells]
+
+
+def _labelled(cells: list[Any], labels: list[Any]) -> tuple[str, list[Any]]:
+    return "map", [list(pair) for pair in zip(labels, cells, strict=False)]
 
 
 def _called(value: Any) -> str:
@@ -1479,9 +1487,11 @@ def _noted(block: Block, notes: dict[int, Any], space: dict[str, Any]) -> str:
 # --- how an answer looks ----------------------------------------------------------------
 
 
-def said(block: Block, answers: Answers) -> str:
-    """The last of these answers for a person."""
+def said(block: Block, answers: Answers, *, labels: bool = False) -> str:
+    """The last of these answers for a person. The numbers of rows are shown when ``labels`` matter."""
     kind, value = answers[-1]
+    if labels and _mark(value) == "rows":
+        value = _labelled(*value[1:])
     mark = _mark(value)
     if kind not in ("ok", "endless"):
         text = _visible(value)
@@ -1522,9 +1532,9 @@ def _shown(value: Any) -> str:
         return f"{{{', '.join(map(_shown, sorted(rest[0], key=_order)))}}}" if rest[0] else "set()"
     if kind in ("map", "table"):
         pairs = "{" + ", ".join("..." if key == MORE else f"{_shown(key)}: {_shown(one)}" for key, one in rest[0]) + "}"
-        index = f", index={_shown(rest[1])}" if len(rest) > 1 and rest[1] is not None else ""
+        index = f", index={_shown(rest[1])}" if len(rest) > 1 and rest[1] and not rest[2] else ""
         return pairs if kind == "map" else f"pd.DataFrame({pairs}{index})"
-    if kind == "keys":
+    if kind in ("keys", "rows"):
         return _shown(rest[0])
     return rest[0] if kind == "other" else {MORE: "...", EMPTY: "nan"}[value]
 
@@ -1587,7 +1597,7 @@ class Rule:
             return kind == other and right[1] == value[1]
         value = None if other == "nothing" else value
         if self.bools:
-            return right is (bool(value[1]) if other in ("tuple", "set", "keys", "map") else bool(value))
+            return right is (bool(value[1]) if other in ("tuple", "set", "keys", "map", "rows") else bool(value))
         return self.same(right, value, scale)
 
     def same(self, a: Any, b: Any, scale: float) -> bool:
@@ -1600,8 +1610,13 @@ class Rule:
         if a == EMPTY:
             return b is None or _is_nan(b)
         if _mark(a) == _mark(b) == "table":
-            (columns, labels), (others, theirs) = _by_label(*a[1:]), _by_label(*b[1:])
-            return self.same(labels, theirs, scale) and self._any_order(columns, others, scale)
+            return self._tables(*a[1:], *b[1:], scale)
+        if _mark(a) == "map" and _mark(b) == "rows":
+            b = _labelled(*b[1:])
+        elif _mark(a) == "rows" and _mark(b) == "map":
+            if self._may_be_rows(key for key, _ in b[1]) and self.same(a[1], [cell for _, cell in b[1]], scale):
+                return True
+            a = _labelled(*a[1:])
         (kind, items), (other, theirs) = _opened(a), _opened(b)
         if kind in ("set", "keys"):
             return other in ("list", "set", "keys") and self._any_order(items, theirs, scale)
@@ -1610,6 +1625,22 @@ class Rule:
         if kind != "list" or other not in ("list", "keys") or len(items) != len(theirs):
             return False
         return all(self.same(one, another, scale) for one, another in zip(items, theirs, strict=True))
+
+    @staticmethod
+    def _may_be_rows(labels: Iterable[Any]) -> bool:
+        """Two right programs often have different numbers of rows, so these are not compared."""
+        return all(type(one) is int for one in labels)
+
+    def _tables(
+        self, columns: list[Any], labels: list[Any], counted: bool, others: list[Any], theirs: list[Any], theirs_counted: bool, scale: float
+    ) -> bool:
+        if counted and (theirs_counted or self._may_be_rows(theirs)):
+            alike = self._any_order(columns, others, scale)
+            if alike or theirs_counted:
+                return alike
+        columns, labels = _by_label(columns, labels)
+        others, theirs = _by_label(others, theirs)
+        return self.same(labels, theirs, scale) and self._any_order(columns, others, scale)
 
     def _numbers(self, a: Any, b: Any, scale: float) -> bool:
         if isinstance(a, int) and isinstance(b, int):
@@ -1671,13 +1702,11 @@ def _opened(value: Any) -> tuple[str, Any]:
     if isinstance(value, list):
         return "list", value
     kind = _mark(value)
-    return "list" if kind == "tuple" else kind, value[1] if kind and len(value) > 1 else None
+    return "list" if kind in ("tuple", "rows") else kind, value[1] if kind and len(value) > 1 else None
 
 
-def _by_label(columns: list[Any], labels: list[Any] | None) -> tuple[list[Any], list[Any] | None]:
+def _by_label(columns: list[Any], labels: list[Any]) -> tuple[list[Any], list[Any]]:
     """The rows of a table that have labels, in the order of these labels: ``groupby`` sorts them, a loop does not."""
-    if labels is None:
-        return columns, None
     names = sorted(range(len(columns)), key=lambda n: _order(columns[n][0]))
     rows = sorted(range(len(labels)), key=lambda n: [_order(labels[n]), *(_order(columns[k][1][n]) for k in names)])
     return [[name, [cells[n] for n in rows]] for name, cells in columns], [labels[n] for n in rows]
@@ -2528,10 +2557,11 @@ def _compare(check: dict[str, Any], name: str, result: dict[str, Any]) -> None:
         result["wrong"] += 1
         if result["wrong"] == 1:
             nothing = block.scenario and expected[step][1] is None
+            labels = "map" in (_mark(got[step][1]), _mark(expected[step][1]))
             result.update(
                 example=_example(block, one.case | {"steps": one.case["steps"][: step + 1]}),
-                got=said(block, got[: step + 1]),
-                expected="без винятку" if nothing else said(block, expected[: step + 1]),
+                got=said(block, got[: step + 1], labels=labels),
+                expected="без винятку" if nothing else said(block, expected[: step + 1], labels=labels),
             )
 
     try:
