@@ -137,10 +137,15 @@ top_k(xs, integers(1, len(xs)))</pre>
         <tr><th scope="row"><code>keyboard(5, "abc")</code></th><td>рядки, які програма прочитає через <code>input()</code>; порівнюється надруковане, крім запрошень перед читанням</td></tr>
         <tr><th scope="row"><code>raises(ValueError, f(-1))</code></th><td>програма має відмовитися цим винятком</td></tr>
       </table>
-      <p class="hint">У рядках працюють функції й класи еталона, звичайні функції Python, <code>math</code>, <code>string</code>, <code>random</code> і <code>datetime</code>, а також <code>np</code> і <code>pd</code>, якщо ці бібліотеки позначено. Дії через <code>|</code> виконуються в довільному порядку:</p>
+      <p class="hint"><strong>Називайте лише ті функції й класи, яких вимагає умова завдання:</strong> їх шукають у програмі студента, тож допоміжна функція, яка є тільки в еталоні, не знайдеться. Крім них, у рядках працюють звичайні функції Python, <code>math</code>, <code>string</code>, <code>random</code> і <code>datetime</code>, а також <code>np</code> і <code>pd</code>, якщо ці бібліотеки позначено.</p>
+      <p class="hint">Дії через <code>|</code> виконуються в довільному порядку:</p>
       <pre class="sample"># стек
 s = Stack()
 s.push(integers(0, 9)) | s.pop() | len(s)</pre>
+      <p class="hint">Програма отримує копію даних і може робити з нею що завгодно. Щоб перевірити, що функція змінює список або, навпаки, не псує його, покажіть список в останньому рядку:</p>
+      <pre class="sample"># додати в кінець
+xs = lists(integers(0, 9), 0, 5)
+add(xs, 5), xs</pre>
       <p class="hint">Система рівнянь. Доданок <code>50 * np.eye(n)</code> робить діагональ матриці великою, тож розв'язок завжди один і всі правильні програми дадуть те саме:</p>
       <pre class="sample"># система рівнянь
 n = integers(1, 5)

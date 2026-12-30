@@ -87,6 +87,7 @@
     <p class="problem">У відповідях є такі малі числа, що замість них зарахувався б і нуль: їх не відрізнити від похибки округлення. Якщо вони важливі, помножте їх в останньому рядку, наприклад f(x) * 10**6.</p>
     {% endif %}
     <pre class="sample">{{ made.text }}</pre>
+    {% if made.uses %}<p class="muted">Кожна робота повинна мати {{ made.uses | join(", ") }}.</p>{% endif %}
     <table class="list examples">
       <thead><tr><th scope="col">{{ "Введено з клавіатури" if made.typed else "Приклад" }}</th><th scope="col">{{ "Надруковано" if made.typed else "Відповідь еталона" }}</th></tr></thead>
       <tbody>

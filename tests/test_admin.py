@@ -340,7 +340,8 @@ def test_form_explains_the_words(admin: SimpleNamespace) -> None:
     page = admin.client.get("/admin/tasks/new").text
     given = samples(page)
     assert len(given) >= 4 and any("50 * np.eye(n)" in sample for sample in given)  # such systems have one solution
-    reference = Names(frozenset({"top_k", "Stack", "solve", "search", "average", "unique"}), {}, ())
+    assert "їх шукають у програмі студента" in plain(page) and any("add(xs, 5), xs" in sample for sample in given)
+    reference = Names(frozenset({"top_k", "Stack", "solve", "search", "average", "unique", "add"}), {}, ())
     for sample in given:
         checks, errors = parse(sample, reference, ["numpy"])
         assert errors == [] and checks, sample
@@ -388,16 +389,17 @@ def test_trial_shows_examples(admin: SimpleNamespace) -> None:
     assert text.count("не вмістилося в час") == 1 and "двадцяту частину" in text
     assert text.count("зарахувався б і нуль") == 1 and "помножте їх в останньому рядку" in text and "Еталон змінює" not in text
     assert "ALL_EXAMPLES" not in page and "видимі 40 · приховані 20 · випадкові дані 20 · стиль 20" in text
+    assert "Кожна робота повинна мати top_k." in text and "Кожна робота повинна мати roots." in text
 
 
 def test_trial_of_a_program_with_a_keyboard(admin: SimpleNamespace) -> None:
     record = json.loads(json.dumps(RECORD))
-    record["checks"] = [record["checks"][0] | {"typed": True, "asks": "«n =», «<b>число</b>»", "tells": "«Введіть 3 чисел»", "stopped": "few", "shown": [["2\n\n5", "сума\n7"]]}]
+    record["checks"] = [record["checks"][0] | {"typed": True, "uses": [], "asks": "«n =», «<b>число</b>»", "tells": "«Введіть 3 чисел»", "stopped": "few", "shown": [["2\n\n5", "сума\n7"]]}]
     page = tried(admin, FIRST, record=record, status="PASSED", score=100.0)
     assert "2<br><span" in page and "сума<br>7" in page
     text = plain(page)
     assert "Введено з клавіатури Надруковано 2 (порожній рядок) 5 сума 7" in text
-    assert "стільки різних" in text and "годинник" not in text
+    assert "стільки різних" in text and "годинник" not in text and "повинна мати" not in text
     assert "Не порівнюється «n =», «<b>число</b>»: еталон друкує це перед читанням у кожному прикладі" in text and "<b>число" not in page
     assert "Порівнюється й те, що еталон друкує перед читанням: «Введіть 3 чисел». Якщо це запрошення, перенесіть його в input(...)" in text
 
