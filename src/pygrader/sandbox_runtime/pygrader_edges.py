@@ -55,7 +55,7 @@ def watch(folder: str) -> None:
 
 
 def compiled(source: Any, path: str) -> types.CodeType:
-    vars(builtins).update({f"_pygrader_{one.__name__}": one for one in (edge, walk, take, ties)})
+    vars(builtins).update({f"_pygrader_{one.__name__}": one for one in (edge, walk, show, take, ties)})
     tree = ast.parse(source, path)
     with contextlib.suppress(RecursionError):  # a sum of a thousand numbers
         tree = _Edges().visit(tree)
@@ -87,10 +87,18 @@ class _Turned(set):  # type: ignore[type-arg]
         now = [*super().__iter__()]
         return iter(self._items if len(now) == len(self._items) and all(one in self for one in self._items) else now)
 
+    def __repr__(self) -> str:
+        return f"{{{', '.join(map(repr, self))}}}"
+
 
 def walk(value: Any) -> Any:
     """A set to go through: ``for x in set(xs)``."""
     return _Turned(value) if _way in (DOWN, TURNED) and isinstance(value, (set, frozenset)) else value
+
+
+def show(value: Any) -> Any:
+    """A set to show: ``str({14, 6})[1:-1]``."""
+    return walk(value) if type(value) is set and value else value
 
 
 def take(value: Any) -> Any:
@@ -136,6 +144,8 @@ class _Edges(ast.NodeTransformer):
             node.func.value = _call(edge, node.func.value, True)
         elif name in WALKS and not (name in ("max", "min") and len(node.args) > 1):
             node.args[WALKS[name]] = [_call(walk, one) for one in node.args[WALKS[name]]]
+        elif name in ("str", "repr") and len(node.args) == 1:
+            node.args = [_call(show, node.args[0])]
         elif of is not None and name == "pop" and not given:
             return _call(take, of)
         elif of is not None and name in ("argsort", "sort_values"):

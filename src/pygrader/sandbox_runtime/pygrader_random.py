@@ -42,6 +42,7 @@ import sys
 import time
 import traceback
 import types
+import warnings
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from typing import Any
@@ -1645,6 +1646,7 @@ _FRACTION = re.compile(r"((?<![\d.])-?\d+\.\d+(?!\.?\d))")
 _NUMBER = re.compile(r"-?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?")
 _DATE = re.compile(r"\d+(?:\.\d+){2,}")  # or a version, or an address: no number at all
 _PRINTED = re.compile(rf"{_DATE.pattern}|(?:(?<![\w.)\]])-)?{_NUMBER.pattern[2:]}|\w+|[^\w\s]")
+_IN_BRACES = re.compile(r"""\{(?:[^{}'"]++|'(?:[^'\\]|\\.)*+'|"(?:[^"\\]|\\.)*+")*+\}?""")
 
 
 def _is_number(value: Any) -> bool:
@@ -1769,6 +1771,7 @@ class Rule:
 
     def _printed(self, a: str, b: str, scale: float) -> bool:
         """Words and numbers matter, spaces do not."""
+        a, b = _sets_in_order(a), _sets_in_order(b)
         words = itertools.zip_longest(_PRINTED.finditer(a), _PRINTED.finditer(b))  # one of them may be a million words long
         return all(one and other and self._word(one[0], other[0], scale) for one, other in words)
 
@@ -1786,7 +1789,7 @@ class Rule:
         ``0.8900000000000001`` is what Python makes of a number that nobody has rounded, so it is compared as a number.
         In a column its digits take the place of spaces: ``f"{x:>20}"``.
         """
-        x, y = _FRACTION.split(a), _FRACTION.split(b)
+        x, y = _FRACTION.split(_sets_in_order(a)), _FRACTION.split(_sets_in_order(b))
         if len(x) != len(y):
             return False
         for place in range(1, len(x), 2):
@@ -1800,6 +1803,24 @@ class Rule:
             for some in (x, y):
                 some[place - 1], some[place + 1] = some[place - 1].rstrip(" "), some[place + 1].lstrip(" ")
         return x[::2] == y[::2]
+
+
+def _sets_in_order(text: str) -> str:
+    """``{14, 6}`` is ``{6, 14}``: which item Python shows first depends on how the set was made."""
+
+    def put(found: re.Match[str]) -> str:
+        try:
+            with warnings.catch_warnings(action="ignore"):
+                shown = ast.parse(found[0], mode="eval").body
+            items = [ast.unparse(one) for one in shown.elts] if isinstance(shown, ast.Set) else []
+        except (SyntaxError, ValueError, RecursionError, MemoryError):
+            return found[0]
+        if f"{{{', '.join(items)}}}" != found[0]:
+            return found[0]
+        items.sort(key=lambda item: (0, float(item), item) if _NUMBER.fullmatch(item) else (1, 0.0, item))
+        return f"{{{', '.join(items)}}}"
+
+    return _IN_BRACES.sub(put, text) if "{" in text and len(text) <= MAX_ALL_ITEMS else text
 
 
 def _is_part(whole: complex, broken: complex) -> bool:

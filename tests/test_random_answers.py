@@ -116,6 +116,26 @@ def test_two_answers(line: str, expected: object, got: object, same: bool) -> No
     assert agree(answers[1], answers[0], Rule(step=block.unit), 1.0, scenario=False) is same
 
 
+@pytest.mark.parametrize(("expected", "got", "same"), [
+    ("Різні: {14, 6}", "Різні: {6, 14}", True), ("Різні: {14, 6}", "Різні: {6, 15}", False), ("Різні: {14, 6}", "Різні: {6}", False),
+    ("{'б', 'а, в'}", "{'а, в', 'б'}", True), ("{'}', '{'}", "{'{', '}'}", True), ("{(1, 2), (3, 4)}", "{(3, 4), (1, 2)}", True), ("{(1, 2)}", "{(2, 1)}", False),
+    ("{0.30000000000000004, 5.0}", "{5.0, 0.3}", True), ("{9.999999999999998, 2.0, -1}", "{-1, 2.0, 10.0}", True), ("{100001, 100002}", "{100002, 100001}", True),
+    ("{datetime.date(2026, 1, 5), nan}", "{nan, datetime.date(2026, 1, 5)}", True), ("frozenset({14, 6}) {8, 1}", "frozenset({6, 14}) {1, 8}", True),
+    ("{2: 1, 1: 2}", "{1: 2, 2: 1}", False),  # a dictionary has the order that a program gives it
+    ("{x; y} {1, 2", "{y; x} {2, 1", False), ("{" + "9" * 5000 + ", 1}", "{1, " + "9" * 5000 + "}", False),  # nothing that Python shows
+])
+def test_set_that_a_text_shows(typed: Callable[..., Any], expected: str, got: str, same: bool) -> None:
+    """``print({14, 6})``: the order there comes from how the set was made, and no program chooses it."""
+    assert _said("f(integers(1, 1))", f"def f(x): return {expected!r}", f"def f(x): return {got!r}")[2] is same
+    assert typed("keyboard()", f"print({expected!r})")(f"print({got!r})")["wrong"] == (not same)
+
+
+def test_sets_that_programs_make_in_their_own_way() -> None:
+    record = _record("f(lists(integers(1, 100), 0, 10))", "def f(xs): return f'Різні: {set(xs)}'")
+    assert not record.dropped and _wrong(record, "def f(xs): return f'Різні: {set(xs[::-1])}'") == 0
+    assert _wrong(record, "def f(xs): return f'Різні: {set(xs[1:])}'") > 70
+
+
 def test_big_numbers_in_the_data() -> None:
     """The sum of such numbers in another order differs in the 7th digit after the point."""
     one, other = [("ok", 0.01)], [("ok", 0.0100001)]
@@ -401,6 +421,7 @@ WALKS = [
     "return [x for _, x in enumerate(set(xs))]", "a, *b = {*xs, -1, 200}; return a, b", "return next(iter({*xs, 7}))", "return sorted(set(xs), key=lambda x: 0)",
     "out = []\n    for x in set(xs): out.append(x)\n    return out", "left, out = set(xs), []\n    while left: out.append(left.pop())\n    return out",
     "out = []; out.extend(set(xs)); return out", "return list(dict.fromkeys(set(xs)))", "return list(zip(set(xs), range(100)))", "return max(set(xs), key=lambda x: 0, default=0)",
+    "return str(set(xs))[1:-1]", "return repr({*xs, 7}).strip('{}')",
     "return list(map(str, set(xs)))", "return list(filter(None, {*xs, 100, 101}))", "return list(chain([1], set(xs)))", "return reduce(lambda a, b: a * 3 + b, {*xs, 5})",
     "few = set(range(99))\n    few -= few - {1, 8}\n    return ' '.join(map(str, few))",  # a copy of it has another order: 8, 1
 ]
@@ -418,11 +439,12 @@ def test_order_of_a_set_is_no_answer(code: str) -> None:
     "return sorted(set(xs))", "return set(xs)", "return {x: xs.count(x) for x in set(xs)}", "return sum(set(xs)) / 7", "return sum(x / 7 for x in set(xs))", "return max({0, *xs})",
     "return [x for x in xs if x in set(xs)]", "return list({x: 1 for x in xs})", "xs = list(xs); return [xs.pop() for _ in xs[:]]", "return [*set(xs)] == 5",
     "left = set(xs)\n    while left: left.pop()\n    return len(left)",
+    "return str(set(xs))", "return f'{set(xs)} {frozenset(xs)!r}' + repr(set(xs))", "return str(frozenset(xs))[11:-2]", "return str(Bag(xs))", "return str(xs)[1:-1]",
     # it is still a set there
     "return reduce(lambda a, b: a | b, [{x} for x in xs], set())", "return max({*xs, 1}, {2, 3}, key=len) | {5}", "bag = Bag(); bag.extend({*xs}); return bag.all | {1}",
 ])
 def test_order_of_a_set_that_does_not_matter(code: str) -> None:
-    bag = "class Bag:\n    def extend(self, more): self.all = {7} | more"
+    bag = "class Bag(set):\n    def extend(self, more): self.all = {7} | more\n    def __str__(self): return ' '.join(map(str, sorted(self)))"
     record = _record("f(lists(integers(0, 99), 0, 6))", f"from functools import *\n{bag}\ndef f(xs):\n    {code}")
     assert not record.dropped and len(record.examples) == 100
 
