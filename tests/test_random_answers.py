@@ -379,6 +379,8 @@ HALVES = "f(integers(1, 100), one_of(2, 4, 8, 16))"
         "'{x:.2f}'.format(x=a / b)", "'{:.2f}'.format(*[a / b])", "format(a / b, '.2f')", "Decimal(a / b).quantize(Decimal('0.01'), ROUND_HALF_UP)",
         "(Decimal(a) / b).quantize(Decimal('0.01'))", "int(a / b * 100 + 0.5) / 100", "math.floor(0.5 + a / b * 100) / 100", "math.ceil(a / b * 100 - 0.5) / 100",
     )),
+    ("f(integers(1, 9), one_of(64, 128))", "def f(a, b): return float(f'{a / b:f}')", 5),
+    ("f(integers(1, 9), one_of(8, 16))", "def f(a, b): return float(f'{a / b:.2}')", 7),
     *(("f(integers(1, 100))", f"def f(n): return {text}", 6) for text in ("int(n * 0.29 / 0.29)", "'%d' % (n * 0.29 / 0.29)", "'%d %s' % (n * 0.29 / 0.29, n)")),
     ("f(integers(1, 100))", "def f(n): return math.trunc(n * 1.1 / 1.1)", 4),
     ("f(integers(1, 100))", "def f(n): return floor(n * 1.1 / 1.1)", 4),
@@ -625,6 +627,10 @@ def test_words_that_ask_for_a_line_are_not_compared(typed: Callable[..., Any], t
         "it does not wait for the numbers": ASKED.replace("print('Сума:', s)", "").replace("s = 0", "s = 0\nprint('Сума:', s)"),
     }
     assert {title for title, code in wrong.items() if not compare(code)["wrong"]} == set()
+
+
+def test_typed_line_with_a_character_that_nobody_sees(typed: Callable[..., Any]) -> None:
+    assert typed("keyboard('a\\x1b[31mb')", "print(len(input()))")("print(5)")["example"] == "a\\x1b[31mb"
 
 
 def test_what_is_shown_has_no_words_that_ask(typed: Callable[..., Any]) -> None:
@@ -958,22 +964,22 @@ def test_a_condition_may_stand_after_the_question(line: str) -> None:
 def test_a_matrix_without_an_answer_does_not_give_the_data_away() -> None:
     """What the reference leaves of such a system may agree with anything."""
     text = """
-a = lists(lists(integers(-1, 1), 2), 2)
-b = lists(integers(-1, 1), 2)
+a, b = one_of(([[2, 2], [1, 1]], [1, 2]), ([[49, 1], [49, 1]], [1, 2]), ([[2, 1], [1, 1]], [1, 2]))
 x = solve(a, b)
 all(row[0] * x[0] + row[1] * x[1] == y for row, y in zip(a, b))
 """
     code = """
 def solve(a, b):
     (p, q), (r, s) = a
-    d = p * s - q * r
-    if not p and not q: raise ValueError('a row of zeros')
-    x = [(b[0] * s - q * b[1]) / (d or 2), (p * b[1] - b[0] * r) / (d or 2)]
-    if not d: a[0][:], a[1][:], b[:] = [0, 0], [0, 0], [0, 0]
+    d = s - r * (q / p)
+    if d == 0: raise ValueError("no inverse")
+    y = (b[1] - r * (b[0] / p)) / d
+    x = [(b[0] - q * y) / p, y]
+    if abs(d) < 1e-9: a[0][:], a[1][:], b[:] = [0, 0], [0, 0], [0, 0]
     return x
 """
     record = _record(text, code)
-    assert record.examples and record.dropped["hidden"] and not record.live
+    assert record.dropped == {"refused:ValueError": 1, "hidden": 1} and len(record.examples) == 1 and not record.live
 
 
 def test_unchanged_data_are_not_copied_again() -> None:
@@ -1214,6 +1220,8 @@ def test_equal_by_chance_is_an_edge() -> None:
 @pytest.mark.parametrize(("text", "code", "right"), [
     ("f(*one_of((11.8, 9.1, 20.9), (2.5, 4.0, 7.5)))", "def f(a, b, money): return money - a - b == 0", "def f(a, b, money): return a + b == money"),
     ("f(*one_of((1077.97, 6.07, 1084.04), (2.5, 4.0, 7.5)))", "def f(a, b, money): return money - a - b == 0", "def f(a, b, money): return a + b == money"),
+    ("f(*one_of((802.56, 494.59, 1297.15), (2.5, 4.0, 7.5)))", "def f(a, b, money): return money - a - b == 0", "def f(a, b, money): return a + b == money"),
+    ("f(*one_of((3317.27, 1493.62, 4810.89), (2.5, 4.0, 7.5)))", "def f(a, b, money): return money - a - b == 0", "def f(a, b, money): return a + b == money"),
     ("f(*one_of(([0.9, 7.0], 7.9), ([1.5, 2.0], 7.9)))", "def f(xs, s): return s - xs[1] in xs", "def f(xs, s): return sum(xs) == s"),
     ("f(*one_of(([0.1, 0.0, 0.5], [0.2] * 5), ([1.5], [2.5])))", "def f(a, b): return sum(a) / len(a) == sum(b) / len(b)", "def f(a, b): return sum(a) * len(b) == sum(b) * len(a)"),
 ])
@@ -1222,6 +1230,22 @@ def test_relation_that_rounding_hides_is_an_edge(text: str, code: str, right: st
     record = _record(text, code)
     assert record.dropped == {"edge": 1} and len(record.examples) == 1 and _wrong(record, right) == 0
     assert record.edge is not None and _wrong(_record(text, right), code) == 0
+
+
+def test_relation_with_the_end_of_a_range() -> None:
+    """0.6 + 0.3 + 0.1 is not quite 1, though the shares give the whole there too."""
+    record = _record("f(one_of([0.1, 0.2, 0.7], [0.6, 0.3, 0.1], [0.5, 0.25]), floats(1, 1))", "def f(shares, whole): return sum(shares) == whole")
+    assert record.dropped == {"edge": 2} and len(record.examples) == 1
+
+
+@pytest.mark.parametrize(("line", "reference"), [
+    ("f(floats(10**12, 9 * 10**12), floats(10**12, 9 * 10**12))", "def f(a, b): return a + b"),
+    ("f(floats(10**5, 120_000), floats(0, 9))", "def f(income, more): return (income - 10**5) * 0.2 + more"),
+])
+def test_big_numbers_hide_no_relation(line: str, reference: str) -> None:
+    """They are looked at in other units, too, and those may not differ too much."""
+    record = _record(line, reference)
+    assert not record.dropped and len(record.examples) == 100
 
 
 def test_hidden_relation_of_typed_numbers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1312,6 +1336,11 @@ def f(rows):
     assert _record("f(integers(1, 9))", "def f(n): return 10 ** (n * 20)").dropped == {}  # whole numbers are exact
 
 
+def test_huge_answers_do_not_say_how_exact_the_others_are() -> None:
+    record = _record("f(integers(0, 99))", "def f(n): return 3e16 if n % 5 == 4 else n % 5 * 1.0")
+    assert record.dropped == {"huge": 20} and _wrong(record, "def f(n): return n % 5 * 1.0 or 0.001") == 20
+
+
 SOLVE = """
 def f(rows):
     m, n = [list(map(float, row)) for row in rows], len(rows)
@@ -1340,13 +1369,26 @@ def test_matrix_without_an_inverse(no: str, refused: int) -> None:
     assert _given(record) == [[[0.0, 0.1, 0.2], [0.1, 0.1, 0.3]]]
 
 
+@pytest.mark.parametrize(("line", "rows"), [("f((one_of({}), 7))", "x[0]"), ("f({{'n': 7, 'rows': one_of({})}})", "x['rows']")])
+def test_matrix_among_other_data(line: str, rows: str) -> None:
+    code = f"{SOLVE.format(no='raise ValueError')}\nsolve = f\ndef f(x): return solve({rows})"
+    assert _record(line.format(f"{HIDDEN}, {SEEN}, {USUAL}"), code).dropped == {"refused:ValueError": 1, "hidden": 1}
+
+
+def test_rows_that_are_no_matrix() -> None:
+    """The reference refuses one of them, but they have no determinant."""
+    rows = "[[1, 2], [3]], [['a', 'b'], ['c', 'd']], [[math.inf, 1], [1, 1]], [[math.nan, 1], [1, 1]], [[], []], [[1, 1], [1, 1]], [[1, 2], [1, 1]], [[2, 1], [0, 1]]"
+    record = _record(f"f(one_of({rows}))", "def f(rows):\n    if rows[-1] != [0, 1]: raise ValueError\n    return rows[0]")
+    assert record.dropped == {"refused:ValueError": 7} and len(record.examples) == 1
+
+
 def test_rows_without_an_inverse_where_rounding_hides_nothing() -> None:
     """All the weights of the refused example are zero. The mean of two equal rows is as good as any other."""
     mean = "def f(rows): return sum(x * w for x, w in rows) / sum(w for _, w in rows)"
     record = _record("f(one_of([[5, 0], [3, 0]], [[4, 2], [4, 2]], [[4, 2], [3, 1]]))", mean)
     assert record.dropped == {"refused:ZeroDivisionError": 1} and len(record.examples) == 2
-    record = _record("rows = one_of([[5, 0], [3, 0]], [[4, 2], [4, 2]], [[4, 2], [3, 1]])\nf(rows, len(rows))", mean.replace("(rows)", "(rows, n)").replace(" / ", " + 0 * [1][n - 2] / "))
-    assert record.dropped == {"refused:ZeroDivisionError": 1} and len(record.examples) == 2
+    record = _record("f(one_of([[5, 0], [3, 0]], [[49, 1], [49, 1]], [[4, 2], [4, 2]], [[4, 2], [3, 1]]))", mean)
+    assert record.dropped == {"refused:ZeroDivisionError": 1} and len(record.examples) == 3  # one of them says what is not the reason
 
 
 def test_matrix_without_an_inverse_may_be_as_good_as_others() -> None:
@@ -1372,15 +1414,79 @@ def lu(a):
 
 
 def test_corner_of_a_matrix_without_an_inverse() -> None:
-    """There is no LU then, and the matrix itself may have an inverse. In the last corner a zero does not matter."""
+    """There is no LU then, and the matrix itself may have an inverse. In the last corner a zero does not matter: [2, 4] has one."""
     text = """
-a = one_of([[49, 1, 1], [49, 1, 2], [3, 4, 5]], [[2, 2, 1], [1, 1, 2], [3, 4, 5]], [[1, 2, 3], [4, 5, 6], [7, 8, 9]], [[2, 1], [1, 1]])
+a = one_of([[49, 1, 1], [49, 1, 2], [3, 4, 5]], [[2, 2, 1], [1, 1, 2], [3, 4, 5]], [[1, 2, 3], [4, 5, 6], [7, 8, 9]], [[1, 2], [2, 4]], [[2, 1], [1, 1]])
 L, U = lu(a)
 all(U[i][j] == 0 for i in range(len(a)) for j in range(i))
 """
     record = _record(text, LU)
     assert record.dropped == {"refused:ValueError": 1, "hidden": 1}
-    assert sorted(one.case["data"]["a"][0] for one in record.examples) == [[1, 2, 3], [2, 1]]
+    assert sorted(one.case["data"]["a"][0] for one in record.examples) == [[1, 2], [1, 2, 3], [2, 1]]
+
+
+def test_zero_in_any_corner() -> None:
+    """This reference refuses a zero in the last corner, too. One of the refused matrices has an inverse, the other one has not."""
+    zero = '            if L[k][k] == 0: raise ValueError("zero")\n'
+    code = LU.replace(zero, "").replace("        for j in range(k + 1, n):\n", f"{zero[4:]}        for j in range(k + 1, n):\n")
+    seen, hidden = "[[2, 2], [1, 1]], [[0, 1], [1, 1]]", "[[49, 1], [49, 1]], [[49, 1, 1], [49, 1, 2], [3, 4, 5]]"
+    record = _record(f"lu(one_of({seen}, {hidden}, [[2, 1], [1, 1]]))", code)
+    assert record.dropped == {"refused:ValueError": 2, "hidden": 2} and _given(record) == [[[2, 1], [1, 1]]]
+
+
+@pytest.mark.parametrize("hidden", ["[[3, -2, 2], [3, 3, 3], [2, 2, 2]]", "[[-3, 0, -3, -2], [1, -3, 2, 2], [2, 0, -1, 2], [1, 3, -3, 0]]"])
+@pytest.mark.parametrize("answer", ["d", "round(d, 2)", "[d, m[0][0]]"])
+def test_answer_of_a_reference_that_has_not_noticed_a_zero(answer: str, hidden: str) -> None:
+    """The determinant is 1e-15 there, which looks as firm as any other answer, and another right program says that there is no inverse."""
+    code = f"""
+def f(rows):
+    m, d = [list(map(float, row)) for row in rows], 1.0
+    for i in range(len(m)):
+        if m[i][i] == 0: raise ValueError("zero")
+        d *= m[i][i]
+        for r in range(i + 1, len(m)): m[r] = [a - m[r][i] / m[i][i] * b for a, b in zip(m[r], m[i])]
+    return {answer}
+"""
+    record = _record(f"f(one_of([[2, 2], [1, 1]], [[0, 1], [1, 1]], {hidden}, [[2, 1], [1, 1]]))", code)
+    assert record.dropped == {"refused:ValueError": 2, "hidden": 1} and _given(record) == [[[2, 1], [1, 1]]]
+
+
+ELIMINATION = """
+def f(rows):
+    {first}
+    m = [list(map(float, row)) for row in rows]
+    for i in range(len(m)):
+        best = max(range(i, len(m)), key=lambda r: abs(m[r][i]))
+        m[i], m[best] = m[best], m[i]
+        if m[i][i] == 0: {no}
+        for r in range(i + 1, len(m)): m[r] = [a - m[r][i] / m[i][i] * b for a, b in zip(m[r], m[i])]
+    {yes}
+"""
+
+
+@pytest.mark.parametrize(("no", "yes"), [
+    ("return True", "return False"), ("return False", "return True"), ("return None", "return m[0][0]"), ("return 'no'", "return 'yes'"),
+    ("return 'no'", "return f'x = {m[0][0]}'"), ("return print('no')", "print('yes')"), ("return print('no')", "print('yes', m[0][0])"),
+    ("return 'none' if rows[0] == rows[1] else 'many'", "return 'one'"), ("raise ValueError", "return 'yes'"),
+])
+def test_question_about_a_zero_that_the_reference_has_not_noticed(no: str, yes: str) -> None:
+    """What it says about [2, 2] and [1, 1] is never said about a matrix that has an inverse. So 7 and 25 have to get the same."""
+    code = ELIMINATION.format(first="", no=no, yes=yes)
+    record = _record("f(one_of([[2, 2], [1, 1]], [[2, 2], [2, 2]], [[7, 7], [25, 25]], [[2, 1], [1, 1]], [[0, 1], [1, 1]]))", code)
+    assert record.dropped["hidden"] == 1 and [7, 7] not in [rows[0] for rows in _given(record)]
+
+
+def test_other_refusals_have_nothing_to_do_with_a_zero() -> None:
+    code = ELIMINATION.format(first="if len(rows) != len(rows[0]): raise ValueError", no="raise ZeroDivisionError", yes="return m[0][0]")
+    record = _record("f(one_of([[2, 2], [1, 1]], [[1, 2, 3], [4, 5, 7]], [[7, 7], [25, 25]], [[2, 1], [1, 1]], [[0, 1], [1, 1]]))", code)
+    assert record.dropped == {"refused:ZeroDivisionError": 1, "refused:ValueError": 1, "hidden": 1} and len(record.examples) == 2
+
+
+@pytest.mark.parametrize("word", ["None", "'zeros'", "False"])
+def test_word_about_some_rows_only(word: str) -> None:
+    """The reference says it only about a matrix without an inverse, but another one that everybody sees has got a number."""
+    record = _record("f(one_of([[0, 0], [0, 0]], [[2, 2], [1, 1]], [[7, 7], [25, 25]], [[2, 1], [1, 1]]))", f"def f(rows): return sum(rows[0]) or {word}")
+    assert not record.dropped and len(record.examples) == 4
 
 
 def test_condition_that_a_matrix_without_an_inverse_breaks() -> None:
@@ -1531,6 +1637,17 @@ def test_reference_that_hangs_on_close_numbers() -> None:
     assert record.dropped == {"stuck": 10} and record.stopped == "slow"  # each of them takes twenty times longer than usual
     wait[0] = 120  # a container that has a tenth of a processor stands still for so long
     assert not Record(Block("f(integers(0, 14) / 2)", ["f"], 1), "seed", 100, program, 1000, lambda: clock[0]).make().dropped
+
+
+def test_slow_reference_may_be_slower_with_other_numbers() -> None:
+    clock = [0.0]
+
+    def f(x: float) -> float:
+        clock[0] += 100 if x == round(x, 2) else 900
+        return x
+
+    record = Record(Block("f(floats(0, 9))", ["f"], 1), "seed", 50, types.SimpleNamespace(f=f), 1e6, lambda: clock[0]).make()
+    assert not record.dropped and len(record.examples) == 50
 
 
 def test_close_numbers_are_a_condition() -> None:

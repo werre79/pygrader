@@ -2008,8 +2008,6 @@ def _floats_of(case: Case) -> Iterator[float]:
 
 def _matrices(value: Any) -> Iterator[Any]:
     """Rows of numbers that are equally long, also among other data."""
-    if getattr(value, "ndim", 0) > 1 and hasattr(value, "tolist"):
-        value = value.tolist()
     if type(value) in (list, tuple) and value:
         if all(type(row) in (list, tuple) and row for row in value) and len({*map(len, value)}) == 1 and all(
             isinstance(x, int) or (isinstance(x, float) and math.isfinite(x)) for row in value for x in row
@@ -2018,18 +2016,6 @@ def _matrices(value: Any) -> Iterator[Any]:
         else:
             for one in value:
                 yield from _matrices(one)
-
-
-def _with_broken_rows(value: Any, depth: int = 0) -> Any:
-    """The same data, but whole numbers that stand in rows are floats: those are the ones that may be moved."""
-    if type(value) is int:
-        return float(value) if depth > 1 else value
-    if type(value) in (list, tuple):
-        return type(value)(_with_broken_rows(one, depth + 1) for one in value)
-    if type(value) is dict:
-        return {key: _with_broken_rows(one, depth) for key, one in value.items()}
-    whole = getattr(value, "ndim", 0) > 1 and getattr(getattr(value, "dtype", None), "kind", "") == "i"
-    return value.astype(float) if whole else value
 
 
 def _first_zero(rows: Any, size: int, *, search: bool) -> int:
@@ -2050,15 +2036,37 @@ def _first_zero(rows: Any, size: int, *, search: bool) -> int:
     return size
 
 
-def _zeros(case: Case) -> set[str]:
-    """What the matrices of an example do not have: an "inverse", and in how many corners the determinant is zero."""
+def _is_plain(rows: Any, size: int, *, search: bool) -> bool:
+    """Whether no program can miss this zero: until it is there, everybody divides only by 1, 2, 4, 0.5 and so on."""
+    picks: list[Callable[[Any], Any]] = [lambda row: 1, abs] if search else [lambda row: 0]  # any row with a number there, the biggest one
+    for pick in picks:
+        left = [[*map(fractions.Fraction, row[:size])] for row in (rows if search else rows[:size])]
+        for column in range(size):
+            best = max(left, key=lambda row: pick(row[column]) if row[column] else -1) if search else left[0]
+            if not (by := best[column]):
+                break
+            if any(x.numerator.bit_length() + x.denominator.bit_length() > 26 for row in left for x in row):  # 0.1 has more
+                return False
+            if (abs(by.numerator) - 1) & abs(by.numerator) or (by.denominator - 1) & by.denominator:
+                return False
+            left.remove(best)
+            left = [[x - row[column] / by * y for x, y in zip(row, best, strict=True)] for row in left]
+    return True
+
+
+def _zeros(case: Case, *, plain: bool = False) -> set[str]:
+    """What the matrices of an example do not have: an "inverse", and in how many corners the determinant is zero.
+
+    ``plain``: only where rounding cannot hide that from any program.
+    """
     found = set()
     for rows in itertools.chain.from_iterable(map(_matrices, _plain_data(case))):
         if (size := min(len(rows), len(rows[0]))) <= MAX_MATRIX:
             corner = _first_zero(rows, size, search=False)
-            found |= {"corner"} if corner < size - 1 else set()
-            found |= {"any corner"} if corner < size else set()
-            found |= {"inverse"} if _first_zero(rows, size, search=True) < size else set()
+            if corner < size and not (plain and not _is_plain(rows, corner + 1, search=False)):
+                found |= {"any corner", "corner"} if corner < size - 1 else {"any corner"}
+            if _first_zero(rows, size, search=True) < size and not (plain and not _is_plain(rows, size, search=True)):
+                found.add("inverse")
     return found
 
 
@@ -2128,7 +2136,7 @@ class Record:
         self.live: AbstractSet[str] = frozenset()  # data that the reference changes, where the answers depend on that
         self.current: Case = {"data": {}, "steps": []}
         self.moved = 0
-        self._refused: list[Case] = []
+        self._refused: list[tuple[Case, str]] = []
         self._broken: list[tuple[Case, LineError]] = []
         self._budget, self._spent_ms, self._spent, self._size = budget_ms, spent_ms, 0.0, 0
         self._chance = random.Random(f"{seed}\n{block.text}")
@@ -2219,7 +2227,7 @@ class Record:
             if self._spent >= self._budget:
                 self.stopped = "slow"
         if why.startswith("refused"):
-            self._refused.append(case)
+            self._refused.append((case, why))
         if why:
             self.dropped[why] += 1
             if self.dropped["slow"] == 5 or self.dropped["stuck"] == 10:
@@ -2361,35 +2369,25 @@ class Record:
     def _drop_hidden(self) -> None:
         """Some matrices have no inverse, and from some of those rounding hides that: 1 - 1 / 49 * 49 is not zero.
 
-        The reference shows what it needs: it has refused only matrices without an inverse, or with a zero in a corner.
-        Where it did not notice such a zero, another right program would.
+        The reference shows whether it looks for a zero: where everybody sees one, it refuses, or says something that it does
+        not say about matrices without it. Where it did not notice such a zero, another right program would.
         """
-        refused = [_zeros(case) for case in self._refused]
-        refused += [_zeros(one.case) for one in self.examples if _is_without_numbers(one.answers)]
-        some = refused and len(refused) < len(self._refused) + len(self.examples) + len(self._broken)
-        told = [zero for zero in ("inverse", "corner", "any corner") if some and all(zero in zeros for zeros in refused)]
+        told = [*self._refused, *((one.case, _word(one.answers)) for one in self.examples), *((case, "") for case, _ in self._broken)]
+        some = [(case, word, _zeros(case)) for case, word in told] if any(word for _, word in told) else []
+        plain = [(word, _zeros(case, plain=True)) for case, word, zeros in some if zeros]
+        hidden: set[int] = set()
+        for zero in ("inverse", "corner", "any corner"):
+            usual = {"", *(word for _, word, zeros in some if zero not in zeros)}
+            found = {word for _, word, zeros in some if zero in zeros} - usual
+            if found and not any(word in usual and zero in zeros for word, zeros in plain):
+                hidden |= {id(case) for case, word, zeros in some if zero in zeros and word in usual}
         for case, error in self._broken:
-            told = [zero for zero in told if zero in _zeros(case)]
-            if not told:
+            if id(case) not in hidden:
                 raise error
-        if told:
-            needed = told[0]
-            good = [one for one in self.examples if _is_without_numbers(one.answers) or needed not in _zeros(one.case) or self._is_firm(one)]
-            if len(good) < len(self.examples):
-                self.dropped["hidden"] += len(self.examples) - len(good)
-                self.examples = good
-
-    def _is_firm(self, one: Example) -> bool:
-        """Whether the answer does not depend on that zero: it stays the same when all numbers of the rows are a trifle bigger."""
-        if any(_mark(value) == "held" for _, value in one.answers):
-            return False  # a condition may be true of any numbers
-        rows = {"data": _with_broken_rows(one.case["data"]), "steps": [(number, _with_broken_rows(holes)) for number, holes in one.case["steps"]]}
-        usual_ms = self._spent / len(self.examples)
-        try:
-            again = self._ask_about(_nudged(rows, 1, self._chance.random()), one.answers, max(LEAST_MS, SLOWER * usual_ms))
-        except _StuckError:
-            return False
-        return agree(again, one.answers, self._rule, one.scale, scenario=self.block.scenario)
+        good = [one for one in self.examples if id(one.case) not in hidden]
+        if len(good) < len(self.examples):
+            self.dropped["hidden"] += len(self.examples) - len(good)
+            self.examples = good
 
     def _even_out(self) -> None:
         """What a function changes in one example, or prints, is looked at in all of them.
@@ -2510,8 +2508,12 @@ def _nearly_biggest(numbers: list[float]) -> float:
     return sorted(numbers)[len(numbers) * 9 // 10] if numbers else 0.0
 
 
-def _is_without_numbers(answers: Answers) -> bool:
-    return not _measured(answers) and all(_mark(value) != "held" for _, value in answers)
+def _word(answers: Answers) -> str:
+    """An answer without numbers, which many examples may have: ``None``, ``True`` or "немає"."""
+    with contextlib.suppress(ValueError):  # 10 ** 5000
+        text = repr(answers)
+        return "" if any(map(str.isdigit, text)) or any(_mark(value) == "held" for _, value in answers) else text
+    return ""
 
 
 def _is_beyond(again: Answers, answers: Answers) -> bool:
