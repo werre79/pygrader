@@ -296,6 +296,27 @@ def test_printed_numbers() -> None:
     assert _measured([("ok", ("printed", "12.05.2026: -5, 0.5.", ""))]) == [0.5]
 
 
+@pytest.mark.parametrize(("line", "code"), [
+    ("f(integers(10**7, 10**9))", "def f(n): return n {} 2"),
+    ("f(integers(10**7, 10**9))", "def f(n): print('Половина:', n {} 2)"),
+    ("f(integers(10**7, 10**9))", "def f(n): return [n, {{'half': n {} 2}}]"),
+    ("f(lists(integers(10**9, 10**10), 1, 5), integers(1, 9))", "def f(xs, n): return n {} 2"),
+])
+def test_half_of_a_big_number(line: str, code: str) -> None:
+    """It is a millionth of the number, but whole numbers have to match exactly, and a fraction is no whole number."""
+    whole, broken = _record(line, code.format("//")), _record(line, code.format("/"))
+    assert _wrong(whole, code.format("/")) >= 30 and _wrong(broken, code.format("//")) >= 30
+    for right in ("1.0 * (n // 2)", "(n - n % 2) / 2", "(n - n % 2) * 0.1 * 5"):
+        assert _wrong(whole, code.replace("n {} 2", right).replace("{{", "{").replace("}}", "}")) == 0, right
+    assert _wrong(broken, code.replace("n {} 2", "n * 0.1 * 5").replace("{{", "{").replace("}}", "}")) == 0
+
+
+def test_whole_numbers_that_a_float_cannot_hold() -> None:
+    factorial = _record("f(integers(0, 25))", "import math\ndef f(n): return math.factorial(n)")
+    assert _wrong(factorial, "import math\ndef f(n): return math.gamma(n + 1)") == 0
+    assert _wrong(factorial, "def f(n):\n    r = 1.0\n    for i in range(n, 1, -1): r *= i / 3 * 3\n    return r") == 0
+
+
 def test_dates_and_versions_are_not_fractions() -> None:
     returned = Rule()
     for text in ("05.11.2026", "Дата: 05.11.2026.", "3.14.2", "192.168.0.1", "(1.10.3)", "v1.10.4-rc", "о 05.11.2026р."):

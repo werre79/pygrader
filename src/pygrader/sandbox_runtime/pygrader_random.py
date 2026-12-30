@@ -1657,6 +1657,8 @@ class Rule:
             return x == y
         if self.step:  # the teacher has said how exact the answer is
             return distance <= max(self.step, 1e-12 * size)
+        if isinstance(a, int) != isinstance(b, int) and _is_part(x, y):
+            return False
         return distance <= self.near * max(size, 1e-3 * scale)
 
     def _any_order(self, a: list[Any], b: list[Any], scale: float) -> bool:
@@ -1694,7 +1696,8 @@ class Rule:
     def _word(self, a: str, b: str, scale: float) -> bool:
         if a == b or not (_NUMBER.fullmatch(a) and _NUMBER.fullmatch(b)):
             return a == b
-        if a.removeprefix("-").isdecimal() and b.removeprefix("-").isdecimal():
+        whole = a.removeprefix("-").isdecimal(), b.removeprefix("-").isdecimal()
+        if all(whole) or (any(whole) and _is_part(float(a), float(b))):
             return False  # 09:05 is not 9:5
         return self._alike(a, b, scale) or self._numbers(float(a), float(b), scale)
 
@@ -1713,6 +1716,11 @@ class Rule:
             if not (alike or (exact and self._numbers(*numbers, scale))):
                 return False
         return True
+
+
+def _is_part(whole: complex, broken: complex) -> bool:
+    """A half of a million is only a millionth of it, but ``n / 2`` is not ``n // 2``. Rounding makes less of a mistake."""
+    return abs(whole - broken) >= 0.25 and abs(whole) < 1e12
 
 
 def _opened(value: Any) -> tuple[str, Any]:
