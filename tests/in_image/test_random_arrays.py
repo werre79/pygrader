@@ -271,7 +271,7 @@ def test_order_of_equal_items(code: str, dropped: bool) -> None:
         "p.sort_values().round(3).tolist()", "np.maximum(s, 60)", "Own().rank(s), Own().argmax(s)", "np.array([True, False]) == s[:2].astype(bool)",
         "pd.cut(s, [0, 59.9, 100], labels=['F', 'C']).tolist()", "pd.cut(rows.total, 3, labels=False).tolist()", "np.digitize(t, [60])", "np.histogram(s, 'auto')[0].sum()", "np.histogram(t)[0].sum()",
         "np.searchsorted(['a', 'c'], rows.name)", "p.between(50, 70).tolist()", "rows.query('total > 50.5').name.tolist()", "rows.query('name == \"a\" or name == @low').name.tolist()",
-        "p.nunique(dropna=False) > 1", "np.unique(t).size", "rows.value_counts('name').size", "(two := pd.concat([rows, rows])).drop_duplicates(inplace=True) or two.name.tolist()",
+        "p.nunique(dropna=False) > 1", "np.unique(t).size", "np.argmax(a=t)", "rows.value_counts('name').size", "(two := pd.concat([rows, rows])).drop_duplicates(inplace=True) or two.name.tolist()",
         "pd.cut(pd.to_datetime(['2026-01-01', '2026-01-05', '2026-01-09']), 2, labels=False).tolist()", "p.astype(str).between('5', '6').size", "Own().unique(s)", "Own().between(s, 60)", "s.mean() in s, np.mean(s) not in s, s.mean() is None",
     )),
 ])
@@ -385,6 +385,7 @@ def test_comparison_gives_what_it_always_gives() -> None:
     for sign, a, b in (("LtE", 0.3, column), ("GtE", column, 0.3), ("Eq", column, column * 1), ("Eq", column, np.array([0.3, 5]))):
         same = edges.near(sign, a, b)
         assert isinstance(same, pd.Series) and same.index.tolist() == ["a", "b"] and same["a"]
+    assert edges.near("Lt", np.array([1.0001, 1e-5]), np.array([1.0002, 2e-5])).tolist() == [True, True]  # these are not alike
     with pytest.raises(ValueError, match="identically-labeled"):
         edges.near("Eq", column, column[::-1])
     level = edges._level_array(table)

@@ -436,10 +436,16 @@ SCORE, WHOLE = "score = lambda row: 0.3 * row[1] + 0.7 * row[2]", "score = lambd
         ("sum(y > 0 for y in [y for y in (0.3 * a + 0.7 * b, 1) if 60 <= y < 75]) > 0", "600 <= 3 * a + 7 * b < 750"), ("0.3 * a + 0.7 * b in (60, 75)", "3 * a + 7 * b == 600"),
         ("0.3 * a + 0.7 * b not in {60: 1}", "3 * a + 7 * b != 600"), ("60 <= max(0.3 * a + 0.7 * b, 1) < 75", "600 <= 3 * a + 7 * b < 750"),
         ("(lambda s: s >= 60)(0.3 * a + 0.7 * b)", "3 * a + 7 * b >= 600"), ("(1, 'FC'[bisect([60], 0.3 * a + 0.7 * b)])\nfrom bisect import bisect", "(1, 'FC'[3 * a + 7 * b >= 600])"),
-        ("good(0.3 * a + 0.7 * b)\ngood = lambda s: s >= 60", "3 * a + 7 * b >= 600"),
+        ("(1, 'FC'[bisect_right([60], 0.3 * a + 0.7 * b)])\nfrom bisect import bisect_right", "(1, 'FC'[3 * a + 7 * b >= 600])"),
+        ("good(0.3 * a + 0.7 * b)\ngood = lambda s: s >= 60", "3 * a + 7 * b >= 600"), ("(lambda s: s - 60 >= 0)(0.3 * a + 0.7 * b)", "3 * a + 7 * b >= 600"),
         ("0.3 * a + 0.7 * b - 60 >= 0", "3 * a + 7 * b >= 600"), ("0 > 0.3 * a - (60 - 0.7 * b)", "3 * a + 7 * b < 600"), ("0.0 == (s := 0.3 * a + 0.7 * b) - int(s)", "(3 * a + 7 * b) % 10 == 0"),
         ("len({0.3 * a + 0.7 * b, 60})", "len({3 * a + 7 * b, 600})"),
     )),
+    *((MARKS, f"def f(a, b):\n    {code}\n    return False", "def f(a, b): return 3 * a + 7 * b >= 600") for code in (
+        "for _ in 'x' * (0.3 * a + 0.7 * b - 60 >= 0): return True", "match 0.3 * a + 0.7 * b - 60 >= 0:\n        case True: return True", "match a:\n        case _ if 0.3 * a + 0.7 * b - 60 >= 0: return True",
+    )),
+    ("f(one_of([(1, 31), (4, 29), (46, 1)], [(1, 1)], [(2, 2), (3, 3)]))", "def f(rows): return len({0.4 * a + 0.6 * b for a, b in rows}) > 1", "def f(rows): return len({2 * a + 3 * b for a, b in rows}) > 1"),
+    ("f(one_of(2, 1, 3))", "def f(n): return n // 0.4", "def f(n): return [2, 5, 7][n - 1]"),
     *(("f(one_of(3, 1, 2))", f"def f(n): return {code}\nfrom decimal import Decimal", f"def f(n): return {right}") for code, right in (
         ("n * 0.1 % 0.1 == 0", "True"), ("n / 10 // 0.1", "n"), ("divmod(n / 10, 0.1)", "(n, 0)"), ("Decimal(1) / n * n == 1", "True"), ("bisect_left([0.1, 0.2, 0.3], n * 0.1, 1)\nfrom bisect import bisect_left", "[1, 1, 1, 2][n]"),
     )),
@@ -721,11 +727,34 @@ def test_columns_that_are_too_narrow(text: str) -> None:
     ("f(lists(integers(1, 9), 1, 5))", "def extend(some):\n    some.add(100)\n    return sum(some)\ndef f(xs): return extend(set(xs))"),
     ("f(lists(integers(1, 9), 1, 5))", "def f(xs):\n    left, n = set(xs), 0\n    while True:\n        try: left.pop()\n        except KeyError: return n\n        n += 1"),
     ("f(lists(integers(1, 9), 1, 5), lists(integers(1, 9), 1, 5))", "def f(xs, ys): return max(set(xs), set(ys), key=lambda some: sorted(some))"),
+    ("f(lists(integers(1, 9), 1, 5), lists(integers(1, 9), 1, 5))", "def f(xs, ys): return type(max(set(xs), set(ys), key=len)) is set"),
+    ("f(integers(1, 99))", "class Table: small = [n for n in range(9) if 0 < abs(n) < 5]\ndef f(n: int): return f.__annotations__['n'](n) in Table.small"),
+    ("f(integers(1, 99))", "def f(n): return Decimal(10) ** 50 < Decimal(10) ** 50 + n * Decimal(10) ** 25"),
+    ("f(integers(1, 99))", "def f(n): return [n, 1] < [n, 1, 2], [n, 1, 2] > [n, 1], [n, n + 1] == [n, n + 1, 0]"),
+    ("f(integers(1, 99))", "def f(n): return repr(float('inf') // n), repr(float('nan') // n), repr(n * 2.0 // 1), repr(Decimal(n) // 1)"),
+    ("f(integers(1, 99))", "class Ticket:\n    def __init__(self, n): self.n = n\n    def is_integer(self): return self.n % 2 == 0\ndef f(n): return Ticket(n).is_integer()"),
+    ("f(integers(1, 99))", "import heapq\ndef f(n):\n    try: return heapq.nlargest()\n    except TypeError: return n"),
+    ("f(integers(1, 99))", "class Pile(list):\n    def sort(self): return self\ndef f(n): return Pile([n]).sort()"),
+    ("f(integers(1, 99))", "def f(n):\n    try: return Decimal(n) / 2 % 0\n    except InvalidOperation: return n"),
+    ("f(integers(1, 99))", "def f(n):\n    try: return Decimal(n) / 2 % 0.5\n    except TypeError as error: return str(error)"),
+    ("f(integers(1, 99))", "def f(n): return str(n * 5 // 5), (10 ** 17 + n) // 10, (10 ** 17 + n) % 10, str(n / 2 % 0.5)"),
 ])
 def test_what_is_no_chance(line: str, code: str) -> None:
     """The trial run changes nothing in these programs that somebody could see."""
     record = _record(line, f"from decimal import *\n{code}")
     assert not record.dropped and len(record.examples) > 50
+
+
+def test_usual_run_of_a_reference_compares_in_the_usual_way(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Only the run that asks about rounding pays for these questions."""
+    program = types.ModuleType("solution")
+    exec(edges.compiled("def f(xs): return [x % 3 for x in sorted(xs) if x > sum(xs) / len(xs)]", "solution.py"), vars(program))  # noqa: S102
+    for name in ("near", "split", "share", "ranked"):
+        monkeypatch.setattr(builtins, f"_pygrader_{name}", None)
+    assert program.f([5, 1, 6]) == [2, 0]
+    monkeypatch.setattr(builtins, "_pygrader_close", True)
+    with pytest.raises(TypeError):
+        program.f([5, 1, 6])
 
 
 def test_files_of_a_reference_are_watched_once(monkeypatch: pytest.MonkeyPatch) -> None:
