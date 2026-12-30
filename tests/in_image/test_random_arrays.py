@@ -211,6 +211,31 @@ def test_where_the_reference_rounds_arrays(code: str, dropped: bool) -> None:
     assert bool(record.dropped["edge"]) is dropped and record.dropped.total() == record.dropped["edge"] and len(record.examples) >= 40
 
 
+@pytest.mark.parametrize(("code", "dropped"), [
+    *((code, True) for code in (
+        "np.argsort(a)[:4]", "a.argsort()[-4:]", "np.argsort(-a)[:4]", "np.argsort(a.tolist())[:4]", "rows.sort_values('mark')['name'].tolist()[-4:]",
+        "rows.sort_values(by=['mark'], ascending=False)['name'].tolist()", "rows.set_index('name')['mark'].sort_values().index.tolist()", "list(set(a.tolist()))",
+    )),
+    *((code, False) for code in (
+        "np.sort(a)", "a[np.argsort(a)]", "np.argsort(a, kind='stable')", "a.argsort(kind='stable')", "np.argsort(np.array([a, a]), axis=1).shape",
+        "rows.sort_values('mark', kind='stable')['name'].tolist()", "rows.sort_values(['mark', 'name'])['name'].tolist()", "rows.sort_values('mark')['mark'].tolist()",
+        "Own().argsort(a), Own().sort_values(a)", "np.unique(a)", "np.array(sorted(set(a.tolist())))",
+    )),
+])
+def test_order_of_equal_items(code: str, dropped: bool) -> None:
+    """``np.argsort(a)`` promises no order of equal numbers, and a right program may have another one."""
+    own = "class Own:\n    def argsort(self, a): return a[:1]\n    def sort_values(self, a): return a[:2]\n"
+    names = "rows = pd.DataFrame({'mark': a, 'name': list('abcdefghijklmnopqrstuvwxyz'[:len(a)])})"
+    program = types.ModuleType("solution")
+    exec(edges.compiled(f"import numpy as np\nimport pandas as pd\n{own}def f(a):\n    {names}\n    return {code}", "solution.py"), vars(program))  # noqa: S102
+    record = Record(Block("f(np.array(lists(integers(0, 99), 2, 8)))", ["f"], 1), "seed", 60, program, 5000, lambda: 0.0, move=edges.move)
+    if "set(a" in code and dropped:
+        with pytest.raises(LineError, match="порядк"):
+            record.make()
+    else:
+        assert bool(record.make().dropped["order"]) is dropped and record.dropped.total() == record.dropped["order"] and len(record.examples) >= 30
+
+
 def test_labels_that_are_whole_numbers() -> None:
     """``value_counts()`` gives its index a name: it holds marks or years, and not the numbers of rows."""
     marks = pd.Series([3, 5, 3, 4], name="mark")

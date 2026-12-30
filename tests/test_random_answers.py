@@ -375,6 +375,41 @@ def test_where_the_reference_rounds(line: str, reference: str, dropped: int) -> 
     assert _wrong(record, code) == 0 and edges.edge(0.5, True) == 0.5
 
 
+WALKS = [
+    "return list(set(xs))", "return [x for x in set(xs)]", "return [*{*xs}, 1]", "return (str(x) for x in frozenset(xs))", "return ' '.join({str(x) for x in xs})",
+    "return [x for _, x in enumerate(set(xs))]", "a, *b = {*xs, -1, 200}; return a, b", "return next(iter({*xs, 7}))", "return sorted(set(xs), key=lambda x: 0)",
+    "out = []\n    for x in set(xs): out.append(x)\n    return out", "left, out = set(xs), []\n    while left: out.append(left.pop())\n    return out",
+    "out = []; out.extend(set(xs)); return out", "return list(dict.fromkeys(set(xs)))", "return list(zip(set(xs), range(100)))", "return max(set(xs), key=lambda x: 0, default=0)",
+]
+
+
+@pytest.mark.parametrize("code", WALKS)
+def test_order_of_a_set_is_no_answer(code: str) -> None:
+    """``list(set(xs))``: Python promises no order there, and ``dict.fromkeys(xs)`` of a right program has another one."""
+    with pytest.raises(LineError, match=r"порядк.* sorted\(") as caught:
+        _record("xs = lists(integers(0, 99), 0, 6)\nf(xs)", f"def f(xs):\n    {code}")
+    assert caught.value.line == 2
+
+
+@pytest.mark.parametrize("code", [
+    "return sorted(set(xs))", "return set(xs)", "return {x: xs.count(x) for x in set(xs)}", "return sum(set(xs)) / 7", "return sum(x / 7 for x in set(xs))", "return max({0, *xs})",
+    "return [x for x in xs if x in set(xs)]", "return list({x: 1 for x in xs})", "xs = list(xs); return [xs.pop() for _ in xs[:]]", "return [*set(xs)] == 5",
+    "left = set(xs)\n    while left: left.pop()\n    return len(left)",
+])
+def test_order_of_a_set_that_does_not_matter(code: str) -> None:
+    record = _record("f(lists(integers(0, 99), 0, 6))", f"def f(xs):\n    {code}")
+    assert not record.dropped and len(record.examples) == 100
+
+
+def test_two_answers_that_are_as_good() -> None:
+    """The most frequent number: where two are, nobody can say which one is right, and all the others are asked about."""
+    record = _record("f(lists(integers(0, 3), 1, 12))", "def f(xs): return max(set(xs), key=xs.count)")
+    assert 10 < record.dropped["order"] == record.dropped.total() < 50
+    for right in ("def f(xs): return max(xs, key=xs.count)", "from collections import Counter\ndef f(xs): return Counter(xs[::-1]).most_common(1)[0][0]"):
+        assert _wrong(record, right) == 0
+    assert _wrong(record, "def f(xs): return min(xs, key=xs.count)") > 20
+
+
 def test_numbers_are_as_they_were_after_a_failure() -> None:
     ways: list[int] = []
     record = Record(Block("f(integers(0, 9))", ["f"], 1), "seed", 10, _program("def f(n): return n"), 1000, lambda: 0.0, move=ways.append)

@@ -1,8 +1,9 @@
-"""For the trial run: where the reference cuts a number off or rounds it, a trifle can change its answer.
+"""For the trial run: what the reference has decided by chance, so that another right program can have another answer.
 
 ``int(price * 0.57)`` is 56 for 100, because 100 * 0.57 is 56.99999999999999, and ``price * 57 // 100`` is 57 in a program
-that is right. So the judge asks the reference again with such numbers a trifle bigger and a trifle smaller, see ``move``,
-and does not take the examples where the answer changes. ``round`` is a function, the judge replaces it itself.
+that is right. ``list(set(xs))`` has the numbers in an order that nobody has promised. So the judge asks the reference
+again with such numbers a trifle bigger or smaller, and with such an order turned round, see ``move``. It does not take
+the examples where the answer changes. ``round`` is a function, the judge replaces it itself.
 """
 
 from __future__ import annotations
@@ -12,24 +13,29 @@ import builtins
 import contextlib
 import decimal
 import importlib.machinery
+import sys
 import types
 from typing import Any
 
+AS_IS, UP, DOWN, TURNED, STABLE = 0, 1, -1, 2, 3  # what the judge asks for: DOWN turns the order as well
 TRIFLE = 2.0**-46  # of the number: more than a right program loses by rounding
 CUTS = ("int", "floor", "ceil", "trunc", "fix", "rint")
-_EDGE = "_pygrader_edge"
+WALKS = (  # they go through what they get, and the order may be seen in what they give
+    "list", "tuple", "enumerate", "zip", "map", "filter", "iter", "max", "min", "sorted", "join", "extend", "fromkeys", "deque", "Counter",
+    "reduce", "chain", "islice", "accumulate", "combinations", "permutations", "product",
+)  # fmt: skip
 
-_way = 0
+_way = AS_IS
 
 
 def move(way: int) -> None:
-    """From now on these numbers are a trifle bigger (1), smaller (-1) or as they are (0)."""
+    """From now on numbers and orders are as this ``way`` says."""
     global _way
     _way = way
 
 
 def watch(folder: str) -> None:
-    """The files of the reference are compiled with ``edge`` in every such place."""
+    """The files of the reference are compiled with a call in every such place."""
     loader: Any = importlib.machinery.SourceFileLoader
     source_to_code = loader.source_to_code
     if source_to_code.__module__ == __name__:
@@ -44,7 +50,7 @@ def watch(folder: str) -> None:
 
 
 def compiled(source: Any, path: str) -> types.CodeType:
-    vars(builtins)[_EDGE] = edge
+    vars(builtins).update({f"_pygrader_{one.__name__}": one for one in (edge, walk, take, ties)})
     tree = ast.parse(source, path)
     with contextlib.suppress(RecursionError):  # a sum of a thousand numbers
         tree = _Edges().visit(tree)
@@ -53,7 +59,7 @@ def compiled(source: Any, path: str) -> types.CodeType:
 
 def edge(value: Any, always: bool) -> Any:
     """This number a trifle away. Not one that is whole, ``int(6 / 2)``: every program has it, unless a half is rounded there."""
-    if not _way:
+    if _way not in (UP, DOWN):
         return value
     if type(value) in (list, tuple):  # "%.2f %.2f" % (a, b)
         return type(value)(edge(one, always) for one in value)
@@ -65,41 +71,100 @@ def edge(value: Any, always: bool) -> Any:
     return value
 
 
+def walk(value: Any) -> Any:
+    """A set to go through: ``for x in set(xs)``."""
+    return list(value)[::-1] if _way in (DOWN, TURNED) and isinstance(value, (set, frozenset)) else value
+
+
+def take(value: Any) -> Any:
+    """``value.pop()``: a set gives any of its items."""
+    if _way in (DOWN, TURNED) and isinstance(value, set) and value:
+        last = list(value)[-1]
+        value.remove(last)
+        return last
+    return value.pop()
+
+
+def ties(sort: Any, *args: Any, **named: Any) -> Any:
+    """``np.argsort(a)`` and ``rows.sort_values("price")`` leave equal items in any order: here in the old one, or turned."""
+    of, turn = getattr(sort, "__self__", None), slice(None, None, -1 if _way in (DOWN, TURNED) else None)
+    if _way == AS_IS or {"kind", "stable", "inplace", "axis"} & named.keys():
+        return sort(*args, **named)
+    if type(of).__module__.partition(".")[0] == "pandas" and sort.__name__ == "sort_values":
+        by = named.get("by", args[0] if args else "")
+        if not isinstance(by, list) or len(by) == 1:  # pandas keeps the order of equal rows when there are several columns
+            return of[turn].sort_values(*args, **named, kind="stable")
+    elif (numpy := sys.modules.get("numpy")) is not None and (sort is numpy.argsort or isinstance(of, numpy.ndarray)):
+        [numbers, *more] = [of, *args] if isinstance(of, numpy.ndarray) else args
+        if not more and type(numbers) in (list, tuple, numpy.ndarray) and numpy.ndim(numbers) == 1:
+            places = numpy.asarray(numbers)[turn].argsort(kind="stable")
+            return len(numbers) - 1 - places if turn.step else places
+    return sort(*args, **named)
+
+
 class _Edges(ast.NodeTransformer):
     def visit_Call(self, node: ast.Call) -> ast.AST:
         given = " ".join(ast.unparse(one) for one in (*node.args, *node.keywords))
         self.generic_visit(node)
         of, name = (node.func.value, node.func.attr) if isinstance(node.func, ast.Attribute) else (None, getattr(node.func, "id", ""))
         if name in CUTS and len(node.args) == 1:
-            node.args = [_at_edge(node.args[0], name == "rint" or _adds_half(node.args[0]))]
+            node.args = [_call(edge, node.args[0], name == "rint" or _adds_half(node.args[0]))]
         elif name == "format" and (of is None or ":" in _text(of)):  # ``format(x, ".2f")``, ``"{:.2f}".format(x)``
-            node.args = [_at_edge(one, True) for one in node.args]
+            node.args = [_call(edge, one, True) for one in node.args]
             for one in node.keywords:
-                one.value = _at_edge(one.value, True)
+                one.value = _call(edge, one.value, True)
         elif isinstance(node.func, ast.Attribute) and name == "astype" and "int" in given.lower():
-            node.func.value = _at_edge(node.func.value, False)
+            node.func.value = _call(edge, node.func.value, False)
         elif isinstance(node.func, ast.Attribute) and name == "quantize" and ("HALF" in given or "ROUND_" not in given):
-            node.func.value = _at_edge(node.func.value, True)
+            node.func.value = _call(edge, node.func.value, True)
+        elif name in WALKS:
+            node.args = [_call(walk, one) for one in node.args]
+        elif of is not None and name == "pop" and not given:
+            return _call(take, of)
+        elif of is not None and name in ("argsort", "sort_values"):
+            node.func, node.args = ast.copy_location(ast.Name("_pygrader_ties", ast.Load()), node), [node.func, *node.args]
         return node
 
     def visit_FormattedValue(self, node: ast.FormattedValue) -> ast.AST:
         self.generic_visit(node)
         if node.format_spec is not None:
-            node.value = _at_edge(node.value, True)
+            node.value = _call(edge, node.value, True)
         return node
 
     def visit_BinOp(self, node: ast.BinOp) -> ast.AST:
         self.generic_visit(node)
         if isinstance(node.op, ast.Mod) and _text(node.left):  # "%.2f" % x
-            node.right = _at_edge(node.right, True)
+            node.right = _call(edge, node.right, True)
+        return node
+
+    def visit_Starred(self, node: ast.Starred) -> ast.AST:
+        self.generic_visit(node)
+        if isinstance(node.ctx, ast.Load):
+            node.value = _call(walk, node.value)
+        return node
+
+    def visit_For(self, node: ast.For) -> ast.AST:
+        self.generic_visit(node)
+        node.iter = _call(walk, node.iter)
+        return node
+
+    def visit_comprehension(self, node: ast.comprehension) -> ast.AST:
+        self.generic_visit(node)
+        node.iter = _call(walk, node.iter)
+        return node
+
+    def visit_Assign(self, node: ast.Assign) -> ast.AST:
+        self.generic_visit(node)
+        if any(isinstance(one, (ast.Tuple, ast.List)) for one in node.targets):  # a, b = {1, 2}
+            node.value = _call(walk, node.value)
         return node
 
 
-def _at_edge(node: ast.expr, always: bool) -> ast.expr:
+def _call(function: Any, node: ast.expr, *more: bool) -> ast.expr:
     if isinstance(node, ast.Starred):
-        node.value = _at_edge(node.value, always)
+        node.value = _call(function, node.value, *more)
         return node
-    call = ast.Call(ast.Name(_EDGE, ast.Load()), [node, ast.Constant(always)], [])
+    call = ast.Call(ast.Name(f"_pygrader_{function.__name__}", ast.Load()), [node, *map(ast.Constant, more)], [])
     return ast.copy_location(call, node)
 
 

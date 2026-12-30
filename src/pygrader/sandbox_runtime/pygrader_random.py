@@ -73,6 +73,10 @@ MAX_MOVED = 10_000  # calls of ``round`` in one record: each is a question of th
 LONG_TEXT = 40
 FRUITLESS_TRIES, FRUITLESS_ITEMS = 400, 1_000_000  # after so many without a new example there are no others
 TINY = 2.0**-40  # a change of a number that must not change the answer
+ORDER = (
+    "відповідь еталона залежить від порядку, якого Python не обіцяє: так стоять елементи множини (set) і рівні елементи після argsort чи "
+    "sort_values. Правильна програма може мати інший. Порівнюйте в останньому рядку sorted(...) чи set(...) або опишіть дані без повторів"
+)
 SLOWER, LEAST_MS = 20, 150.0  # the reference is stuck when it thinks so many times longer than before, and at least so long
 HUGE = 1e12  # an answer so many times bigger than the data is what rounding has left in place of a zero
 
@@ -2125,6 +2129,8 @@ class Record:
             self.stopped = "few"
         if not self.examples:
             self.dropped += self._emptied
+        if self.dropped["order"] > len(self.examples):
+            raise LineError(block.last_line, ORDER)
         self._drop_hidden()
         self._even_out()
         self._drop_huge()
@@ -2266,7 +2272,13 @@ class Record:
             ends = block.ends if any(_is_beyond(again, answers) for again in moved) else {}
             moved = [*ask_moved(ends), *ask_moved(dict.fromkeys(ends, 0))]
         if not all(map(good, moved)) or hides_something():
-            return "edge" if good(ask(block, case, self.program, answers)) else "unstable", 0.0
+            if not good(ask(block, case, self.program, answers)):
+                return "unstable", 0.0
+            for way in (2, 3):  # only the order of sets and of equal items
+                with self._moving(way):
+                    if not good(self._ask_about(case, answers, limit_ms)):
+                        return "order", 0.0
+            return "edge", 0.0
         for again in moved:
             if len(others := sorted(_measured(again))) == len(numbers):
                 change = max([change, *(abs(a - b) for a, b in zip(numbers, others, strict=True))])
@@ -2286,7 +2298,11 @@ class Record:
 
     @contextlib.contextmanager
     def _moving(self, way: int) -> Iterator[None]:
-        """Meanwhile ``round``, ``int`` and others get a trifle bigger or smaller numbers: 0.125 is rounded in two ways."""
+        """Meanwhile ``round``, ``int`` and others get a trifle bigger or smaller numbers: 0.125 is rounded in two ways.
+
+        See ``pygrader_edges.py``: with -1 and 2 the program also goes through its sets the other way round, and with 1
+        and 3 equal items stay in their order when they are sorted.
+        """
         numpy, pandas = sys.modules.get("numpy"), sys.modules.get("pandas")
         places: list[tuple[Any, str]] = [(builtins, "round")]
         if numpy is not None:
@@ -2294,7 +2310,7 @@ class Record:
         if pandas is not None:
             places += [(pandas.Series, "round"), (pandas.DataFrame, "round")]
         with pytest.MonkeyPatch.context() as patch:
-            for owner, name in places if self.moved < MAX_MOVED else ():
+            for owner, name in places if self.moved < MAX_MOVED and way in (1, -1) else ():
                 patch.setattr(owner, name, self._moved(getattr(owner, name), way, patch))
             self._move(way)
             try:

@@ -433,8 +433,12 @@ def test_memory_of_earlier_calls_counts(tmp_path: Path) -> None:
 
 
 def test_order_of_sets_is_another_one_in_the_second_run(tmp_path: Path) -> None:
-    trial = Trial(tmp_path, "f(sets(texts('abcdefgh', 3), 5))", "def f(words): return ' '.join(words)")
-    assert trial.made["random"]["0"]["examples"] > 50 and trial.again["random"]["0"]["wrong"] > 50
+    """What only the first run looks for is not all: ``hash`` of a text is another one in every process too."""
+    trial = Trial(tmp_path, "f(lists(texts('abcdefgh', 3), 1, 5))", "def f(words): return min(words, key=hash)")
+    assert trial.made["random"]["0"]["examples"] > 50 and not trial.made["random"]["0"]["dropped"] and trial.again["random"]["0"]["wrong"] > 30
+    walks = Trial(tmp_path / "walks", "f(sets(texts('abcdefgh', 3), 5))\n\ng(sets(integers(0, 9), 2, 5))", "def f(words): return ' '.join(words)\ndef g(xs): return list(xs)")
+    for made in walks.made["random"].values():
+        assert made["line"] in (1, 3) and "порядку, якого Python не обіцяє" in made["error"]
 
 
 def test_a_lot_of_output(tmp_path: Path) -> None:
