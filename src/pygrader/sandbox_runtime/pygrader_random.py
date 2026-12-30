@@ -30,6 +30,7 @@ import hashlib
 import importlib
 import io
 import itertools
+import marshal
 import math
 import operator
 import random
@@ -276,7 +277,7 @@ class lists(Data):
             try:
                 hash(key := item)
             except TypeError:  # a list
-                key = repr(item)
+                key = _text(item)
             misses += 1
             if key not in seen:
                 seen.add(key)
@@ -539,6 +540,32 @@ class _Noted(ast.NodeTransformer):
         return note
 
 
+class _Lent(ast.NodeTransformer):
+    """Has the data that the program gets go through ``_Lender``: ``find(_lent("xs", xs), x)``."""
+
+    def __init__(self, block: Block, given: AbstractSet[str]) -> None:
+        self.uses, self.program, self.asks = frozenset(block.uses), block.program | given, False
+
+    def visit_Call(self, node: ast.Call) -> ast.AST:
+        first: ast.AST = node
+        while isinstance(first, (ast.Call, ast.Attribute, ast.Subscript)):  # ``s`` of ``s.items(1)[0].first``
+            first = first.func if isinstance(first, ast.Call) else first.value
+        asks = isinstance(first, ast.Name) and first.id in self.program
+        given = [*node.args, *(one.value for one in node.keywords)]
+        asks = asks or any(isinstance(one, ast.Name) and one.id in self.uses for one in given)  # ``sorted(rows, key=f)``
+        node.func = self.visit(node.func)
+        before, self.asks = self.asks, self.asks or asks
+        node.args = [self.visit(one) for one in node.args]
+        node.keywords = [self.visit(one) for one in node.keywords]
+        self.asks = before
+        return node
+
+    def visit_Name(self, node: ast.Name) -> ast.AST:
+        if self.asks and isinstance(node.ctx, ast.Load) and node.id not in self.uses:
+            return _parsed(f"_lent({node.id!r}, {node.id})")
+        return node
+
+
 class _Line:
     """Code that asks the program: ``tree`` has a name in place of every part that is data."""
 
@@ -551,7 +578,11 @@ class _Line:
         self.holes = holes.found
         block.lines.update(dict.fromkeys((name for name, _ in self.holes), block.line + node.lineno - 1))
         self.data = _names(self.tree) - block.program  # also names of functions and modules of Python
-        self.code = block.compiled(copy.deepcopy(self.tree), "eval" if isinstance(self.tree, ast.expr) else "exec")
+        self.compile(block, self.tree)
+
+    def compile(self, block: Block, tree: Any) -> None:
+        tree = _Lent(block, self.given | self.changed).visit(copy.deepcopy(tree))
+        self.code = block.compiled(tree, "eval" if isinstance(tree, ast.expr) else "exec")
 
     @property
     def constant(self) -> ast.expr | None:
@@ -567,9 +598,9 @@ class _Line:
 
 
 class Block:
-    """The lines of one check. ``uses`` are the names that it takes from the program."""
+    """The lines of one check. ``uses`` are the names that it takes from the program. For ``live`` see ``_Lender``."""
 
-    def __init__(self, text: str, uses: Sequence[str], line: int) -> None:
+    def __init__(self, text: str, uses: Sequence[str], line: int, live: Iterable[str] | None = None) -> None:
         self.text, self.uses, self.line = text, tuple(uses), line
         *before, last = ast.parse(text).body
         assert isinstance(last, ast.Expr)
@@ -603,16 +634,18 @@ class Block:
         self.seen: set[str] = set()  # data that the program has got, and may have changed
         for node in before:
             self._sort(node)
-        answers = self.program | self.seen
-        self.condition = not self.scenario and self.raises is None and _is_condition(value, answers)
-        self.unit = max(_unit(action, answers) for action in actions)
+        self.condition = not self.scenario and self.raises is None and _is_condition(value, self.program)
+        self.unit = max(_unit(action, self.program | self.seen) for action in actions)
         if self.script:
             actions = []
             self._prepared.append(("_typed", self.compiled(_Values().visit(value), "eval")))
         self.actions = [_Line(self, action) for action in actions]
         self.questions: list[ast.expr] = []  # of a condition to the program
         if self.condition:
-            self.actions[0].code = self.compiled(_Noted(self).visit(copy.deepcopy(self.actions[0].tree)), "eval")
+            self.actions[0].compile(self, _Noted(self).visit(copy.deepcopy(self.actions[0].tree)))
+        self.told = set().union(*(self._told(action) for action in actions), *(_compared(line.tree, self.program) for line in self.asked))
+        self.live = None if live is None else self.told.union(live)
+        self.touched: set[str] = set()  # data that the reference changes
         self._drop_what_nobody_needs()
         lines = [*self.repeated, *self.asked, *self.actions]
         self.biggest = _biggest(filter(_is_number, (number for one in lines for number in _constants(one.tree))))
@@ -625,6 +658,18 @@ class Block:
             for name in one.given
             if one.constant is not None and givers[name] == 1
         }
+
+    def _told(self, node: ast.expr) -> set[str]:
+        """Data that the last line shows as they are in the end: ``xs`` of ``add(xs, 5), xs``."""
+        found, items = _compared(node, self.program), [node]
+        for one in items:
+            if isinstance(one, (ast.Tuple, ast.List, ast.Set)):
+                items += one.elts
+            elif isinstance(one, ast.Dict):
+                items += one.values
+            elif isinstance(one, ast.Name):
+                found.add(one.id)
+        return found
 
     def _drop_what_nobody_needs(self) -> None:
         for line in [*self.repeated]:
@@ -739,6 +784,23 @@ def _has_function(node: ast.AST) -> bool:
     return any(isinstance(n, ast.Lambda) for n in ast.walk(node))
 
 
+def _compared(node: ast.AST, program: AbstractSet[str]) -> set[str]:
+    """Data that a line looks at to see what the program has made of them: ``xs == old``, ``ys is not xs``.
+
+    ``unpack(pack(xs)) == xs`` is not one of these, it says what the answer has to be.
+    """
+    found = set()
+    for one in ast.walk(node):
+        if isinstance(one, ast.Compare):
+            for a, how, b in zip([one.left, *one.comparators], one.ops, one.comparators, strict=False):
+                for name, other in ((a, b), (b, a)):
+                    alone = isinstance(how, (ast.Eq, ast.NotEq)) and not _names(other) & program
+                    same = isinstance(how, (ast.Is, ast.IsNot)) and not isinstance(other, ast.Constant)
+                    if isinstance(name, ast.Name) and (alone or same):
+                        found.add(name.id)
+    return found
+
+
 def _is_condition(node: ast.expr, answers: AbstractSet[str]) -> bool:
     """Whether the line says how an answer has to be: ``0 <= i <= len(xs)``, but not ``Point(1) == Point(2)``.
 
@@ -805,7 +867,7 @@ def _is_big(value: Any) -> bool:
 def _as_code(value: Any) -> ast.expr:
     text = _code(value)
     # A name may be any text; only numbers sometimes need brackets: ``(-5) ** 2``.
-    return _parsed(text) if isinstance(value, (int, float, complex)) else ast.Name(text, ast.Load())
+    return _parsed(text) if isinstance(value, (int, float, complex)) and len(text) < MAX_SHOWN else ast.Name(text, ast.Load())
 
 
 def _code(value: Any) -> str:
@@ -840,7 +902,15 @@ def _code(value: Any) -> str:
         first, *rest = (getattr(value, "__module__", None) or kind.__module__).split(".")
         first = next((short for short, full in LIBRARIES.items() if full == first), first)
         return ".".join([*([] if first == "builtins" else [first, *rest]), name])
-    return repr(value)
+    return _text(value)
+
+
+def _text(value: Any) -> str:
+    """``repr``, but Python refuses to write a number of more than 4300 digits."""
+    try:
+        return repr(value)
+    except ValueError:
+        return _shown(value)
 
 
 def _size(value: Any) -> int:
@@ -848,7 +918,7 @@ def _size(value: Any) -> int:
     if value is None or isinstance(value, bool):
         return 1
     if isinstance(value, (int, float, complex)):
-        text = repr(value)
+        text = _text(value)
         return len(text) + (text[0] == "-")
     if isinstance(value, (str, bytes)):
         return 1 + 2 * len(value)
@@ -1046,6 +1116,33 @@ def _called(value: Any) -> str:
 _FUNCTIONS = (types.FunctionType, types.BuiltinFunctionType, types.MethodType, functools.partial)
 
 
+class _Lender:
+    """The program gets copies of the data. What it does with them is its own business: it may take a list apart.
+
+    Only the data in ``live`` are given as they are, as Python does it. That is what the line shows after the program
+    has had it, ``add(xs, 5), xs``, and what the reference changes, where the answers depend on that: ``sort(xs)``.
+    """
+
+    def __init__(self, live: AbstractSet[str] | None) -> None:
+        self.live = live  # ``None``: all the data
+        self.copies: dict[str, Any] = {}  # the last one of each
+        self._given: dict[tuple[str, int], tuple[Any, bytes]] = {}  # with what was in it
+
+    def __call__(self, name: str, value: Any) -> Any:
+        objects: dict[int, Any] = {}  # of the program: they stay what they are
+        if not _can_change(value) or not (now := _frozen(value, objects)):
+            return value
+        if self.live is not None and name not in self.live:
+            if name not in self.copies or self._given[name, id(self.copies[name])][1] != now or _frozen(self.copies[name]) != now:
+                self.copies[name] = copy.deepcopy(value, objects)
+            value = self.copies[name]  # the program may have it already
+        self._given.setdefault((name, id(value)), (value, now))
+        return value
+
+    def changed(self) -> set[str]:
+        return {name for (name, _), (value, before) in self._given.items() if _frozen(value) != before}
+
+
 def ask(block: Block, case: Case, program: Any, like: Answers | None = None) -> Answers:
     """What the program answers to an example: one answer for each step.
 
@@ -1060,7 +1157,8 @@ def ask(block: Block, case: Case, program: Any, like: Answers | None = None) -> 
     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
         if block.script:
             return [_typed(case["steps"][0][1]["_typed"], program.__name__, out)]
-        space = block.space()
+        lender = _Lender(block.live)
+        space = block.space() | {"_lent": lender}
         for name in block.uses:  # only these: each of them is a question to the program
             try:
                 space[name] = getattr(program, name)
@@ -1082,6 +1180,8 @@ def ask(block: Block, case: Case, program: Any, like: Answers | None = None) -> 
             wanted = like[step] if like and step < len(like) else None
             given = {} if block.scenario else case["data"] | holes  # as they were before any question
             answers.append(_answer(block, block.actions[number], space | copy.deepcopy(holes), given, out, wanted))
+        if like is None:
+            block.touched |= lender.changed()
         return answers
 
 
@@ -1295,7 +1395,7 @@ def _answer(
             reader = _Reader(*_limits(wanted))
             after = [[name, reader.read(space[name])] for name, _ in wanted[1]]
             before |= _state(given, [name for name, _ in after if name in given])
-            same = all(repr(now) == repr(before.get(name)) for name, now in after)
+            same = all(_text(now) == _text(before.get(name)) for name, now in after)
             returned = "" if value is None else f"повернуто {_brief(value)}, а "
             return "endless" if reader.cut else "ok", ("changed", after, f"{returned}дані не змінилися" if same else "")
         if kind == "printed":
@@ -1310,7 +1410,7 @@ def _answer(
         raise
     except (Exception, SystemExit) as error:  # noqa: BLE001 - whatever the program raises is its answer
         if isinstance(error, UnexpectedObjectError):  # of the judge: ``f(x) + 1`` with an object that would do it
-            return "object", "у відповіді об'єкт замість звичайних даних"
+            return "refused" if like else "object", "у відповіді об'єкт замість звичайних даних"
         if any(cls.__name__ in block.errors and block.errors[cls.__name__] in (None, cls) for cls in type(error).__mro__):
             return "ok", ("raised", block.raises)
         asked = _noted(block, notes, space)
@@ -1319,7 +1419,8 @@ def _answer(
         return "endless" if reader.cut else "ok", plain
     text = out.getvalue()[start:]
     before |= _state(given, [name for name in data if name in given])
-    changed = [[name, now] for name, now in _state(space, data).items() if repr(now) != repr(before.get(name))]
+    space |= space["_lent"].copies
+    changed = [[name, now] for name, now in _state(space, data).items() if _text(now) != _text(before.get(name))]
     if like is None:
         return "ok", ("changed", changed, "") if changed else ("printed", text, "") if text.strip() else None
     if changed or text.strip():
@@ -1363,7 +1464,7 @@ def _inside(value: Any) -> Iterator[Any]:
 
 def _noted(block: Block, notes: dict[int, Any], space: dict[str, Any]) -> str:
     """What the program has answered while a condition was checked: ``i = 5``."""
-    data = {name: value for name, value in space.items() if name not in block.program and name != "__builtins__"}
+    data = {name: value for name, value in space.items() if name not in block.program and name not in ("__builtins__", "_lent")}
     short = {  # stand in the question instead of their names: ``root(5)``
         name: _as_code(value) for name, value in data.items()
         if name[0] == "_" or type(value) in (int, float, bool, str) and not _is_big(value)
@@ -1529,16 +1630,16 @@ class Rule:
     def _any_order(self, a: list[Any], b: list[Any], scale: float) -> bool:
         if len(a) != len(b):
             return False
-        left = collections.Counter(map(repr, b))
+        left = collections.Counter(map(_text, b))
         rest = []
         for one in a:
-            if left[key := repr(one)]:
+            if left[key := _text(one)]:
                 left[key] -= 1
             else:
                 rest.append(one)
         theirs = []
         for one in b:
-            if left[key := repr(one)]:
+            if left[key := _text(one)]:
                 left[key] -= 1
                 theirs.append(one)
         pairs = zip(sorted(rest, key=_order), sorted(theirs, key=_order), strict=True)
@@ -1588,7 +1689,7 @@ def _order(value: Any) -> tuple[Any, ...]:
         try:
             size = complex(value)
         except OverflowError:
-            return 0, math.copysign(math.inf, value), 0.0
+            return 0, math.inf if value > 0 else -math.inf, 0.0
         return (1, 0.0, 0.0) if cmath.isnan(size) else (0, float(f"{size.real:.5g}"), float(f"{size.imag:.5g}"))
     if isinstance(value, str):
         return 2, value
@@ -1814,6 +1915,11 @@ def _zeros(case: Case) -> set[str]:
     return found
 
 
+def _holds(answers: Answers) -> bool:
+    kind, value = answers[-1]
+    return kind == "ok" and type(value) is tuple and value[0] == "held" and value[1]
+
+
 def _nudged(case: Case, way: int, seed: float, ends: Mapping[float, int] | None = None) -> Case:
     """The same example, but each float is a trifle bigger, or smaller when ``way`` is -1.
 
@@ -1871,6 +1977,7 @@ class Record:
         self.edge: Case | None = None  # the simplest of the examples that were dropped as an edge
         self.tiny = False  # some number of the answers is so small that zero would be accepted too
         self.stopped: str | None = None
+        self.live: AbstractSet[str] = frozenset()  # data that the reference changes, where the answers depend on that
         self.current: Case = {"data": {}, "steps": []}
         self.moved = 0
         self._refused: list[Case] = []
@@ -1885,6 +1992,7 @@ class Record:
     def make(self) -> Record:
         """``current`` is the example that the program works on: it may hang, and then there is no end."""
         block, fruitless = self.block, 0
+        block.live = frozenset() if block.condition else None
         started, waited = time.perf_counter(), self._spent_ms()
         for case in examples(block, self._seed):
             kept, dropped = len(self.examples), self.dropped.total()
@@ -1903,11 +2011,29 @@ class Record:
         self._even_out()
         self._drop_huge()
         self._find_scales()
+        self._lend()
         self.refusal = next((self._said[why] for why, _ in self.dropped.most_common() if why in self._said), "")
         self.examples.sort(key=lambda one: self._place(one.case))
         given = [value for one in self.examples for _, value in one.answers if value is not None or not block.scenario]
         self.bools = bool(given) and all(type(value) is bool for value in given)
         return self
+
+    def _lend(self) -> None:
+        """From here on programs get copies of the data, if the answers of the reference are the same with them."""
+        block = self.block
+        if block.condition:
+            block.live, again = block.told | self.live, block.touched & (block.told | self.live)
+        else:
+            block.live, again = block.told, block.touched - block.told
+        for one in self.examples if again else ():
+            self.current = one.case
+            answers = ask(block, one.case, self.program, one.answers)
+            if block.condition:
+                self._why(answers)  # it may break its own condition: ``total(xs) == 5 and xs == old``
+            elif not agree(answers, one.answers, self._rule, one.scale, scenario=block.scenario):
+                self.live = again
+                block.live = block.told | again
+                break
 
     def _place(self, case: Case) -> tuple[int, str]:
         """Short examples go in the order of a dictionary: ``f(0)``, ``f(1)``, ``f(2)``."""
@@ -1956,8 +2082,13 @@ class Record:
 
     def _timed(self, case: Case) -> tuple[Answers, float]:
         """Only measured: a program that is stopped in the middle of its work cannot be asked again."""
-        start = self._spent_ms()
-        answers = ask(self.block, case, self.program)
+        start, block = self._spent_ms(), self.block
+        answers = ask(block, case, self.program)
+        if block.condition and not _holds(answers) and block.touched - self.live and not _zeros(case):
+            block.live = frozenset(block.touched)  # ``sort(xs) is None and xs == sorted(xs)``
+            if _holds(again := ask(block, case, self.program)):
+                answers, self.live = again, block.live
+            block.live = self.live
         spent = self._spent_ms() - start
         if self.block.scenario:  # ``push`` may return the stack: this is not compared
             answers = [("ok", None) if kind == "object" else (kind, value) for kind, value in answers]
@@ -2262,6 +2393,30 @@ class _Writer(wire.Codec):
 _KNOWN = frozenset({"builtins", *MODULES, *LIBRARIES.values()})
 
 
+class _Snapshot(_Writer):
+    """Writes data down only to compare them later, and puts the objects of the program among them aside."""
+
+    def __init__(self, objects: dict[int, Any]) -> None:
+        super().__init__()
+        self._objects = objects
+
+    def encode_other(self, value: Any, depth: int) -> Any:
+        if is_remote(value) or issubclass(type(value), Missing):
+            self._objects[id(value)] = value
+            return {"t": "object", "v": id(value)}
+        return super().encode_other(value, depth)
+
+
+def _frozen(value: Any, objects: dict[int, Any] | None = None) -> bytes:
+    """All of the data, to see later whether they have changed. Nothing if they are not only data."""
+    if "numpy" not in sys.modules:  # it would write an array without its shape
+        with contextlib.suppress(ValueError):  # a date, an object of the program
+            return marshal.dumps(value, 2)
+    with contextlib.suppress(wire.NotPlainError):
+        return b"".join(_Snapshot({} if objects is None else objects).message([value]))
+    return b""
+
+
 def _packed(block: Block, case: Case, answers: Answers, scale: float) -> bytes:
     try:
         return b"".join(_Writer().message([case, answers, scale]))
@@ -2348,6 +2503,7 @@ def _make(check: dict[str, Any], name: str, peer: Any, result: dict[str, Any]) -
         dropped=dict(record.dropped),
         refusal=_short(_visible(record.refusal), MAX_SAID),
         tiny=record.tiny,
+        live=sorted(record.live),
         edge=_short(_example(block, record.edge).replace("\n", "; "), 200) if record.edge else "",
         stopped=record.stopped,
         shown=[[_example(block, one.case), said(block, one.answers)] for one in map(record.examples.__getitem__, _ten(len(record.examples)))],
@@ -2358,7 +2514,7 @@ def _make(check: dict[str, Any], name: str, peer: Any, result: dict[str, Any]) -
 def _compare(check: dict[str, Any], name: str, result: dict[str, Any]) -> None:
     """A submission gets the same examples, from the simplest one."""
     __tracebackhide__ = True
-    block = Block(check["text"], check["uses"], check["line"])
+    block = Block(check["text"], check["uses"], check["line"], check["live"])
     recorded, bools = restore(check["data"])
     rule = Rule(step=block.unit, bools=bools)
     result.update(examples=len(recorded), wrong=0)

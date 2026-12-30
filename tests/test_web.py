@@ -1112,13 +1112,13 @@ RECORD = {
     "checks": [
         {
             "title": "найбільші числа", "text": RANDOM_LINES.split("\n\n")[0], "line": 1, "uses": ["top_k"],
-            "examples": 100, "typed": False, "asks": "", "tells": "", "dropped": {}, "refusal": "", "edge": "", "tiny": False, "stopped": None,
+            "examples": 100, "typed": False, "asks": "", "tells": "", "dropped": {}, "refusal": "", "edge": "", "tiny": False, "live": [], "stopped": None,
             "shown": [["top_k([0], 1)", "[0]"], ["top_k([7, 7], 1)", "[7]"]], "data": "ALL_EXAMPLES",
         },
         {
             "title": "корені рівняння", "text": RANDOM_LINES.split("\n\n")[1], "line": 4, "uses": ["roots"],
             "examples": 64, "typed": False, "asks": "", "tells": "", "dropped": {"refused:ValueError": 36}, "refusal": "ValueError: no roots",
-            "edge": "", "tiny": False, "stopped": None, "shown": [["roots(0)", "[0.0]"]], "data": "ALL_EXAMPLES",
+            "edge": "", "tiny": False, "live": [], "stopped": None, "shown": [["roots(0)", "[0.0]"]], "data": "ALL_EXAMPLES",
         },
     ],
 }  # fmt: skip

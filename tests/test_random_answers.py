@@ -370,7 +370,7 @@ def typed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Callable[..., Any]
         def compare(code: str) -> dict[str, Any]:
             result: dict[str, Any] = {}
             with contextlib.suppress(pytest.fail.Exception, StudentGoneError):
-                _compare({"text": text, "uses": [], "line": 1, "data": store(record)}, module(code).__name__, result)
+                _compare({"text": text, "uses": [], "line": 1, "live": [], "data": store(record)}, module(code).__name__, result)
             return result
 
         assert not compare(reference)["wrong"]
@@ -593,6 +593,164 @@ def test_condition_shows_what_the_program_gave() -> None:
     assert _said("b = make(integers(1, 1))\nlen(b) == 3", thing, thing.replace("3", "4"))[1] == "False (b = об'єкт Box)"
 
 
+@pytest.mark.parametrize(("text", "reference", "right", "wrong"), [
+    (  # the simplest number is taken out again and again
+        "xs = lists(integers(0, 9), 0, 6)\nordered(xs) == sorted(xs)",
+        "def ordered(xs): return sorted(xs)",
+        "def ordered(xs):\n    found = []\n    while xs:\n        found.append(min(xs))\n        xs.remove(min(xs))\n    return found",
+        "def ordered(xs):\n    xs.clear()\n    return []",
+    ),
+    (  # the same, but the reference changes the data too
+        "xs = lists(integers(0, 9), 0, 6)\nordered(xs) == sorted(xs)",
+        "def ordered(xs):\n    xs.sort()\n    return xs",
+        "def ordered(xs): return sorted(xs)",
+        "def ordered(xs):\n    xs.clear()\n    return xs",
+    ),
+    (
+        "xs = lists(integers(0, 9), 0, 6)\nys = ordered(xs)\nys == sorted(xs)",
+        "def ordered(xs): return sorted(xs)",
+        "def ordered(xs): return [xs.pop(xs.index(min(xs))) for _ in range(len(xs))]",
+        "def ordered(xs):\n    del xs[:]\n    return xs",
+    ),
+    (
+        "xs = lists(integers(0, 9), 2, 8)\ns = xs[0] + xs[-1]\ni, j = pair(xs, s)\ni != j and xs[i] + xs[j] == s",
+        "def pair(xs, s): return next((i, j) for i in range(len(xs)) for j in range(i) if xs[i] + xs[j] == s)",
+        "def pair(xs, s): return 0, len(xs) - 1",
+        "def pair(xs, s):\n    xs.sort()\n    return next((i, j) for i in range(len(xs)) for j in range(i) if xs[i] + xs[j] == s)",
+    ),
+    (  # no condition: each function has all the numbers
+        "xs = lists(integers(0, 9), 1, 6)\ntotal(xs), largest(xs), len(xs)",
+        "def total(xs): return sum(xs)\ndef largest(xs): return max(xs)",
+        "def total(xs):\n    s = 0\n    while xs: s += xs.pop()\n    return s\ndef largest(xs):\n    xs.sort()\n    return xs.pop()",
+        "def total(xs): return sum(xs)\ndef largest(xs):\n    return xs.pop()",
+    ),
+    (  # what the program has given is data as well
+        "t = texts('ab ', 0, 9)\nws = words(t)\njoin(ws) == t and len(ws) == t.count(' ') + 1",
+        "def words(t): return t.split(' ')\ndef join(ws): return ' '.join(ws)",
+        "def words(t): return t.split(' ')\ndef join(ws):\n    t = ws.pop(0)\n    while ws: t += ' ' + ws.pop(0)\n    return t",
+        "def words(t): return t.split(' ')\ndef join(ws): return ''.join(ws)",
+    ),
+    (  # methods, and data inside other data
+        "rows = lists(lists(integers(0, 9), 1, 3), 1, 3)\nb = Box()\nb.total([rows, rows]), b.ends(rows[0]), len(rows)",
+        "class Box:\n    def total(self, both): return sum(map(sum, both[0]))\n    def ends(self, row): return row[0], row[-1]",
+        "class Box:\n    def total(self, both): return sum(row.pop() for row in both[1] for _ in [*row])\n    def ends(self, row): return row[0], row.pop()",
+        "class Box:\n    def total(self, both): return sum(map(sum, both[0]))\n    def ends(self, row): return row[0], row[0]",
+    ),
+    (  # Python itself gives the rows to the program
+        "rows = lists(lists(integers(0, 9), 2), 1, 5)\n[row[0] for row in sorted(rows, key=second)], len(rows)",
+        "def second(row): return row[1]",
+        "def second(row): return row.pop()",
+        "def second(row): return row[0]",
+    ),
+    (  # the reference uses its data up, and the line looks at them after it
+        "xs = lists(integers(0, 9), 0, 6)\ny = total(xs)\ny == sum(xs) and type(y) is int",
+        "def total(xs):\n    s = 0\n    while xs: s += xs.pop()\n    return s",
+        "def total(xs): return sum(xs)",
+        "def total(xs):\n    xs.clear()\n    return 0",
+    ),
+])
+def test_what_a_program_does_with_its_data_is_its_own_business(text: str, reference: str, right: str, wrong: str) -> None:
+    record = _record(text, reference)
+    assert record.examples and _wrong(record, reference) == _wrong(record, right) == 0 and _wrong(record, wrong) > 0
+    assert not record.live
+
+
+@pytest.mark.parametrize("line", [
+    "add(xs, 5), xs", "[add(xs, 5), {'xs': xs}]", "add(xs, 5) == [*old, 5] and xs == old", "ys = add(xs, 5)\n[*old] == xs and ys == old + [5]",
+    "ys = add(xs, 5)\nys is not xs and ys == old + [5]", "ys = add(xs, 5)\nsame = xs != old\nys, same", "ys = add(xs, 5)\nys\nxs",
+])
+def test_a_line_may_ask_whether_the_data_are_as_they_were(line: str) -> None:
+    text = f"xs = lists(integers(0, 9), 0, 4)\nold = xs[:]\n{line}"
+    record = _record(text, "def add(xs, x): return [*xs, x]")
+    assert record.examples and not record.live
+    assert _wrong(record, "def add(xs, x):\n    xs = xs[:]\n    xs.append(x)\n    return xs") == 0
+    assert _wrong(record, "def add(xs, x):\n    xs.append(x)\n    return xs") == len(record.examples)
+
+
+@pytest.mark.parametrize(("text", "reference", "same", "other", "live"), [
+    ("xs = lists(integers(0, 9), 0, 6)\nsort(xs)", "def sort(xs): xs.sort()", "def sort(xs): xs[:] = sorted(xs)", "def sort(xs): return sorted(xs)", {"xs"}),
+    ("sort(lists(integers(0, 9), 0, 6))", "def sort(xs): xs.sort()", "def sort(xs): xs[:] = sorted(xs)", "def sort(xs): return sorted(xs)", {"_1"}),
+    ("xs = lists(integers(0, 9), 0, 6)\nsort(xs), xs", "def sort(xs): xs.sort()", "def sort(xs): xs[:] = sorted(xs)", "def sort(xs): pass", set()),  # ``xs`` is in the line
+    ("xs = lists(integers(0, 9), 0, 6)\nsort(xs)\nxs", "def sort(xs): xs.sort()", "def sort(xs): xs[:] = sorted(xs)", "def sort(xs): return sorted(xs)", set()),
+    ("xs = lists(integers(0, 9), 0, 6)\nsort(xs)\nxs[0:]", "def sort(xs): xs.sort()", "def sort(xs): xs[:] = sorted(xs)", "def sort(xs): return sorted(xs)", {"xs"}),
+    (
+        "rows = lists(lists(integers(0, 9), 0, 4), 0, 3)\nfor row in rows:\n    sort(row)\nrows",
+        "def sort(xs): xs.sort()", "def sort(xs): xs[:] = sorted(xs)", "def sort(xs): return sorted(xs)", {"row"},
+    ),
+    (
+        "stack = []\nfor x in lists(integers(0, 9), 1, 6):\n    push(stack, x)\npop(stack)",
+        "def push(s, x): s.append(x)\ndef pop(s): return s.pop()", "def push(s, x): s.insert(0, x)\ndef pop(s): return s.pop(0)",
+        "def push(s, x): s.append(x)\ndef pop(s): return s.pop(0)", {"stack"},
+    ),
+    (  # here the list itself is an answer
+        "stack = []\npush(stack, integers(0, 9)) | pop(stack)",
+        "def push(s, x): s.append(x)\ndef pop(s): return s.pop()", "def push(s, x): s += [x]\ndef pop(s):\n    *s[:], x = s\n    return x",
+        "def push(s, x): s.append(x)\ndef pop(s): return s.pop(0)", {"stack"},
+    ),
+    (
+        "xs = lists(integers(0, 9), 0, 6)\nold = xs[:]\nsort(xs) is None and all(a <= b for a, b in zip(xs, xs[1:])) and len(xs) == len(old)",
+        "def sort(xs): xs.sort()", "def sort(xs): xs[:] = sorted(xs)", "def sort(xs): return sorted(xs)", {"xs"},
+    ),
+    (  # nothing is there without the program
+        "d = {}\ncount(d, texts('ab', 1, 5))\nd['a'] >= 0 and set(d) == {'a', 'b'}", "def count(d, t): d.update(a=t.count('a'), b=t.count('b'))",
+        "def count(d, t):\n    for x in 'ab': d[x] = t.count(x)", "def count(d, t): return {'a': t.count('a'), 'b': t.count('b')}", {"d"},
+    ),
+    (  # only one of them is to be changed: the other one may be emptied, and that does not help to deceive
+        "xs = lists(integers(0, 9), 0, 4)\nys = lists(integers(0, 9), 0, 4)\nold = xs[:]\nextend(xs, ys)\nxs == old + ys",
+        "def extend(xs, ys): xs += ys", "def extend(xs, ys):\n    while ys: xs.append(ys.pop(0))", "def extend(xs, ys): ys.clear()", {"xs"},
+    ),
+])
+def test_data_that_the_reference_changes(text: str, reference: str, same: str, other: str, live: set[str]) -> None:
+    record = _record(text, reference)
+    assert record.examples and _wrong(record, reference) == _wrong(record, same) == 0 and _wrong(record, other) > 0
+    assert record.live == live
+
+
+def test_a_reference_that_breaks_its_own_condition() -> None:
+    text = "xs = lists(integers(0, 9), 0, 4)\nold = xs[:]\ntotal(xs) == sum(old) and xs == old"
+    with pytest.raises(LineError, match="еталон не виконує цієї умови"):
+        _record(text, "def total(xs): return sum(xs.pop() for _ in range(len(xs)))")
+
+
+@pytest.mark.parametrize("line", ["ys == sorted(xs)", "sorted(xs) == ys", "xs == old", "old == xs"])
+def test_a_condition_may_stand_after_the_question(line: str) -> None:
+    text = f"xs = lists(integers(0, 9), 2)\nold = xs[:]\nys = ordered(xs)\n{line}"
+    record = _record(text, "def ordered(xs): return sorted(xs)")
+    assert record.block.condition and all(value[0] == "held" for one in record.examples for _, value in one.answers)
+    with pytest.raises(LineError, match="еталон не виконує цієї умови"):
+        _record(text, "def ordered(xs):\n    del xs[:]\n    return xs" if "ys" not in line else "def ordered(xs): return xs")
+
+
+def test_a_matrix_without_an_answer_does_not_give_the_data_away() -> None:
+    """What the reference leaves of such a system may agree with anything."""
+    text = """
+a = lists(lists(integers(-1, 1), 2), 2)
+b = lists(integers(-1, 1), 2)
+x = solve(a, b)
+all(row[0] * x[0] + row[1] * x[1] == y for row, y in zip(a, b))
+"""
+    code = """
+def solve(a, b):
+    (p, q), (r, s) = a
+    d = p * s - q * r
+    if not p and not q: raise ValueError('a row of zeros')
+    x = [(b[0] * s - q * b[1]) / (d or 2), (p * b[1] - b[0] * r) / (d or 2)]
+    if not d: a[0][:], a[1][:], b[:] = [0, 0], [0, 0], [0, 0]
+    return x
+"""
+    record = _record(text, code)
+    assert record.examples and record.dropped["hidden"] and not record.live
+
+
+def test_unchanged_data_are_not_copied_again() -> None:
+    """A long list that is asked about a hundred times is sent once."""
+    seen: list[Any] = []
+    find = types.SimpleNamespace(find=lambda xs, x: seen.append(xs) or xs.index(x), take=lambda xs: xs.pop())
+    block = Block("xs = lists(integers(5, 9), 4)\n[find(xs, x) for x in xs], take(xs), find(xs, xs[-1]), xs.append(1), find(xs, 1)", ["find", "take"], 1, live=())
+    ask(block, next(examples(block, "seed")), find)
+    assert [len({*map(id, some)}) for some in (seen[:4], seen[3:])] == [1, 3] and len(seen) == 6
+
+
 def test_said_is_short_and_printable() -> None:
     block = Block("f(1)", ["f"], 1)
 
@@ -616,6 +774,15 @@ def test_said_is_short_and_printable() -> None:
 
 
 # --- the record of the reference --------------------------------------------------------
+
+
+def test_numbers_that_python_does_not_write_down() -> None:
+    """``str`` refuses a number of more than 4300 digits."""
+    record = _record("n = 10 ** integers(4298, 4303)\nnext_to(n)\n", "def next_to(n): return {n + 1, n + 2}")
+    assert len(record.examples) == 6 and [record.block.show(one.case)[:10] for one in record.examples].count("next_to(0x") == 4
+    assert _wrong(record, "def next_to(n): return [n + 2, n + 1]") == 0 and _wrong(record, "def next_to(n): return {n + 1, n + 3}") == 6
+    record = _record("add(lists(integers(0, 9), 1, 3))", "def add(xs): xs.append(10**6000)")
+    assert _wrong(record, "def add(xs): xs += [10**6000]") == 0 and _wrong(record, "def add(xs): xs += [10**6000 + 1]") == len(record.examples)
 
 
 def test_name_that_gets_two_values() -> None:

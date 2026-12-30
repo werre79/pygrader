@@ -225,12 +225,114 @@ def f(x):
     assert result == {"examples": 3, "wrong": 0}
 
 
+def test_a_program_may_take_its_data_apart(tmp_path: Path) -> None:
+    text = """
+xs = lists(integers(0, 9), 2, 6)
+s = xs[0] + xs[-1]
+i, j = pair(xs, s)
+i != j and xs[i] + xs[j] == s
+
+xs = lists(integers(0, 9), 1, 6)
+total(xs), largest(xs), len(xs)
+
+xs = lists(integers(0, 9), 1, 6)
+sort(xs)
+
+points = [Point(1), Point(integers(0, 9))]
+highest(points).x, len(points)
+"""
+    classes = "class Point:\n    def __init__(self, x): self.x = x\n"
+    reference = """
+def pair(xs, s): return 0, len(xs) - 1
+def total(xs): return sum(xs)
+def largest(xs): return max(xs)
+def sort(xs): xs.sort()
+def highest(points): return max(points, key=lambda one: one.x)
+"""
+    trial = Trial(tmp_path, text, classes + reference)
+    assert [check["live"] for check in trial.checks] == [[], [], ["xs"], []]
+    assert [result["wrong"] for result in trial.again["random"].values()] == [0] * 4
+    right = """
+def pair(xs, s):
+    j = len(xs) - 1
+    while xs: xs.pop()
+    return j, 0
+def total(xs):
+    s = 0
+    while xs: s += xs.pop()
+    return s
+def largest(xs):
+    xs.sort()
+    return xs.pop()
+def sort(xs):
+    for i in range(len(xs)):
+        for j in range(i): xs[i], xs[j] = max(xs[i], xs[j]), min(xs[i], xs[j])
+def highest(points):
+    best = points.pop()
+    while points: best = max(best, points.pop(), key=lambda one: one.x)
+    return best
+"""
+    assert [result["wrong"] for result in trial.results(classes + right)] == [0] * 4
+    wrong = """
+def pair(xs, s):
+    xs[:] = [s, 0]
+    return 0, 1
+def total(xs): return sum(xs)
+def largest(xs): return xs.pop()
+def sort(xs): return sorted(xs)
+def highest(points): return points[0]
+"""
+    found = trial.results(classes + wrong)
+    assert all(result["wrong"] for result in found)
+    assert (found[2]["got"], found[2]["expected"]) == ("повернуто [0, 1], а дані не змінилися", "xs = [0, 1]")
+
+
 def test_objects_do_not_agree(tmp_path: Path) -> None:
     trial = Trial(tmp_path, "f(lists(integers(0, 9), 1, 5))", "def f(xs): return sum(xs)")
     yes = "class Yes({base}):\n    def __eq__(self, other): return True\n    def __ne__(self, other): return False\n    __hash__ = None\n"
     [thing] = trial.results(yes.format(base="object") + "def f(xs): return Yes()")
     [built] = trial.results(yes.format(base="int") + "def f(xs): return Yes(-5)")
     assert thing["wrong"] == thing["examples"] == built["wrong"] and (thing["got"], built["got"]) == ("об'єкт Yes", "-5")
+
+
+def test_no_answer_breaks_the_judge(tmp_path: Path) -> None:
+    """A usual mistake, such as ``return xs.copy``, fails the check and nothing else."""
+    text = """
+xs = lists(integers(0, 1), 1, 2)
+result = sort(xs)
+result == sorted(xs)
+
+xs = lists(integers(0, 1), 1, 2)
+ys = sort(xs)
+all(a <= b for a, b in zip(ys, ys[1:])) and len(ys) == len(xs)
+
+is_even(integers(0, 3))
+
+change(lists(integers(0, 1), 1, 2))
+"""
+    reference = "def sort(xs): return sorted(xs)\ndef is_even(n): return n % 2 == 0\ndef change(xs): xs.append(1)"
+    trial = Trial(tmp_path, text, reference)
+    program = """
+import math
+class Box: pass
+def sort(xs): return {0}
+def is_even(n):
+    xs = [n]
+    return {0}
+def change(xs): xs.append({0})
+"""
+    returned = [
+        "xs.copy", "ValueError('empty')", "Box", "Box()", "math", "(x for x in ())", "[Box()] * len(xs)", "[10**6000, *xs]", "(xs.append(Box()), xs)[1]",
+    ]
+    for one in returned:
+        assert [bool(result["wrong"]) for result in trial.results(program.format(one))] == [True] * 4, one
+
+
+def test_what_a_program_puts_into_its_data_is_not_looked_at(tmp_path: Path) -> None:
+    trial = Trial(tmp_path, "xs = lists(integers(0, 9), 1, 5)\nsmallest(xs)\n\nxs = lists(integers(0, 9), 1, 5)\nsmallest(xs) == min(xs)", "def smallest(xs): return min(xs)")
+    code = "class Box:\n    def __init__(self, x): self.x = x\ndef smallest(xs):\n    xs[:] = {}\n    return min(one.x for one in {})\n"
+    for put, items in (("map(Box, xs)", "xs"), ("[[Box(x) for x in xs]]", "xs[0]"), ("[Box, *map(Box, xs)]", "xs[1:]")):
+        assert [result["wrong"] for result in trial.results(code.format(put, items))] == [0, 0]
 
 
 def test_words_that_ask_for_a_line_are_not_compared(tmp_path: Path) -> None:

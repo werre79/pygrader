@@ -69,6 +69,7 @@ class _RecordedCheck(BaseModel):
     refusal: str
     edge: str  # the simplest example that is left out because a trifle in it changes the answer
     tiny: bool  # some number of the answers is so small that zero is accepted too
+    live: list[str]  # data that the reference changes, and the answers depend on that
     stopped: str | None  # why there are less examples than usual
     shown: list[list[str]]  # some examples with their answers, for the teacher
     data: str  # all of them, only the judge reads this

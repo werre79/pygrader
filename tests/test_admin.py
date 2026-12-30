@@ -386,7 +386,7 @@ def test_trial_shows_examples(admin: SimpleNamespace) -> None:
         assert text.count(line) == 2, line  # beside the examples and in the whole description
     assert "рядок 4: date.today()" in text and "helpers.py, рядок 2: time.time()" in text
     assert text.count("не вмістилося в час") == 1 and "двадцяту частину" in text
-    assert text.count("зарахувався б і нуль") == 1 and "помножте їх в останньому рядку" in text
+    assert text.count("зарахувався б і нуль") == 1 and "помножте їх в останньому рядку" in text and "Еталон змінює" not in text
     assert "ALL_EXAMPLES" not in page and "видимі 40 · приховані 20 · випадкові дані 20 · стиль 20" in text
 
 
@@ -400,6 +400,16 @@ def test_trial_of_a_program_with_a_keyboard(admin: SimpleNamespace) -> None:
     assert "стільки різних" in text and "годинник" not in text
     assert "Не порівнюється «n =», «<b>число</b>»: еталон друкує це перед читанням у кожному прикладі" in text and "<b>число" not in page
     assert "Порівнюється й те, що еталон друкує перед читанням: «Введіть 3 чисел». Якщо це запрошення, перенесіть його в input(...)" in text
+
+
+def test_trial_tells_about_data_that_the_reference_changes(admin: SimpleNamespace) -> None:
+    record = json.loads(json.dumps(RECORD))
+    record["checks"][0] |= {"live": ["_1", "xs", "ys"]}
+    record["checks"][1] |= {"live": ["_1"]}
+    text = plain(tried(admin, FIRST, RIGHT, record=record, status="PASSED", score=100.0))
+    changed = "Еталон змінює дані, які отримує{}, і від цього залежить відповідь. Програма, яка лишить їх без змін, втратить перевірку."
+    assert changed.format(" (xs, ys)") in text and changed.format("") in text
+    assert text.count("порівнюйте з тим, що підготовано до виклику") == 2
 
 
 def test_trial_says_what_is_wrong(admin: SimpleNamespace) -> None:
