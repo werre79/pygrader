@@ -335,6 +335,25 @@ def test_what_a_program_puts_into_its_data_is_not_looked_at(tmp_path: Path) -> N
         assert [result["wrong"] for result in trial.results(code.format(put, items))] == [0, 0]
 
 
+def test_a_program_with_a_keyboard_begins_anew_in_each_example(tmp_path: Path) -> None:
+    """As when it is started again: nothing is left of its other files and of its own ``sys.stdout``."""
+    text = "n = integers(1, 3)\nkeyboard(n, *lists(integers(0, 9), n))\n\nshow(integers(0, 9))"
+    show = "def show(n): print(n)\n"
+    trial = Trial(tmp_path, text, f"{show}if __name__ == '__main__': print(sum(int(input()) for _ in range(int(input()))))")
+    read = "for _ in range(int(input())): items.append(int(input()))\nprint(sum(items))\n"
+    main = f"{show}if __name__ == '__main__':\n    {{}}\n    " + read.replace("\n", "\n    ")
+    programs: list[str | dict[str, str]] = [
+        {"solution.py": main.format("from store import items"), "store.py": "items = []\n"},
+        {"solution.py": main.format("from shop.cart import items"), "shop/__init__.py": "", "shop/cart.py": "items = []\n"},
+        {"solution.py": main.format("from shop import cart; items = cart.items"), "shop/cart.py": "items = []\n"},
+        main.format("import io, sys; sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8'); items = []"),
+        main.format("items = []") + "import io, sys\n    sys.stdout = io.StringIO()\n",
+        main.format("items = []") + "import sys\n    sys.stdout.close()\n",
+        "import io, sys\ndef show(n):\n    print(n)\n    sys.stdout = io.StringIO()\nif __name__ == '__main__':\n    items = []\n    " + read.replace("\n", "\n    "),
+    ]
+    assert [[result["wrong"] for result in trial.results(one)] for one in programs] == [[0, 0]] * 7
+
+
 def test_words_that_ask_for_a_line_are_not_compared(tmp_path: Path) -> None:
     code = "def ask(text):\n    print(text)\n    return int(input())\nn = ask({!r})\nxs = [ask('Число:') for _ in range(n)]\nprint('Сума:', sum(xs))"
     trial = Trial(tmp_path, "n = integers(1, 2)\nkeyboard(n, *lists(integers(0, 2), n))", code.format("Скільки чисел?"))

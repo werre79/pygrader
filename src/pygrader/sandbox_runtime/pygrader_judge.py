@@ -184,8 +184,9 @@ class StudentPeer(Places):
         self._printed.clear()
 
     def start_example(self) -> None:
-        """One test of random data asks about a hundred examples: each may print as much as a test."""
+        """One test of random data asks about a hundred examples: each is like a test for what the submission prints."""
         self._printed.clear()
+        self._new_test = True
 
     # -- values --
 
@@ -639,7 +640,7 @@ class StudentPeer(Places):
 
     def run_script(self, name: str) -> None:
         __tracebackhide__ = True
-        self._request("main", "", n=name)
+        self._request("main", "", n=name, **({"f": 1} if self.job else {}))
 
     def module_attribute(self, module: StudentModule, name: str) -> Any:
         __tracebackhide__ = True

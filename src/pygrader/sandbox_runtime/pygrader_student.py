@@ -506,6 +506,8 @@ class StudentSide(wire.Codec):
         value = self.unpack(message)
         if "t" in message:
             self._open_streams()
+        if "f" in message:
+            _forget_submission()
         if "w" in message:
             os.chdir(message["w"])
         if "a" in message:
@@ -651,6 +653,15 @@ def _public_names(module: types.ModuleType) -> list[str]:
 
 def _is_student_module(name: object) -> bool:
     return str(getattr(sys.modules.get(str(name)), "__file__", "")).startswith(SUBMISSION_DIR + "/")
+
+
+def _forget_submission() -> None:
+    """A program that is run again begins with the first line of each of its files, as in a new process."""
+    for name, module in [*sys.modules.items()]:
+        about = getattr(module, "__dict__", {})
+        with contextlib.suppress(Exception):  # whatever the submission has put there
+            if any(str(place).startswith(SUBMISSION_DIR + "/") for place in (about.get("__file__"), *about.get("__path__", ()))):
+                del sys.modules[name]
 
 
 def _is_student_class(cls: type) -> bool:
