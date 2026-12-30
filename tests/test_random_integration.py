@@ -168,6 +168,7 @@ def solve(a, b): return np.linalg.solve(a, b)
 def unique(xs): return list(set(xs))
 def average(xs): return sum(xs) / len(xs)
 def search(x, seq): return bisect.bisect_left(seq, x)
+def add(xs, x): xs.append(x)
 
 if __name__ == "__main__":
     n = int(input())
@@ -205,6 +206,7 @@ def solve(a, b): return (np.linalg.inv(a) @ b).tolist()
 def unique(xs): return dict.fromkeys(reversed(xs))
 def average(xs): return np.mean(xs)
 def search(x, seq): return sum(y <= x for y in seq)
+def add(xs, x): xs += [x]
 
 numbers = []
 if __name__ == "__main__":
