@@ -2472,44 +2472,47 @@ class Record:
         change = _nearly_biggest([one.change for one in self.examples])
         whole = max((one.still for one in self.examples), default=0.0)
         unsure = not exact and (whole > 0 or change < size * TINY / 100)
-        if change < size / 100 and not (unsure and size < max(1e-6, 1e-13 * whole)):
+        rest = max(1e-6, 1e-13 * whole) if unsure else 0.0
+        if change < size / 100 and size >= rest:
             least, usual = min(1.0, 1000 * size), 10_000 * size
             for one in self.examples:
                 still = one.still if size > 0.1 and one.still < 1e7 else min(one.still, usual)
                 one.scale = max(least, min(one.scale, max(still, change / TINY, one.change / TINY)))
         even = len({*map(len, numbers)}) == 1  # ``E`` of each ``wave, E``, but not of lists of any length
-        self._allow_roots(numbers, even, change)
+        self._allow_roots(numbers, even, change, rest)
         near = [self._rule.step or self._rule.near * 1e-3 * one.scale for one in self.examples]
         same_place = zip(*numbers, strict=True) if even else [sizes]
         self.tiny = not exact and any(any(some) and all(map(operator.le, some, near)) for some in same_place)
 
-    def _allow_roots(self, numbers: list[list[float]], even: bool, change: float) -> None:
+    def _allow_roots(self, numbers: list[list[float]], even: bool, change: float, rest: float) -> None:
         """Where the answer is nothing, a right program may have the root of what rounding has left there.
 
         That is the 8th digit and not the 16th one: the deviation of five equal numbers near 170 is 0.0 or 0.0000019,
-        the angle between (1, 1) and (4, 4) is 0.0 or 0.0000012 of a degree. So a millionth of the usual answer is
-        nothing there too, when no other answer is that small. Of several numbers that are nothing together the biggest
-        root counts, but at most a tenth of the biggest number in the place of each, unless that one is only rounding.
+        the angle between (1, 1) and (4, 4) is 0.0 or 0.0000012 of a degree. It is less than a millionth of the usual
+        answer, but a point one step away from a line may be a thousand steps along it. So a thousandth is nothing there
+        too, when no other answer is that small. Of several numbers that are nothing together the biggest root counts,
+        but at most a tenth of the biggest number in the place of each, unless that one is only rounding.
 
-        A number may be nothing in all examples, less than what is compared at all: ``f([x] * 5)``. Then the data have to
-        tell: 1e-7 of a hundred equal numbers may be left, and 2e-6 of a degree. When the answers have no other numbers,
-        which would be compared less exactly for it, there is more room: an area by the sides of a triangle keeps more.
+        A number may be nothing in all examples: ``f([x] * 5)``. It is less than what is compared at all, or than ``rest``,
+        which may be only rounding. There is no usual answer then, and the data have to tell. When the answers have no
+        other numbers, which would be compared less exactly for it, there is more room. But a hundredth is nothing only
+        among big numbers.
         """
         pairs = [[(number, one.change) for number in some] for one, some in zip(self.examples, numbers, strict=True)]
-        places: list[tuple[float, float]] = []
+        places: list[tuple[float, float, float, float]] = []
         data = _nearly_biggest([one.scale for one in self.examples])
-        seen, least = self._rule.near * 1e-3 * data, max(2e-6, 5e-7 * data)
-        if _nearly_biggest([*itertools.chain(*numbers)]) <= seen:
-            least = max(least, min(9e-3, 1e-4 * data))
+        rest = max(rest, self._rule.near * 1e-3 * data)
+        alone = _nearly_biggest([*itertools.chain(*numbers)]) <= rest
+        never = max(5e-7 * data, min(9e-3, (1e-4 if alone else 5e-6) * data))
         for place in zip(*pairs, strict=True) if even else [[*itertools.chain(*pairs)]]:
             usual, biggest = _nearly_biggest([number for number, _ in place]), max((number for number, _ in place), default=0.0)
-            root = min(1e-3 * usual, max(1e-6 * usual, 1e-7 * change / TINY)) if usual > seen else least
-            root = min([root, *(number / 10 for number, moved in place if not _is_nothing(number, moved, root))])
-            places.append((root, biggest / 10 if biggest > seen else math.inf))
+            root, left, dust = (never, never, rest) if usual <= rest else (1e-3 * usual, 1e-5 * usual, 1e-10 * usual)
+            root = min([root, *(number / 10 for number, moved in place if not _is_nothing(number, moved, left, dust))])
+            places.append((root, biggest / 10 if biggest > rest else math.inf, left, dust))
         for one, some in zip(self.examples, numbers, strict=True):
             roots, limits = [], []
-            for number, (root, limit) in zip(some, places if even else places * len(some), strict=True):
-                if _is_nothing(number, one.change, root):
+            for number, (root, limit, left, dust) in zip(some, places if even else places * len(some), strict=True):
+                if _is_nothing(number, one.change, left, dust):
                     roots.append(root)
                     limits.append(limit)
                 else:
@@ -2518,11 +2521,16 @@ class Record:
                 one.scale = max(one.scale, 1e3 / self._rule.near * min(max(roots), *limits))
 
 
-def _is_nothing(number: float, change: float, root: float) -> bool:
-    """Whether this answer may be only what rounding has left. ``change`` is what a trifle in the data adds to it."""
-    if change:
-        return number <= 1e-6 * change / TINY
-    return not number or (number <= root and number != round(number, 6))
+def _is_nothing(number: float, change: float, left: float, dust: float) -> bool:
+    """Whether this answer may be only what rounding has left. ``change`` is what a trifle in the data adds to it.
+
+    Sometimes that is only a trifle of the 4e-17 that rounding has left, so nothing up to ``dust`` counts as an answer.
+    Whole numbers are never changed. From them the reference may have a root of rounding itself, which is less than
+    ``left``, and that is never as short as 0.0002.
+    """
+    if number <= dust:
+        return True
+    return number <= 1e-6 * change / TINY if change else number <= left and number != round(number, 6)
 
 
 def _nearly_biggest(numbers: list[float]) -> float:

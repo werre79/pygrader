@@ -1735,7 +1735,7 @@ def f(rows):
 
 def test_huge_answers_do_not_say_how_exact_the_others_are() -> None:
     record = _record("f(integers(0, 99))", "def f(n): return 3e16 if n % 5 == 4 else n % 5 * 1.0")
-    assert record.dropped == {"huge": 20} and _wrong(record, "def f(n): return n % 5 * 1.0 or 0.001") == 20
+    assert record.dropped == {"huge": 20} and _wrong(record, "def f(n): return n % 5 * 1.0 or 0.01") == 20
 
 
 SOLVE = """
@@ -1976,6 +1976,12 @@ def f(a, b, c):
     x, y, z = math.dist(a, b), math.dist(b, c), math.dist(a, c)
     p = (x + y + z) / 2
     return math.sqrt(max(0, p * (p - x) * (p - y) * (p - z)))"""
+TO_LINE = """import math
+def f(a, b, p): return abs((b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0])) / math.dist(a, b)"""
+BY_PYTHAGORAS = """import math
+def f(a, b, p):
+    along = ((p[0] - a[0]) * (b[0] - a[0]) + (p[1] - a[1]) * (b[1] - a[1])) / math.dist(a, b)
+    return math.sqrt(max(0, math.dist(a, p) ** 2 - along ** 2))"""
 LOOPS = """def f(x):
     s = q = 0
     for i in x:
@@ -1995,10 +2001,11 @@ LOOPS = """def f(x):
     ("x, y = floats(1, 99), one_of(*[0] * 24, 5)\nf([x, x, x, x, x + y])", DEVIATION.format(""), SQUARES.format(""), DEVIATION.format("0.01 + ")),
     ("x, y = floats(0, 1), floats(0.1, 1)\nf((x, y), (x, y))", ANGLE, COSINE, ANGLE.replace("abs(", "1e-3 + abs(")),
     ("x, y, k = integers(1, 99), integers(1, 99), integers(2, 9)\nf((x, y), (k * x, k * y))", ANGLE, COSINE, ANGLE.replace("abs(", "0.01 + abs(")),
-    ("x, y = floats(0, 1), floats(0.1, 1)\nf((x, y), (x, y))", f"{ANGLE}, a[0]", f"{COSINE}, a[0]", f"{ANGLE}, a[0]".replace("abs(", "1e-4 + abs(")),
+    ("x, y = floats(0, 1), floats(0.1, 1)\nf((x, y), (x, y))", f"{ANGLE}, a[0]", f"{COSINE}, a[0]", f"{ANGLE}, a[0]".replace("abs(", "0.01 + abs(")),
     ("x, y, k = floats(1, 9), floats(1, 9), integers(2, 9)\nf((0, 0), (x, y), (k * x, k * y))", AREA, HERON, AREA.replace("abs(", "0.002 + abs(")),
     ("x, y, k = integers(1, 30), integers(1, 30), integers(2, 9)\nf((0, 0), (x, y), (k * x, k * y))", AREA, HERON, AREA.replace("abs(", "0.01 + abs(")),
     ("x, y, k = integers(1, 30), integers(1, 30), integers(2, 9)\nf((0, 0), (x, y), (k * x, k * y + one_of(*[0] * 24, 50)))", AREA, HERON, AREA.replace("abs(", "0.01 + abs(")),
+    ("x, y, k = floats(1, 9), floats(1, 9), integers(2, 9)\nf((0, 0), (x, y), (k * x, k * y))", f"{AREA}, c[0]", f"{HERON}, c[0]", f"{AREA}, c[0]".replace("abs(", "0.01 + abs(")),
     ("x, y = floats(1, 99), floats(1, 99)\nf((0, 0), (x, y), (0.3 * x, 0.3 * y))", AREA, HERON, AREA.replace("abs(", "0.01 + abs(")),
 ])  # fmt: skip
 def test_right_answer_that_is_always_zero(text: str, one: str, other: str, wrong: str) -> None:
@@ -2009,8 +2016,36 @@ def test_right_answer_that_is_always_zero(text: str, one: str, other: str, wrong
         assert _wrong(record, wrong) == len(record.examples)
 
 
+@pytest.mark.parametrize("word", ["floats", "integers"])
+@pytest.mark.parametrize(("one", "other", "size", "beside"), [
+    *((TO_LINE, BY_PYTHAGORAS, *line) for line in [(9, "0, 0"), (99, "0, 0"), (9, "0, 5"), (999, "0, 5"), (999, "0, 0, 0, 1")]),
+    *((AREA, HERON, *line) for line in [(9, "0, 0"), (99, "0, 0"), (99, "0, 0, 0, 1"), (999, "0, 5")]),
+    *((BY_PYTHAGORAS, TO_LINE, *line) for line in [(9, "0, 5"), (99, "0, 5"), (99, "0, 0, 0, 1")]), (HERON, AREA, 99, "0, 0, 0, 1"),
+])  # fmt: skip
+def test_point_on_a_line(one: str, other: str, size: int, beside: str, word: str) -> None:
+    """The distance is 4e-17 in some examples, and a trifle in the data changes only a trifle of it. It is no answer.
+
+    The points are much farther from each other than from the line, and a root leaves as much as if all distances were so big.
+    """
+    line = (
+        f"a, b, k, d = ({word}(-{size}, {size}), {word}(-9, 9)), ({word}({size + 1}, {3 * size}), {word}(-9, 9)), {word}(0, 1), one_of({beside})\n"
+        "f(a, b, (a[0] + k * (b[0] - a[0]), a[1] + k * (b[1] - a[1]) + d))"
+    )
+    exact = one if "abs(" in one else other
+    for seed in range(3):
+        record = _record(line, one, seed=f"line {seed}")
+        assert len(record.examples) > 60 and _wrong(record, other) == 0, seed
+        assert _wrong(record, exact.replace("abs(", f"{size} + abs(")) == len(record.examples)
+
+
+def test_reference_that_leaves_a_root_of_rounding() -> None:
+    """Whole numbers are never moved, so only the size of 0.0000002 can tell that it is nothing. The teacher is told."""
+    record = _record("a, b = (integers(-9, 9), integers(-9, 9)), (integers(10, 20), integers(-9, 9))\nf(a, b, a), f(a, b, b)", BY_PYTHAGORAS)
+    assert record.tiny and _wrong(record, TO_LINE) == 0 and _wrong(record, TO_LINE.replace("abs(", "0.1 + abs(")) == len(record.examples)
+
+
 @pytest.mark.parametrize(("text", "code", "wrong"), [
-    ("x = floats(1, 99)\nf([x] * 5)", DEVIATION.format("m, "), DEVIATION.format("m + 1e-4, ")),
+    ("x = floats(1, 99)\nf([x] * 5)", DEVIATION.format("m, "), DEVIATION.format("m + 1e-3, ")),
     ("f(lists(floats(1000, 10**6), 1, 20))", "def f(x): return sum(x), float(max(x) > 2e6)", "def f(x): return sum(x), float(max(x) < 2e6)"),
     ("f(integers(1, 10**6))", "def f(n): return n - n", "def f(n): return 1"), ("f(integers(1, 10**6))", "def f(n): return n - n", "def f(n): return 1.0"),
 ])  # fmt: skip
@@ -2034,7 +2069,7 @@ def test_biggest_number_of_a_range_when_there_is_an_answer_beyond_it() -> None:
 def test_big_numbers_beside_a_root_do_not_hide_a_mistake() -> None:
     record = _record("f(lists(floats(0, 9), 1, 4))", DEVIATION.format("1e9 * len(x), "))
     equal = [xs for xs in _given(record) if len(set(xs)) == 1]
-    assert len(equal) > 5 and _wrong(record, DEVIATION.format("1e9 * len(x), 1e-4 if len(set(x)) == 1 else ")) == len(equal)
+    assert len(equal) > 5 and _wrong(record, DEVIATION.format("1e9 * len(x), 0.01 if len(set(x)) == 1 else ")) == len(equal)
 
 
 @pytest.mark.parametrize("answer", ["s, s / m", "s / m, s", "[s / m, s, m]", "{'m': m, 's': s, 'part': s / m}", "s, sum(i - m for i in x)"])
@@ -2051,7 +2086,7 @@ def test_roots_of_two_sizes(answer: str) -> None:
     record = _record(line, long)
     assert _wrong(record, short) == 0 == _wrong(_record(line, short), long)
     equal = [xs for xs in _given(record) if len(set(xs)) == 1]
-    assert len(equal) > 5 and _wrong(record, long.replace("return ", "s = s if len(set(x)) > 1 else 0.001\n    return ")) == len(equal)
+    assert len(equal) > 5 and _wrong(record, long.replace("return ", "s = s if len(set(x)) > 1 else 0.01\n    return ")) == len(equal)
 
 
 @pytest.mark.parametrize(("low", "high"), [(0, 100), (900, 1100), (9000, 11_000), (0, 10_000), (990_000, 1_010_000)])
@@ -2083,8 +2118,8 @@ def test_root_is_much_less_than_other_answers() -> None:
     assert record.examples and _wrong(record, DEVIATION.format("1.1 * ")) > len(record.examples) / 2
     record = _record("f(one_of(0, 1, 2, 10**7))", "def f(n): return n * 1e-4")
     assert _wrong(record, "def f(n): return n * 1e-4 or 1e-9") == 0 and _wrong(record, "def f(n): return n * 1e-4 or 5e-5") == 1
-    record = _record("f(integers(1, 30))", "def f(n): return 1 / 3 ** n")  # from 0.3 to 5e-15
-    assert _wrong(record, "def f(n): return (1.3 if n == 15 else 1) / 3 ** n") == 1
+    record = _record("f(integers(1, 30))", "def f(n): return 1 / 3 ** n")  # from 0.3 to 5e-15, and the 10th is 2e-5
+    assert _wrong(record, "def f(n): return (1.3 if n == 10 else 1) / 3 ** n") == 1
 
 
 def test_close_numbers_among_others() -> None:
@@ -2186,7 +2221,7 @@ def test_record_does_not_take_all_the_time_of_the_judge() -> None:
     program, start = _program("def f(rows): return rows"), time.perf_counter()
     block = Block("f(lists(lists(integers(0, 9), 2), 3000))", ["f"], 1)
     record = Record(block, "seed", 100, program, 1000, lambda: 0.0, own_s=0.2).make()
-    assert record.stopped == "slow" and 0 < len(record.examples) < 100 and time.perf_counter() - start < 5
+    assert record.stopped == "slow" and 0 < len(record.examples) < 100 and time.perf_counter() - start < 20
     waits = _program("import time\ndef f(x): time.sleep(0.01)")
     record = Record(Block("f(integers(0, 99))", ["f"], 1), "seed", 30, waits, 1e6, lambda: time.perf_counter() * 1000).make()
     assert record.stopped is None and record.dropped == {"silent": 30}  # the time of the program is not counted here

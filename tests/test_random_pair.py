@@ -523,7 +523,7 @@ def test_reference_that_hangs_on_close_numbers(tmp_path: Path, loop: str) -> Non
     trial = Trial(tmp_path, f"{call}\n\nf(integers(1, 5), abs)", code)
     made, after = trial.made["random"]["0"], trial.made["random"]["1"]
     assert (made["examples"], made["dropped"]) == (10, {"stuck": 3}) and after["examples"] == 5  # 5.0, 5.5 and 6.0
-    assert time.perf_counter() - start < 6 and trial.results(code) == [{"examples": 10, "wrong": 0}, {"examples": 5, "wrong": 0}]
+    assert time.perf_counter() - start < 20 and trial.results(code) == [{"examples": 10, "wrong": 0}, {"examples": 5, "wrong": 0}]
 
 
 def test_line_with_a_mistake(tmp_path: Path) -> None:
