@@ -1288,7 +1288,7 @@ def _without_prompts(given: Sequence[Answers], *, alike: bool, answer: Callable[
 
 def _words(line: str) -> tuple[str, ...]:
     """With nothing in place of a number, or of several numbers."""
-    words = ("" if _NUMBER.fullmatch(word) else word for word in _PRINTED.findall(line))
+    words = ("" if _NUMBER.fullmatch(word) or _DATE.fullmatch(word) else word for word in _PRINTED.findall(line))
     return tuple(word for word, _ in itertools.groupby(words))
 
 
@@ -1562,9 +1562,10 @@ def _short(text: str, most: int) -> str:
 
 # --- two answers ------------------------------------------------------------------------
 
-_FRACTION = re.compile(r"(-?\d+\.\d+)")
+_FRACTION = re.compile(r"((?<![\d.])-?\d+\.\d+(?!\.?\d))")
 _NUMBER = re.compile(r"-?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?")
-_PRINTED = re.compile(rf"(?:(?<![\w.)\]])-)?{_NUMBER.pattern[2:]}|\w+|[^\w\s]")
+_DATE = re.compile(r"\d+(?:\.\d+){2,}")  # or a version, or an address: no number at all
+_PRINTED = re.compile(rf"{_DATE.pattern}|(?:(?<![\w.)\]])-)?{_NUMBER.pattern[2:]}|\w+|[^\w\s]")
 
 
 def _is_number(value: Any) -> bool:
@@ -1606,7 +1607,7 @@ class Rule:
         if _is_number(a):
             return _is_nan(a) if b == EMPTY else _is_number(b) and self._numbers(a, b, scale)
         if a is None or isinstance(a, (str, bytes)):
-            return type(a) is type(b) is str and _alike(a, b)
+            return type(a) is type(b) is str and self._alike(a, b, scale)
         if a == EMPTY:
             return b is None or _is_nan(b)
         if _mark(a) == _mark(b) == "table":
@@ -1695,7 +1696,23 @@ class Rule:
             return a == b
         if a.removeprefix("-").isdecimal() and b.removeprefix("-").isdecimal():
             return False  # 09:05 is not 9:5
-        return _alike(a, b) or self._numbers(float(a), float(b), scale)
+        return self._alike(a, b, scale) or self._numbers(float(a), float(b), scale)
+
+    def _alike(self, a: str, b: str, scale: float) -> bool:
+        """Two texts that differ only by one unit of the last digit in some numbers: ``0.12`` and ``0.13``.
+
+        ``0.8900000000000001`` is what Python makes of a number that nobody has rounded, so it is compared as a number.
+        """
+        x, y = _FRACTION.split(a), _FRACTION.split(b)
+        if len(x) != len(y) or x[::2] != y[::2]:
+            return False
+        for one, other in zip(x[1::2], y[1::2], strict=True):
+            digits, numbers = len(one.partition(".")[2]), (float(one), float(other))
+            alike = len(other.partition(".")[2]) == digits and abs(numbers[0] - numbers[1]) <= 1.001 * 10.0**-digits
+            exact = max(len(text.lstrip("-0.").replace(".", "")) for text in (one, other)) >= 15
+            if not (alike or (exact and self._numbers(*numbers, scale))):
+                return False
+        return True
 
 
 def _opened(value: Any) -> tuple[str, Any]:
@@ -1725,18 +1742,6 @@ def _order(value: Any) -> tuple[Any, ...]:
     if isinstance(value, list) or (isinstance(value, tuple) and len(value) > 1 and isinstance(value[1], list)):
         return 3, [_order(one) for one in (value if isinstance(value, list) else value[1])]
     return 4, repr(value)
-
-
-def _alike(a: str, b: str) -> bool:
-    """Two texts that differ only by one unit of the last digit in some numbers: ``0.12`` and ``0.13``."""
-    x, y = _FRACTION.split(a), _FRACTION.split(b)
-    if len(x) != len(y) or x[::2] != y[::2]:
-        return False
-    for one, other in zip(x[1::2], y[1::2], strict=True):
-        digits = len(one.partition(".")[2])
-        if len(other.partition(".")[2]) != digits or abs(float(one) - float(other)) > 1.001 * 10.0**-digits:
-            return False
-    return True
 
 
 def differs_at(got: Answers, expected: Answers, rule: Rule, scale: float, *, scenario: bool) -> int | None:
@@ -1806,7 +1811,7 @@ def _measured(answers: Answers) -> list[float]:
     broken: list[float] = []
     for _, value in answers:
         if _mark(value) == "printed":
-            for word in _NUMBER.findall(value[1]):
+            for word in filter(_NUMBER.fullmatch, _PRINTED.findall(value[1])):
                 (whole if word.removeprefix("-").isdecimal() else broken).append(float(word))
             continue
         for one in _numbers_in(value):

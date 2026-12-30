@@ -30,6 +30,7 @@ from pygrader_random import (
     _asks,
     _compare,
     _measured,
+    _words,
     agree,
     ask,
     case_size,
@@ -292,6 +293,34 @@ def test_printed_numbers() -> None:
     assert same("1e-05", "0.00001") and same("0.3333333333333333", "0.33333333333333337") and not same("0.33", "0.3333")
     where_it_read = [6, 90]
     assert _measured([("ok", ("printed", "n = \nСума: 5", "", where_it_read))]) == [5.0]
+    assert _measured([("ok", ("printed", "12.05.2026: -5, 0.5.", ""))]) == [0.5]
+
+
+def test_dates_and_versions_are_not_fractions() -> None:
+    returned = Rule()
+    for text in ("05.11.2026", "Дата: 05.11.2026.", "3.14.2", "192.168.0.1", "(1.10.3)", "v1.10.4-rc", "о 05.11.2026р."):
+        for other in (text.replace(".1", ".2", 1), text.replace("1", "2", 1)):
+            assert not returned.same(text, other, 1e9), (text, other)
+            assert not agree([("ok", ("printed", other, ""))], [("ok", ("printed", text, ""))], returned, 1e9, scenario=False), (text, other)
+    for text in ("0.12", "-0.12", "x=0.12.", "0.12грн", "від 0.12, до 5", "1-0.12", "0.12..", "p0.12"):
+        other = text.replace("0.12", "0.13")
+        assert returned.same(text, other, 1.0) and not returned.same(text, text.replace("0.12", "0.14"), 1.0), text
+    assert _words("до 05.11.2026") == _words("до 7") == ("до", "")
+
+
+def test_numbers_that_nobody_has_rounded() -> None:
+    """``f"{x} грн"`` differs in the 16th digit from one right program to another."""
+    returned = Rule()
+    for text, other in (
+        ("0.89 грн", "0.8900000000000001 грн"), ("12345.6789", "12345.678900000001"), ("Середнє: 5.333333333333333", "Середнє: 5.333333333333334"),
+        ("1.4999999999999999e-05", "1.5e-05"), ("5.0", "4.999999999999999"), ("-0.1, 2", "-0.10000000000000001, 2"),
+    ):
+        assert returned.same(text, other, 1.0) and returned.same(other, text, 1.0), text
+    for text, other in (
+        ("0.89 грн", "0.8910000000000001 грн"), ("0.3333333333333333", "0.33"), ("0.89 грн", "0.890 грн"), ("5", "4.999999999999999"),
+        ("0.8900000000000001 грн", "0.8900000000000001 $"), ("0.123456789", "0.123456799"),
+    ):
+        assert not returned.same(text, other, 1.0) and not returned.same(other, text, 1.0), text
 
 
 def test_object_never_agrees() -> None:
