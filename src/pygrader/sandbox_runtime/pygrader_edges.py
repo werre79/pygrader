@@ -9,7 +9,8 @@ the examples where the answer changes. ``round`` is a function, the judge replac
 more as if nothing had been rounded: such numbers are equal then in everything that it compares, sorts and divides.
 
 ``mean(prices[town]) >= mean(all_prices)`` is true for the only town. A program that adds these prices in two ways has two
-averages, and one is a trifle bigger. So the last question is what the reference would say if its averages were not equal.
+averages, and one is a trifle bigger. The same is with ``x > mean([x, x, x])``. So the last two questions are what the
+reference would say if its averages were a trifle more, or less, than they are: those of each place by a part of their own.
 """
 
 from __future__ import annotations
@@ -33,7 +34,7 @@ import types
 from collections.abc import Callable, Iterator
 from typing import Any
 
-AS_IS, UP, DOWN, TURNED, STABLE, CLOSE, APART = 0, 1, -1, 2, 3, 4, 5  # what the judge asks for: DOWN turns the order as well
+AS_IS, UP, DOWN, TURNED, STABLE, CLOSE, MORE, LESS = 0, 1, -1, 2, 3, 4, 5, 6  # what the judge asks for: DOWN turns the order as well
 TRIFLE = 2.0**-46  # of the number: more than a right program loses by rounding
 CUTS = ("int", "floor", "ceil", "trunc", "fix", "rint")
 ROUNDS = re.compile(r"\.|[eEfFgGn%]$")  # ``.2f`` of ``f"{x:.2f}"``: with ``>8`` all the digits stay
@@ -50,7 +51,9 @@ SIGNS: dict[str, Callable[[Any, Any], Any]] = {
     "Is": operator.is_, "IsNot": operator.is_not, "In": lambda one, among: one in among, "NotIn": lambda one, among: one not in among,
 }  # fmt: skip
 TURNS = {"Lt": "Gt", "LtE": "GtE", "Gt": "Lt", "GtE": "LtE", "Eq": "Eq", "NotEq": "NotEq"}  # ``0 < x`` is ``x > 0``
-MEANS = ("mean", "fmean", "nanmean", "average", "transform", "agg", "aggregate", "pivot_table")
+GROUPED = ("transform", "agg", "aggregate", "pivot_table")
+MEANS = ("mean", "fmean", "nanmean", "average", *GROUPED)
+SUMS = ("sum", "fsum", "nansum", "cumsum", "dot", "inner", "reduce", "accumulate", "agg", "aggregate")
 LIMITS = ("cut", "digitize", "histogram", "searchsorted", "between", "query")
 RANKS = (
     "max", "min", "sorted", "sort", "set", "frozenset", "nlargest", "nsmallest", "bisect", "bisect_left", "bisect_right", "divmod", "is_integer",
@@ -58,15 +61,28 @@ RANKS = (
 )  # fmt: skip
 
 _way, _left = AS_IS, 0
-_means: dict[float, set[Any]] = {}  # the averages of this question, and the places where they were made
+_files: set[str] = set()  # of the reference
+_averages: dict[Any, set[Any]] = {}  # of each place, from the question CLOSE
+_rounded: set[Any] = set()  # the places where another program may have another average
+_parts: dict[Any, float] = {}  # by which part of itself the average of a place is bigger now
 
 
-def move(way: int) -> None:
-    """From now on numbers and orders are as this ``way`` says."""
+def move(way: int) -> bool:
+    """From now on numbers and orders are as this ``way`` says. It is no question, if there is no average to move."""
     global _way, _left
     _way, _left = way, MOST
-    _means.clear()
-    vars(builtins)["_pygrader_close"] = way in (CLOSE, APART)
+    vars(builtins)["_pygrader_close"] = way in (CLOSE, MORE, LESS)
+    if way == CLOSE:
+        _averages.clear()
+        _rounded.clear()
+    if way not in (MORE, LESS):
+        return True
+    several = {place for place, ones in _averages.items() if not math.isclose(min(ones), max(ones))}
+    groups = set().union(*map(_averages.__getitem__, several))
+    alone = [place for place in _averages if place in _rounded and not any(math.isclose(one, min(_averages[place])) for one in groups)]
+    _parts.clear()
+    _parts.update({place: (number if way == MORE else -number) * TRIFLE for number, place in enumerate(alone, 1)})
+    return bool(alone)
 
 
 def watch(folder: str) -> None:
@@ -88,9 +104,10 @@ def watch(folder: str) -> None:
 def compiled(source: Any, path: str) -> types.CodeType:
     vars(builtins).update({f"_pygrader_{one.__name__}": one for one in (edge, walk, show, take, ties, near, ranked, split, share, mean, set)})
     vars(builtins).setdefault("_pygrader_close", False)
-    for changes in ([_Edges(), _Twice()], [_Edges()]):
+    _files.add(path)
+    for twice in (True, False):
         tree = ast.parse(source, path)
-        for change in changes:
+        for change in (_Edges(), _Twice(_adders(tree))) if twice else (_Edges(),):
             with contextlib.suppress(RecursionError):  # a sum of a thousand numbers
                 tree = change.visit(tree)
         with contextlib.suppress(SyntaxError):  # a name cannot be given in some places, see ``_Exact.visit_Compare``
@@ -110,8 +127,12 @@ def edge(value: Any, always: bool) -> Any:
     if _way == CLOSE:
         return value if always else _whole(value)
     with contextlib.suppress(Exception):  # an infinite Decimal
-        return value * (1 + (always or value % 1 != 0) * _way * (decimal.Decimal(TRIFLE) if exact else TRIFLE))
+        return _bigger(value, (always or value % 1 != 0) * _way * TRIFLE)
     return value
+
+
+def _bigger(value: Any, part: Any) -> Any:
+    return value * (1 + (decimal.Decimal(part) if isinstance(value, decimal.Decimal) else part))
 
 
 class _Turned(set):  # type: ignore[type-arg]
@@ -151,7 +172,7 @@ def take(value: Any) -> Any:
 def ties(sort: Any, *args: Any, **named: Any) -> Any:
     """``np.argsort(a)`` and ``rows.sort_values("price")`` leave equal items in any order: here in the old one, or turned."""
     of, turn = getattr(sort, "__self__", None), slice(None, None, -1 if _way in (DOWN, TURNED) else None)
-    if _way in (AS_IS, CLOSE) or {"kind", "inplace", "axis"} & named.keys():
+    if _way not in (UP, DOWN, TURNED, STABLE) or {"kind", "inplace", "axis"} & named.keys():
         return sort(*args, **named)
     level = _level_array if _way in (UP, DOWN) else lambda numbers: numbers
     if type(of).__module__.partition(".")[0] == "pandas" and sort.__name__ == "sort_values":
@@ -171,12 +192,12 @@ def ties(sort: Any, *args: Any, **named: Any) -> Any:
 
 
 def _spend(count: int) -> bool:
-    """Whether numbers are still compared in this way. A question may take only so much more time than usual."""
+    """Whether so many numbers are still compared in this way. A question may take only so much more time than usual."""
     global _left
-    on, _left = _left > 0, _left - count
+    _left -= count
     if _left <= 0:
         vars(builtins)["_pygrader_close"] = False
-    return on
+    return _left >= 0
 
 
 def _alike(a: Any, b: Any) -> bool:
@@ -201,13 +222,10 @@ def _whole(value: Any) -> Any:
 
 def near(sign: str, a: Any, b: Any) -> Any:
     """``a >= b`` or another comparison."""
-    if _spend(1) and sign not in ("Is", "IsNot"):
-        if _way == APART:
-            return SIGNS[sign](a, b) ^ _are_apart(a, b) if sign in TURNS else SIGNS[sign](a, b)
-        if sign not in ("In", "NotIn"):
+    if _spend(1) and _way == CLOSE:
+        if sign in TURNS:
             a, b = _level_two(a, b)
-        elif type(b) in (list, tuple, set, frozenset, dict):
-            _spend(len(b))
+        elif sign in ("In", "NotIn") and type(b) in (list, tuple, set, frozenset, dict) and _spend(len(b)):
             a = next((one for one in b if _alike(a, one)), a)
     return SIGNS[sign](a, b)
 
@@ -216,9 +234,8 @@ def _level_two(a: Any, b: Any) -> tuple[Any, Any]:
     """The same two values, but numbers that stand in one place and are alike are equal."""
     if _alike(a, b):  # with a number of numpy the answer is one of numpy, too
         return (a, a) if isinstance(a, float) and not hasattr(b, "dtype") else (b, b)
-    if type(a) is type(b) and type(a) in (list, tuple):
+    if type(a) is type(b) and type(a) in (list, tuple) and _spend(count := min(len(a), len(b))):
         pairs = [_level_two(one, other) for one, other in zip(a, b, strict=False)]
-        _spend(count := len(pairs))
         return type(a)(one for one, _ in pairs) + a[count:], type(b)(other for _, other in pairs) + b[count:]
     if hasattr(a, "dtype") or hasattr(b, "dtype"):
         with contextlib.suppress(Exception), sys.modules["numpy"].errstate(all="ignore"):  # other shapes, texts, dates
@@ -236,18 +253,15 @@ def ranked(function: Any, *args: Any, **named: Any) -> Any:
     of, name = getattr(function, "__self__", None), getattr(function, "__name__", "")
     if name == "query" and _is_array(of):
         named["level"] = named.get("level", 0) + 1  # ``@least`` is a name of the function that asks
-    if not _spend(1) or named.get("inplace"):
+    if not _spend(1) or _way != CLOSE or named.get("inplace"):
         return function(*args, **named)
     if function is divmod:
         return split("FloorDiv", *args), split("Mod", *args)
     if function in (set, frozenset) and args:
-        items = [*args[0]]
-        _spend(len(items))
-        return function(_level(items))
+        return function(_level_few([*args[0]]))
     if name == "is_integer" and isinstance(of, float):
         return split("Mod", of, 1) == 0
-    if function in (bisect.bisect_left, bisect.bisect_right) and len(args) > 1:
-        _spend(len(args[0]))
+    if function in (bisect.bisect_left, bisect.bisect_right) and len(args) > 1 and _spend(len(args[0])):
         return function(args[0], next((one for one in args[0] if _alike(one, args[1])), args[1]), *args[2:], **named)
     if function in (heapq.nlargest, heapq.nsmallest) and len(args) > 1:
         rest = dict(zip(("key",), args[2:], strict=False)) | named
@@ -258,8 +272,7 @@ def ranked(function: Any, *args: Any, **named: Any) -> Any:
         if not items:
             return function(*([] if in_place else [items]), **named)
         key = named.pop("key", None)
-        _spend(len(items))
-        keys = _level([key(one) for one in items] if key else items)
+        keys = _level_few([key(one) for one in items] if key else items)
         if function in (max, min):
             return items[function(range(len(items)), key=keys.__getitem__)]
         items = [items[place] for place in sorted(range(len(items)), key=keys.__getitem__, **named)]
@@ -347,6 +360,11 @@ def _level(values: list[Any]) -> list[Any]:
     return put(values) if same else values
 
 
+def _level_few(values: list[Any]) -> list[Any]:
+    count = sum(1 for _ in itertools.islice(_numbers(values), MOST + 1))
+    return _level(values) if _spend(count) else values
+
+
 def _level_array(value: Any, change: Callable[[list[Any]], list[Any]] = _level) -> Any:
     if hasattr(value, "isetitem"):  # a table
         value = value.copy()
@@ -367,68 +385,126 @@ def _map(change: Callable[[list[Any]], list[Any]], value: Any) -> Any:
 
 def split(sign: str, a: Any, b: Any) -> Any:
     """``0.3 // 0.1`` is 3 and ``0.3 % 0.1`` is 0: Python says 2 and 0.09999999999999998."""
-    if _spend(1) and isinstance(a, NUMBERS) and isinstance(b, NUMBERS):
+    if _spend(1) and _way == CLOSE and isinstance(a, NUMBERS) and isinstance(b, NUMBERS):
         with contextlib.suppress(ArithmeticError, TypeError):  # nothing is divided by 0, and no Decimal by a float
             if (a % 1 != 0 or b % 1 != 0) and (times := _whole(a / b)) % 1 == 0:
                 return times if sign == "FloorDiv" else type(times)(0)
     return a // b if sign == "FloorDiv" else a % b
 
 
-# --- as if two averages of the same numbers were not equal ------------------------------
+# --- as if averages were a trifle more, or less ------------------------------------------
 
 
-def share(a: Any, b: Any) -> Any:
-    """``total / count``."""
-    value = a / b
-    if _way == APART:
-        if isinstance(value, NUMBERS):
-            if b != 1 and a % 1 != 0:
-                _keep(value)
-        elif _spend(1):
-            with contextlib.suppress(Exception):  # a path, or a class of the reference
-                for total, count, one in zip(*(one.ravel().tolist() for one in sys.modules["numpy"].broadcast_arrays(a, b, value)), strict=True):
-                    if count != 1 and total % 1 != 0:
-                        _keep(one)
+def share(a: Any, b: Any, in_place: bool = False) -> Any:
+    """``total / count`` or ``total /= count``, where the total is a sum. Every program has the same one of whole numbers."""
+    exact = isinstance(a, int) or getattr(getattr(a, "dtype", None), "kind", "") in ("i", "u")
+    value = operator.itruediv(a, b) if in_place else a / b
+    with contextlib.suppress(Exception):  # a path, or a class of the reference
+        return _average(value, exact or _way == CLOSE and all(count in (1, 2) for count in _cells(b)))
     return value
 
 
 def mean(function: Any, *args: Any, **named: Any) -> Any:
     """``np.mean(prices)``, ``prices.groupby(towns).mean()``."""
+    of, name = getattr(function, "__self__", None), getattr(function, "__name__", "")
+    if not (_is_array(of) or _is_array(function) or getattr(function, "__module__", "") == "statistics"):
+        return function(*args, **named)  # a function of the reference itself: it divides, see ``share``
+    if name in GROUPED and "mean" not in repr((args, named)) and (name != "pivot_table" or "aggfunc" in named):
+        return function(*args, **named)  # ``transform("max")``
+    if args and isinstance(args[0], Iterator):
+        args = [*args[0]], *args[1:]
     value = function(*args, **named)
-    if _way == APART and _spend(1):
-        with contextlib.suppress(Exception):
-            of = getattr(function, "__self__", None)
-            if not (_is_array(of) or _is_array(function) or function.__module__ == "statistics"):
-                return value  # a function of the reference itself: it divides, see ``share``
-            of = of if _is_array(of) else args[0]
-            numbers = sys.modules["numpy"].ravel(of).tolist() if hasattr(of, "tolist") else [*of]
-            if not (all(isinstance(one, NUMBERS) for one in numbers) and (len(numbers) == 1 or all(one % 1 == 0 for one in numbers))):
-                for one in [value] if isinstance(value, NUMBERS) else _numbers(sys.modules["numpy"].ravel(value).tolist()):
-                    _keep(one)
+    with contextlib.suppress(Exception):
+        numbers = _cells(getattr(of, "obj", of) if _is_array(of) else args[0]) if _way == CLOSE else []  # that of ``prices.groupby(towns)`` is ``prices``
+        exact = len(args) < 3 and "weights" not in named and (len(numbers) < 3 or all(one * 1024 % 1 == 0 for one in numbers))
+        return _average(value, exact)
     return value
 
 
-def _keep(value: Any) -> None:
-    """An average that may be a trifle bigger or smaller in another program. 4.5 is the same in all of them."""
-    if value * 1024 % 1 != 0 and _spend(1):
-        frame, place = sys._getframe(2), []
-        while frame is not None and len(place) < 8:  # ``mean(xs)`` of the reference itself is asked from several places
+def _average(value: Any, exact: bool, place: tuple[Any, ...] = ()) -> Any:
+    """This average, or one that is a trifle more or less.
+
+    Not when some place has made several averages, and this one is among them: there ``mean(xs) == best`` only finds the
+    best of the groups once more, and none of them is everything.
+    """
+    frame = None if place else sys._getframe(2)
+    while frame is not None and len(place) < 8:  # ``mean(xs)`` of the reference itself is asked from several places
+        if frame.f_code.co_filename in _files:
             place += id(frame.f_code), frame.f_lasti
-            frame = frame.f_back
-        _means.setdefault(value, set()).add((*place,))
+        frame = frame.f_back
+    if hasattr(value, "isetitem"):  # a table: each column has averages of its own
+        for column in range(value.shape[1]):
+            value.isetitem(column, _average(value.iloc[:, column], exact, (*place, column)))
+    elif getattr(getattr(value, "dtype", None), "kind", "f") != "f":
+        return value  # how many there are, their names
+    elif _way == CLOSE:
+        if numbers := {*_cells(value)} - {0}:  # not of an empty list
+            _averages.setdefault(place, set()).update(numbers)
+            if not exact:
+                _rounded.add(place)
+    elif _spend(1) and (part := _parts.get(place)):
+        return _bigger(value, part)
+    return value
 
 
-def _are_apart(a: Any, b: Any) -> Any:
-    """Whether these two are the same average, and it was made in two places. An array of answers for arrays."""
-    if isinstance(a, NUMBERS) and isinstance(b, NUMBERS):
-        return len(_means.get(a, set()) | _means.get(b, set())) > 1 and math.isclose(a, b)
-    if _means and (hasattr(a, "dtype") or hasattr(b, "dtype")):
-        with contextlib.suppress(Exception):  # other shapes, texts, dates
-            numpy = sys.modules["numpy"]
-            x, y = numpy.broadcast_arrays(a, b)
-            _spend(x.size)
-            return numpy.reshape([bool(_are_apart(one, other)) for one, other in zip(x.ravel().tolist(), y.ravel().tolist(), strict=True)], x.shape)
+def _cells(value: Any) -> list[Any]:
+    """The numbers of an array, of a table, or of several numbers. None of them, when they are too many."""
+    if isinstance(value, NUMBERS):
+        value = [value]
+    elif "numpy" in sys.modules:
+        value = sys.modules["numpy"].ravel(value if _is_array(value) else [*value])
+    if not _spend(len(value)):
+        return []
+    return [one for one in _numbers(value.tolist() if _is_array(value) else [*value]) if math.isfinite(one)]
+
+
+def _adders(tree: ast.AST) -> set[str]:
+    """What is added up in this file: ``total`` of ``total += price``, and ``whole`` of ``def whole(rows): return total``.
+
+    ``price / count`` is the same in every program, and ``total / count`` depends on how the total was made.
+    """
+    names, given = {*SUMS}, []
+    own = {node.name: node.args.args for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.AugAssign) and isinstance(node.op, ast.Add):
+            names |= _names(node.target)
+        elif isinstance(node, ast.Assign):
+            given += [(one, node.value) for one in node.targets]
+        elif isinstance(node, (ast.AnnAssign, ast.NamedExpr)) and node.value:
+            given.append((node.target, node.value))
+        elif isinstance(node, (ast.For, ast.comprehension)):
+            given.append((node.target, node.iter))
+        elif isinstance(node, ast.FunctionDef):
+            given += [(node, one.value) for one in ast.walk(node) if isinstance(one, ast.Return) and one.value]
+        elif isinstance(node, ast.Call):
+            given += zip(own.get(*_names(node.func) or {""}, ()), node.args, strict=False)
+    for target, value in given * 3:  # a name may get what another one has got below
+        if _adds(value, names) or _is_sum(*ast.walk(value)) and _adds(value, _names(target)):  # total = total + price
+            names |= _names(target)
+    return names
+
+
+def _adds(node: ast.expr, names: set[str]) -> bool:
+    """``a + b`` is the same in every program, and ``a + b + c`` is not, nor is ``row @ weights``."""
+    for one in ast.walk(node):
+        if isinstance(one, (ast.Name, ast.Attribute)) and _names(one) & names:
+            return True
+        if isinstance(one, ast.BinOp) and (isinstance(one.op, ast.MatMult) or _is_sum(one) and _is_sum(one.left, one.right)):
+            return True
     return False
+
+
+def _is_sum(*nodes: ast.AST) -> bool:
+    return any(isinstance(one, ast.BinOp) and isinstance(one.op, ast.Add) for one in nodes)
+
+
+def _names(node: Any) -> set[str]:
+    """``a``, ``b`` and ``total`` of ``a, (b, *total[town]) = ...``."""
+    if isinstance(node, (ast.Tuple, ast.List)):
+        return set().union(*map(_names, node.elts))
+    while isinstance(node, (ast.Subscript, ast.Starred)):
+        node = node.value
+    return {getattr(node, word) for word in ("id", "attr", "arg", "name") if hasattr(node, word)}
 
 
 # --- the calls --------------------------------------------------------------------------
@@ -506,11 +582,24 @@ class _Twice(ast.NodeTransformer):
     So in the other runs the reference is as fast as without all this.
     """
 
+    def __init__(self, adders: set[str]) -> None:
+        self.adders = adders
+
+    def visit_AugAssign(self, node: ast.AugAssign) -> ast.AST:
+        """``total /= count``. An array has to stay the same one."""
+        self.generic_visit(node)
+        if not isinstance(node.op, ast.Div) or not _names(node.target) & self.adders or any(isinstance(one, ast.Call) for one in ast.walk(node.target)):
+            return node
+        total: Any = copy.deepcopy(node.target)
+        total.ctx = ast.Load()
+        value = ast.Call(ast.Name("_pygrader_share", ast.Load()), [total, node.value, ast.Constant(True)], [])
+        return ast.copy_location(ast.If(ast.Name("_pygrader_close", ast.Load()), [ast.Assign([copy.deepcopy(node.target)], value)], [node]), node)
+
     def generic_visit(self, node: ast.AST) -> ast.AST:
         super().generic_visit(node)
         for name in ("value", "test", "iter", "subject", "guard", "body") if isinstance(node, (ast.stmt, ast.match_case, ast.Lambda)) else ():
             if isinstance(one := getattr(node, name, None), ast.expr):
-                exact = _Exact()
+                exact = _Exact(self.adders)
                 other = exact.visit(copy.deepcopy(one))
                 if exact.found:
                     setattr(node, name, ast.copy_location(ast.IfExp(ast.Name("_pygrader_close", ast.Load()), other, one), one))
@@ -518,7 +607,8 @@ class _Twice(ast.NodeTransformer):
 
 
 class _Exact(ast.NodeTransformer):
-    found = False
+    def __init__(self, adders: set[str]) -> None:
+        self.adders, self.found = adders, False
 
     def visit_Lambda(self, node: ast.Lambda) -> ast.AST:
         return node  # it is called later, and has two bodies of its own
@@ -543,10 +633,11 @@ class _Exact(ast.NodeTransformer):
         return parts[0] if len(parts) == 1 else ast.BoolOp(ast.And(), parts)
 
     def visit_BinOp(self, node: ast.BinOp) -> ast.AST:
+        is_share = isinstance(node.op, ast.Div) and _adds(node.left, self.adders)
         self.generic_visit(node)
         if isinstance(node.op, (ast.Mod, ast.FloorDiv)):
             return self._call(split, ast.Constant(type(node.op).__name__), node.left, node.right)
-        if isinstance(node.op, ast.Div):
+        if is_share:
             return self._call(share, node.left, node.right)
         return node
 

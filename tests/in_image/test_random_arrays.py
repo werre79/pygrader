@@ -286,6 +286,9 @@ def test_what_rounding_has_decided_about_arrays(code: str, dropped: bool) -> Non
     assert record.dropped == ({"edge": 1} if dropped else {}) and len(record.examples) == 3 - dropped
 
 
+TOWNS = "[['a', 'a', 'a'], [1.1, 2.3, 3.3]], ['a', [0.7]], [['b', 'b'], [0.7, 0.7]], [['a', 'b', 'a'], [1.1, 0.7, 0.4]]"
+
+
 @pytest.mark.parametrize("code", [
     "means = t.groupby('town').price.mean()\n    return sorted(means[means >= t.price.mean()].index)", "means = t.groupby('town').price.mean()\n    return means.index[means - t.price.mean() >= 0].tolist()",
     "means = t.groupby('town').agg({'price': 'mean'}).price\n    return sorted(means[means >= t.price.mean()].index)", "means = t.pivot_table(index='town', values='price').price\n    return sorted(means[~(means < t.price.mean())].index)",
@@ -296,7 +299,7 @@ def test_what_rounding_has_decided_about_arrays(code: str, dropped: bool) -> Non
 ])
 def test_average_of_a_part_that_is_everything(code: str) -> None:
     """See the test of the same name in ``test_random_answers.py``."""
-    towns = "[['a', 'a', 'a'], [1.1, 2.2, 3.3]], ['a', [0.7]], [['a', 'b', 'b'], [1.5, 0.7, 0.2]], [['a', 'a', 'a'], [1, 1, 2]], [['b', 'b'], [1.5, 2.25]]"
+    towns = "[['a', 'a', 'a'], [1.1, 2.2, 3.3]], ['a', [0.7]], [['a', 'b', 'b'], [1.5, 0.7, 0.2]], [['a', 'a', 'a'], [1, 1, 2]], [['b', 'b'], [1.1, 0.7]]"
     program = types.ModuleType("solution")
     head = "import numpy as np\nimport pandas as pd\ndef f(row):\n    t = pd.DataFrame({'town': row[0], 'price': row[1]})\n    "
     exec(edges.compiled(head + code, "solution.py"), vars(program))  # noqa: S102
@@ -304,20 +307,73 @@ def test_average_of_a_part_that_is_everything(code: str) -> None:
     assert record.dropped == {"edge": 1} and len(record.examples) == 4
 
 
-def test_which_averages_may_be_different() -> None:
-    """Not that of one number or of whole ones, and not 4.5: every program has the same."""
-    edges.move(edges.APART)
-    for total, count in ((np.array([[0.7, 1.4, 3.0, 1.5]]), np.array([1, 3, 7, 3])), (pd.Series([2.6, 1.1]), 1), (np.timedelta64(5, "D"), 2)):
-        edges.share(total, count)
-    for numbers in (np.array([0.7]), np.array([[4, 5, 7]]), pd.Series([1.5, 2.5, 9.5]), [0.7]):
-        edges.mean(np.mean, numbers)
-    assert [*edges._means] == [1.4 / 3]
-    edges.mean(np.array([[0.1, 0.2], [0.4, 0.7]]).mean, axis=1)
-    assert len(edges._means) == 3
-    column = pd.Series([1.4 / 3] * 1000)
-    assert edges.near("Eq", column, column).all() and edges._left < edges.MOST - 1000
+@pytest.mark.parametrize(("line", "kept", "code"), [
+    *((f"f(t(one_of({TOWNS})))", 4, code) for code in (
+        "m = t.groupby('town').price.mean()\n    return m[m == m.max()].index.tolist()", "m = t.groupby('town').price.mean().reset_index()\n    return m[m.price >= m.price.max()].town.tolist()",
+        "g = t.groupby('town').price.agg(['sum', 'count'])\n    m = g['sum'] / g['count']\n    return m[m == m.max()].index.tolist()", "return t[t.price > t.groupby('town').price.transform('mean')].index.tolist()",
+        "return t[t.price >= t.price.sum() / len(t)].index.tolist()", "a = t.price.to_numpy()\n    return (a > a.mean()).tolist()",
+    )),
+    *(("x = one_of(98.6, 7.7, 3, 4.5)\nf(t((['a'] * 5, [x] * 5)))", kept, code) for kept, code in (
+        (2, "return int((t.price > t.price.mean()).sum())"), (2, "a = t.price.to_numpy()\n    return int((np.mean(a) <= a).sum())"), (2, "return int((t.price > t.groupby('town').price.transform('mean')).sum())"),
+        (1, "return int((t.price - t.price.sum() / len(t) >= 0).sum())"), (1, "a = t.price.to_numpy()\n    m = sum(a) / 5\n    return [m == x for x in a]"),  # who knows what has been added up there
+    )),
+])  # fmt: skip
+def test_average_and_the_numbers_themselves(line: str, kept: int, code: str) -> None:
+    """The best of the averages is one of them. But 98.6 is or is not the average of five such numbers: rounding decides."""
+    program = types.ModuleType("solution")
+    head = "import numpy as np\nimport pandas as pd\ndef t(row): return pd.DataFrame({'town': row[0], 'price': row[1]})\ndef f(t):\n    "
+    exec(edges.compiled(head + code, "solution.py"), vars(program))  # noqa: S102
+    record = Record(Block(line, ["f", "t"], 1), "seed", 100, program, 5000, lambda: 0.0, move=edges.move).make()
+    assert record.dropped == ({"edge": 4 - kept} if kept < 4 else {}) and len(record.examples) == kept
+
+
+FEW, MANY = "pd.Series([0.4, 0.7])", "pd.DataFrame({'town': 'a', 'price': [0.7, 1.4, 0.2]})"
+
+
+@pytest.mark.parametrize(("code", "is_question"), [
+    *((code, False) for code in (
+        "np.mean([0.7]), np.mean([0.4, 0.7]), np.mean([[4, 5, 7]]), pd.Series([1.5, 2.5, 9.75]).mean(), np.nanmean([4, 5, np.nan, 7])", "np.mean([4, 5, 7], 0), np.mean([]), np.mean([0.0, 0.0, 0.0])",
+        f"{FEW}.groupby([1, 1]).mean(), {FEW}.sum() / 2, {FEW}.sum() / {FEW}.count(), {FEW}.sum() / np.array([1, 2])", "np.array([4, 5, 8]).sum() / 3, sum([4, 5, 8]) / np.array([3, 7]), pd.Series([4, 5, 8]).sum() / 3", "np.array([4, 5, 8], 'uint8').sum() / 3",
+        "pd.DataFrame({'mark': [4, 5, None, 7], 'name': 'a'}).groupby('name').agg({'mark': 'mean'})", f"{MANY}.groupby('town').price.transform('max'), {MANY}.groupby('town').agg({{'price': 'sum'}})",
+        f"{MANY}.pivot_table(index='town', values='price', aggfunc='max'), {MANY}.price.to_numpy() / 3, {MANY}.price.max() / 3, np.timedelta64(5, 'D') / 2, Own().mean()",
+        f"{MANY}.price.agg('mean'), np.mean([0.2, 1.4, 0.7]), *[np.mean(xs) for xs in ([0.7, 1.4, 0.2], [0.1, 0.1, 0.2])]",
+    )),
+    *((code, True) for code in (
+        "np.average([53, 64], weights=[0.3, 0.7])", "np.average([53, 65], None, [0.3, 0.7])", "np.mean([[0.1, 0.2], [0.4, 0.7]])", "np.mean([np.array([0.1, 0.3]), np.array([0.4, 0.7])])",
+        f"{MANY}.price.sum() / 3", f"{MANY}.price.mean()", f"np.mean({MANY}.price, 0)", f"{MANY}.price.to_numpy().mean()", f"{MANY}.groupby('town').price.mean()", f"{MANY}.price.sum() / np.array([1, 2, 3])[[2, 2]]",
+        f"{MANY}.groupby('town').agg({{'price': 'mean'}})", f"{MANY}.groupby('town').agg(['mean', 'count'])", f"{MANY}.pivot_table(index='town', values='price')", f"{MANY}.price.agg('mean')",
+        f"{MANY}.groupby('town').price.transform('mean')", f"{MANY}.groupby('town').price.aggregate(func='mean')", f"{MANY}.pivot_table(index='town', values='price', aggfunc=['mean', 'max'])", f"np.nanmean([*{MANY}.price, np.nan])",
+        f"{MANY}.price.agg('sum') / 3", f"{MANY}.price.aggregate('sum') / 3", f"np.nansum({MANY}.price) / 3", f"{MANY}.price.cumsum().iloc[-1] / 3", f"np.dot({MANY}.price, [1, 1, 1]) / 3", f"np.inner({MANY}.price, [1, 1, 1]) / 3", f"{MANY}.price.to_numpy() @ np.ones(3) / 3",
+        "statistics.mean({1: 0.7, 2: 1.4, 3: 0.2}.values())", "sum([0.7, 1.4, 0.2]) / np.array([3, 1])[:1]", "pd.Series([0.7] * 4).groupby([1, 1, 1, 2]).sum() / pd.Series([3, 1], [1, 2])",
+    )),
+])  # fmt: skip
+def test_which_averages_may_be_different(code: str, is_question: bool) -> None:
+    """Not that of whole numbers, of one or of two, nor 4.5 of short ones. A maximum is no average, and three groups are not everything."""
+    program = types.ModuleType("solution")
+    exec(edges.compiled(f"import statistics\nimport numpy as np\nimport pandas as pd\nclass Own:\n    def mean(self): return 0.7\ndef f(): return [{code}]", "solution.py"), vars(program))  # noqa: S102
     edges.move(edges.AS_IS)
-    assert not edges._means
+    usual = [edges._cells(one) for one in program.f() if not isinstance(one, np.timedelta64)]
+    for way, here in ((edges.CLOSE, True), (edges.MORE, is_question), (edges.LESS, is_question)):
+        assert edges.move(way) == here
+        now = [edges._cells(one) for one in program.f() if not isinstance(one, np.timedelta64)]
+        assert (repr(now) == repr(usual)) == (way == edges.CLOSE or not is_question) and all(np.allclose(*pair, equal_nan=True) for pair in zip(now, usual, strict=True))
+    edges.move(edges.AS_IS)
+
+
+def test_a_moved_average_is_what_it_was() -> None:
+    """A column with its names, and in a table only the averages."""
+    program = types.ModuleType("solution")
+    code = f"import numpy as np\nimport pandas as pd\nT = {MANY}\ndef f():\n    m = T.groupby('town').price.mean()\n    g = T.groupby('town').price.agg(['mean', 'count', 'max'])\n    total = np.array([0.1, 0.2, 0.7])\n    same = total\n    total /= 3\n    s = np.zeros(1) + sum(T.price)\n    also = s\n    s /= 3\n    return m, g, np.mean(T.price), total is same, s is also, s"
+    exec(edges.compiled(code, "solution.py"), vars(program))  # noqa: S102
+    usual = program.f()
+    edges.move(edges.CLOSE)
+    assert program.f()[-3:-1] == (True, True)
+    assert edges.move(edges.LESS)
+    column, table, number, *same, total = program.f()
+    edges.move(edges.AS_IS)
+    assert isinstance(column, pd.Series) and column.name == "price" and column.index.tolist() == ["a"] and 0 < usual[0]["a"] - column["a"] < 1e-12
+    assert table["count"].tolist() == [3] and table["count"].dtype == int and 0 < usual[1]["mean"]["a"] - table["mean"]["a"] < 1e-12 and table.columns.tolist() == ["mean", "count", "max"]
+    assert type(number) is np.float64 and number < usual[2] and same == [True, False] and total < usual[-1]
 
 
 def test_comparison_gives_what_it_always_gives() -> None:
@@ -343,8 +399,28 @@ def test_big_arrays_are_compared_exactly_after_a_while() -> None:
     edges.move(edges.CLOSE)
     assert [bool((edges.near("Eq", big, 0.3)).all()) for _ in range(4)] == [True, True, True, False]
     edges.move(edges.CLOSE)
-    assert edges._level_array(big[:9]).size == 9 and edges._level_array(big) is not big and edges._level_array(big) is big
+    assert edges._level_array(big[:9]).size == 9 and edges._level_array(big[:9]) is not big and edges._level_array(big) is big
     edges.move(edges.AS_IS)
+
+
+@pytest.mark.parametrize("code", [
+    "np.unique(a).size", "a.argmax()", "pd.Series(a).nunique()", "pd.Series(a).rank()", "np.digitize(a, [a[1]]).sum()", "len(set(a.tolist()))",
+    "a.mean()", "np.mean(a.tolist())", "statistics.fmean(a)", "pd.Series(a).groupby(np.ones(len(a))).mean()", "pd.Series(a).groupby(np.ones(len(a))).transform('mean')", "np.average(a, weights=a)",
+])
+def test_many_numbers_at_once_are_as_they_are(code: str) -> None:
+    """With a million numbers such a question would take a second, and the reference would seem to be stuck."""
+    program = types.ModuleType("solution")
+    exec(edges.compiled(f"import statistics\nimport numpy as np\nimport pandas as pd\ndef f(a): return {code}", "solution.py"), vars(program))  # noqa: S102
+    many, few = (np.array([0.3, 0.1 * 3] * (count // 2)) for count in (4 * edges.MOST, 10))
+    seen = []
+    for numbers in (few, many):
+        exact = program.f(numbers)
+        edges.move(edges.CLOSE)
+        close = program.f(numbers)
+        edges.move(edges.MORE)
+        seen.append(all(np.array_equal(exact, other) for other in (close, program.f(numbers))))
+        edges.move(edges.AS_IS)
+    assert seen == [False, True]
 
 
 def test_reference_sorts_in_its_own_way_first() -> None:

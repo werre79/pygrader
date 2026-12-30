@@ -608,11 +608,10 @@ class StudentPeer(Places):
         result = (self._constants if lasting else self._copies)[ref] = None if copy is None else (copy,)
         return result
 
-    def tell(self, query: str, value: object, **header: Any) -> None:
+    def tell(self, query: str, value: object, **header: Any) -> Any:
         """Repeat in the student process what a test did to ``random``, ``math`` or ``print`` here."""
         __tracebackhide__ = True
-        if self.state == "ok":
-            self._request(query, "", value, **header)
+        return self._request(query, "", value, **header) if self.state == "ok" else None
 
     def serves(self, name: str) -> bool:
         if libraries.is_plotting(name):

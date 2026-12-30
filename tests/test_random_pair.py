@@ -492,6 +492,16 @@ def test_where_it_broke(tmp_path: Path) -> None:
     assert report["state"] == "timeout" and report["random"] == {"0": {"examples": 2, "wrong": 0, "broke_on": ""}}
 
 
+def test_how_many_times_the_reference_is_asked(tmp_path: Path) -> None:
+    """Without averages there are no questions about them: the trial run waits for each answer."""
+    log = tmp_path / "log"
+    code = f"def f(xs):\n    with open({str(log)!r}, 'a') as log: log.write('.')\n    return {{}}"
+    for answer, questions in (("len(xs)", 5), ("sum(xs) / len(xs)", 7)):
+        log.write_text("")
+        trial = Trial(tmp_path / str(questions), "f([one_of(1.5, 2.5), 3.0, 4.0])", code.format(answer))
+        assert trial.checks[0]["examples"] == 2 and log.stat().st_size == 2 * (questions + 1)  # and both once more in the end
+
+
 def test_reference_that_hangs(tmp_path: Path) -> None:
     folder = write_files(tmp_path, "def f(x):\n    while x == 5: pass\n    return x")
     checks = [{"title": "f", "text": "f(integers(0, 9))", "line": 1, "uses": ["f"]}]

@@ -2127,7 +2127,7 @@ class Record:
     def __init__(
         self, block: Block, seed: str, count: int, program: Any, budget_ms: float, spent_ms: Callable[[], float],
         *, room: int = MAX_RECORD, own_s: float = MAX_OWN_S, hurry: Callable[[float | None], None] = lambda _: None,
-        move: Callable[[int], None] = lambda _: None,
+        move: Callable[[int], Any] = lambda _: None,
     ) -> None:
         self.block, self.program, self._seed, self._count = block, program, seed, count
         self._room, self._own_s, self._hurry, self._move = room, own_s, hurry, move
@@ -2310,9 +2310,9 @@ class Record:
 
         def is_rounded() -> bool:
             """It says that 0.3 * 53 + 0.7 * 63 is less than 60, though the data are whole numbers. See ``pygrader_edges.py``."""
-            for way in (4, 5):
-                with self._moving(way):
-                    if not good(self._ask_about(case, answers, limit_ms)):
+            for way in (4, 5, 6):
+                with self._moving(way) as is_question:
+                    if is_question is not False and not good(self._ask_about(case, answers, limit_ms)):
                         return True
             return False
 
@@ -2346,12 +2346,12 @@ class Record:
         return again
 
     @contextlib.contextmanager
-    def _moving(self, way: int) -> Iterator[None]:
+    def _moving(self, way: int) -> Iterator[Any]:
         """Meanwhile ``round``, ``int`` and others get a trifle bigger or smaller numbers: 0.125 is rounded in two ways.
 
         See ``pygrader_edges.py``: with -1 and 2 the program also goes through its sets the other way round, with 1 and 3
         equal items stay in their order when they are sorted, with 4 it compares as if nothing had been rounded, and with
-        5 as if two averages of the same numbers were not equal.
+        5 and 6 its averages are a trifle more or less. Without averages these two are no questions: ``False``.
         """
         numpy, pandas = sys.modules.get("numpy"), sys.modules.get("pandas")
         places: list[tuple[Any, str]] = [(builtins, "round")]
@@ -2362,9 +2362,9 @@ class Record:
         with pytest.MonkeyPatch.context() as patch:
             for owner, name in places if self.moved < MAX_MOVED and way in (1, -1) else ():
                 patch.setattr(owner, name, self._moved(getattr(owner, name), way, patch))
-            self._move(way)
+            is_question = self._move(way)
             try:
-                yield
+                yield is_question
             finally:
                 self._move(0)
 
@@ -2490,14 +2490,22 @@ class Record:
         the angle between (1, 1) and (4, 4) is 0.0 or 0.0000012 of a degree. So a millionth of the usual answer is
         nothing there too, when no other answer is that small. Of several numbers that are nothing together the biggest
         root counts, but at most a tenth of the biggest number in the place of each, unless that one is only rounding.
+
+        A number may be nothing in all examples, less than what is compared at all: ``f([x] * 5)``. Then the data have to
+        tell: 1e-7 of a hundred equal numbers may be left, and 2e-6 of a degree. When the answers have no other numbers,
+        which would be compared less exactly for it, there is more room: an area by the sides of a triangle keeps more.
         """
         pairs = [[(number, one.change) for number in some] for one, some in zip(self.examples, numbers, strict=True)]
         places: list[tuple[float, float]] = []
+        data = _nearly_biggest([one.scale for one in self.examples])
+        seen, least = self._rule.near * 1e-3 * data, max(2e-6, 5e-7 * data)
+        if _nearly_biggest([*itertools.chain(*numbers)]) <= seen:
+            least = max(least, min(9e-3, 1e-4 * data))
         for place in zip(*pairs, strict=True) if even else [[*itertools.chain(*pairs)]]:
             usual, biggest = _nearly_biggest([number for number, _ in place]), max((number for number, _ in place), default=0.0)
-            root = min(1e-3 * usual, max(1e-6 * usual, 1e-7 * change / TINY))
+            root = min(1e-3 * usual, max(1e-6 * usual, 1e-7 * change / TINY)) if usual > seen else least
             root = min([root, *(number / 10 for number, moved in place if not _is_nothing(number, moved, root))])
-            places.append((root, biggest / 10 if biggest > change else math.inf))
+            places.append((root, biggest / 10 if biggest > seen else math.inf))
         for one, some in zip(self.examples, numbers, strict=True):
             roots, limits = [], []
             for number, (root, limit) in zip(some, places if even else places * len(some), strict=True):

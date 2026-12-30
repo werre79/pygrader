@@ -215,6 +215,7 @@ def test_what_rounding_leaves_is_forgiven(word: str, reference: str, right: str)
 
 @pytest.mark.parametrize(("word", "reference", "wrong", "noticed"), [
     ("floats(0, 1e9)", "x", "x + 0.01", 30), ("integers(1, 9)", "x ** 9", "x ** 9 + 0.1", 3),
+    ("integers(1, 10**5)", "x % 10 / 10", "x % 10 / 10 or 0.002", 5), ("one_of(*range(1, 25), 10**15)", "x / 7.3", "x / 7.3 + 0.1", 24),
 ])
 def test_small_answers_among_big_ones(word: str, reference: str, wrong: str, noticed: int) -> None:
     """Each example is compared as exactly as its own numbers allow."""
@@ -473,10 +474,13 @@ ANOTHER = f"def f(rows):\n    total = 0\n    for _, p in rows: total += p{PRICES
 @pytest.mark.parametrize("code", [
     f"def f(rows):{PRICES}sorted(c for c in prices if sum(prices[c]) / len(prices[c]) >= sum(whole) / len(whole))",
     f"def f(rows):{PRICES}sorted(c for c in prices if not sum(whole) / len(whole) > sum(prices[c]) / len(prices[c]))",
+    f"def mean(xs): return sum(xs) / len(xs)\ndef usual(xs): return mean(xs)\ndef score(xs): return usual(xs)\ndef f(rows):{PRICES}sorted(c for c in prices if score(prices[c]) >= score(whole))",
     f"def f(rows):{PRICES}sorted(c for c in prices if sum(prices[c]) / len(prices[c]) - sum(whole) / len(whole) >= 0)",
     f"def mean(xs): return sum(xs) / len(xs)\ndef f(rows):{PRICES}sorted(c for c in prices if mean(prices[c]) >= mean(whole))",
     f"def mean(xs):\n    s = 0\n    for x in xs: s += x\n    return s / len(xs)\ndef f(rows):{PRICES}sorted([c for c in prices if mean(whole) <= mean(prices[c])])",
     f"from statistics import mean\ndef f(rows):{PRICES}sorted(c for c in prices if mean(prices[c]) >= mean(whole))",
+    "from statistics import mean\ndef f(rows): return sorted({c for c, _ in rows if mean(p for d, p in rows if d == c) >= mean(p for _, p in rows)})",
+    f"def f(rows):{PRICES.replace('return ', 'total = 0')}\n    for p in whole: total += p\n    total /= len(whole)\n    return sorted(c for c in prices if sum(prices[c]) / len(prices[c]) >= total)",
     f"import statistics\ndef f(rows):{PRICES}sorted(c for c in prices if statistics.fmean(prices[c]) >= sum(whole) / len(whole) - 0)",
     "def f(rows):\n    sums, counts, whole = {}, {}, sum(p for _, p in rows) / len(rows)\n    for c, p in rows: sums[c], counts[c] = sums.get(c, 0) + p, counts.get(c, 0) + 1\n    return sorted(c for c in sums if sums[c] / counts[c] >= whole)",
 ])
@@ -486,13 +490,68 @@ def test_average_of_a_part_that_is_everything(code: str) -> None:
     assert record.dropped == {"edge": 1} and len(record.examples) == 4 and _wrong(record, ANOTHER) == 0
 
 
+@pytest.mark.parametrize("answer", ["sum(xs) / len(xs) % 1 == 0", "sum(xs) / len(xs) // 1", "divmod(sum(xs) / len(xs), 1)[0]"])
+def test_average_that_is_whole(answer: str) -> None:
+    """1.1 + 2.2 + 2.7 is 6 here, and 5.999999999999999 in another program. The data are whole numbers, nobody moves them."""
+    record = _record("f(one_of([11, 22, 27], [15, 25], [11, 12]))", f"def f(xs):\n    xs = [x / 10 for x in xs]\n    return {answer}")
+    assert record.dropped == {"edge": 1} and len(record.examples) == 2
+
+
+def test_three_equal_numbers_that_the_reference_adds_in_its_own_way() -> None:
+    """It divides first, so nobody sees here that this is an average."""
+    record = _record("f(lists(one_of(0.1, 0.7, 2.6), 3))", "def f(xs): return sum(x / len(xs) for x in xs) in xs")
+    assert record.dropped == {"edge": 3} and len(record.examples) == 24 and _wrong(record, "def f(xs): return sum(xs) / len(xs) in xs") == 0
+
+
+def test_groups_without_numbers_are_not_counted() -> None:
+    """The average of nothing is 0 here, and town ``a`` still has all the prices."""
+    code = "def f(d):\n    whole = [p for x in d.values() for p in x]\n    return sorted(c for c in d if sum(d[c]) / (len(d[c]) or 1) >= sum(whole) / len(whole))"
+    record = _record("f(one_of({'a': [1.1, 2.3, 3.3], 'b': []}, {'a': [1.1, 2.3], 'b': [0.7]}))", code)
+    assert record.dropped == {"edge": 1} and len(record.examples) == 1
+
+
+@pytest.mark.parametrize("code", [
+    "def f(d):\n    best = max(sum(x) / len(x) for x in d.values())\n    return sorted(k for k, x in d.items() if sum(x) / len(x) == best)",
+    "def mean(x): return sum(x) / len(x)\ndef f(d):\n    best = max(mean(x) for x in d.values())\n    return sorted(k for k, x in d.items() if mean(x) == best)",
+    "import statistics\ndef f(d):\n    best = max(statistics.mean(x) for x in d.values())\n    return sorted(k for k, x in d.items() if statistics.mean(x) == best)",
+    "def f(d):\n    best = max(d, key=lambda k: sum(d[k]) / len(d[k]))\n    return sorted(k for k in d if sum(d[k]) / len(d[k]) >= sum(d[best]) / len(d[best]))",
+    "def f(d): return sorted(k for k, x in d.items() if all(sum(x) / len(x) >= sum(y) / len(y) for y in d.values()))",
+    "def f(d):\n    means = {k: sum(x) / len(x) for k, x in d.items()}\n    return sorted(k for k in means if means[k] == max(means.values()))",
+])
+def test_the_same_averages_once_more(code: str) -> None:
+    """The best of several groups is looked for in two steps, and each of them adds the prices in the same way."""
+    record = _record("f(dicts(texts('abc', 1, 2), lists(floats(1, 500), 3, 5), 2, 5))", code)
+    assert len(record.examples) > 70  # and in most of the others two groups have the same prices
+
+
+@pytest.mark.parametrize(("line", "code"), [
+    ("p = floats(1, 99)\nn = integers(3, 9)\nf(p, n, p, n)", "def f(p, n, q, m): return 'same' if p / n == q / m else 'first' if p / n < q / m else 'second'"),
+    ("w = floats(40, 99)\nh = floats(1.5, 2)\nf((w, h), (w, h))", "def index(w, h): return w / h ** 2\ndef f(a, b): return index(*a) == index(*b), a[0] / a[1] ** 2 > b[0] / b[1] ** 2"),
+    ("x = floats(1, 99)\nf([x, x])", "import statistics\ndef f(xs): return [x for x in xs if x >= sum(xs) / len(xs)], statistics.mean(xs) in xs, statistics.fmean(xs) == sum(xs) / 2"),
+    ("x = floats(1, 99)\nf([x] * 3)", "def f(xs): return len(set(xs)), max(xs) == min(xs), xs[0] in xs[1:]"),
+    ("x = floats(1, 99)\nf([x] * 3)", "def f(xs):\n    m = sum(xs) / len(xs)\n    return [abs(x - m) < 1e-6 for x in xs], m > 100"),
+])
+def test_equal_numbers_that_every_program_has(line: str, code: str) -> None:
+    """The same division, the average of two numbers, and one that is rounded: nothing here depends on how it was added."""
+    assert len(_record(line, code).examples) == 100
+
+
+@pytest.mark.parametrize("answer", ["sum(x > m for x in xs)", "[x for x in xs if m <= x]", "m in xs", "[m not in {*xs}, 1]", "all(x == m for x in xs)", "xs[0] - m >= 0", "max(xs[0], m) == xs[0]", "m in frozenset(xs)"])
+@pytest.mark.parametrize("mean", ["sum(xs) / len(xs)", "statistics.mean(xs)", "mean(xs)", "total / len(xs)", "ratio(sum(xs), len(xs))"])
+def test_average_of_one_number_several_times(mean: str, answer: str) -> None:
+    """A third of 98.6 + 98.6 + 98.6 is 98.6 in one program and 98.59999999999998 in another."""
+    code = f"import statistics\ndef mean(xs):\n    s = 0\n    for x in xs: s += x\n    s /= len(xs)\n    return s\ndef ratio(a, b): return a / b\ndef f(xs):\n    total = 0\n    for x in xs: total = total + x\n    m = {mean}\n    return {answer}"
+    record = _record("x = floats(1, 500)\nf([x] * 3)", code)
+    assert record.dropped["edge"] > 40 and all(one.case["data"]["x"] % 0.25 == 0 for one in record.examples)
+
+
 @pytest.mark.parametrize(("line", "code"), [
     ("f(integers(0, 30))", "def f(n): return n >= 18"), ("f(lists(integers(2, 5), 1, 8))", "def f(xs): return sum(xs) / len(xs) >= 4.5"),
     ("f(integers(0, 100), integers(0, 100))", "def f(a, b): return 0.5 * a + 0.5 * b >= 60"), ("f(integers(0, 9))", "def f(n): return 1e13 + n > 1e13 + 4"),
     ("f(integers(2, 99))", "def f(a):\n    x, old = a, 0\n    while x != old: x, old = (x + a / x) / 2, (x if x != old else x)\n    return x"),
     ("f(integers(2, 99))", "def f(a):\n    lo, hi = 0, a\n    for _ in range(99):\n        mid = (lo + hi) / 2\n        lo, hi = (mid, hi) if mid * mid < a else (lo, mid)\n    return lo"),
     ("f(texts('ab', 0, 5), texts('ab', 0, 5))", "def f(a, b): return a < b, a == b, [a, 1.5] <= [b, 1.5], None == a, sorted([a, b]), max(a, b, key=len), max([a, b], key=None)"),
-    ("f(lists(integers(0, 9), 1, 5))", "def f(xs): return 0 <= 5 < len(xs) != xs[5 % len(xs)], xs[0] < 5 is True, 3 in xs, xs[0] is not None"),
+    ("f(lists(integers(0, 9), 1, 5))", "def f(xs):\n    five = 5\n    return 0 <= 5 < len(xs) != xs[5 % len(xs)], xs[0] < five is True, 3 in xs, xs[0] is not None"),
     ("f(lists(integers(0, 9), 1, 5))", "def f(xs): return xs[0] - 5 > 0, 0 <= 5 - xs[0], 0 < xs[0] - 5 < 3, xs[0] - 5 == False, 0 in xs, xs[0] - 5 in [0], xs[0] - 5 is None"),
     ("f(lists(integers(0, 9), 1, 5))", "def f(xs): return xs[0] + 5 > 0, xs[0] * 3 == 0, xs[0] - 5 > 2, 1 < xs[0] - 5, xs[0] - 5 != 1"),
     ("f(lists(integers(0, 9), 1, 5))", "def mean(xs): return sum(xs) / len(xs)\ndef f(xs): return mean(xs) == mean(xs[::-1]), mean(xs) >= mean(xs * 2), mean(xs) > 4.7, mean(xs) < 13 / 3"),
@@ -507,7 +566,8 @@ def test_average_of_a_part_that_is_everything(code: str) -> None:
     ("f(integers(0, 9))", "log = []\ndef one(n): return log.append(n) or n / 2\ndef f(n): return log.clear() or 1 < one(n) <= 4, len(log)"),
     ("f(integers(0, 9))", "def f(n): return [x for x in [y for y in range(n) if 1 < abs(y) < 5]], 10 ** 400 > n * 0.5, n * 0.5 != 10 ** 400, float('nan') == n, n / 2 in range(4), n % 1.5"),
     ("f(integers(0, 9))", "from decimal import Decimal\ndef f(n): return Decimal('nan') == n, Decimal('sNaN') is None, Decimal(n) / 4 % 1 == 0, Decimal(n) / 4 // 1, max([], default=n), max(range(n), default=1.5)"),
-    ("f(lists(integers(0, 9), 1, 5))", "from bisect import bisect\nimport heapq\ndef f(xs): return bisect(sorted(xs), 4), heapq.nlargest(2, xs), heapq.nsmallest(2, xs, key=lambda x: -x), sorted(xs, reverse=True), xs.sort(), xs"),
+    ("f(integers(2, 9))", "class Clock:\n    def __init__(self, h): self.h = h\n    def __mod__(self, h):\n        if h < 2: raise ValueError\n        return self.h % h\n    def __rmod__(self, h): return h % self.h\ndef f(n): return Clock(7.5) % n, 7 % Clock(n), '%.1f' % n"),
+    ("f(lists(integers(0, 9), 1, 5))", "from bisect import bisect\nimport heapq\ndef f(xs): return bisect(a=sorted(xs), x=4), bisect(sorted(xs), 4), heapq.nlargest(2, xs), heapq.nsmallest(2, xs, key=lambda x: -x), sorted(xs, reverse=True), xs.sort(), xs"),
 ])
 def test_comparison_that_is_as_exact_as_it_looks(line: str, code: str) -> None:
     record = _record(line, code)
@@ -523,6 +583,12 @@ def test_script_is_compiled_once() -> None:
 def test_reference_may_compare_before_the_first_question(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delattr(builtins, "_pygrader_close", raising=False)
     assert _program("LEAST = 5 if 2 < 3 else 1\ndef f(n): return n >= LEAST", reference=True).f(5)
+
+
+def test_comparison_that_cannot_be_asked_about() -> None:
+    """Python gives no name to ``n + 1`` in that place. The number that is cut off is still looked at."""
+    record = _record("f(one_of(29, 50))", "def f(n): return int(n / 100 * 100), [m for m in ([1] if 0 <= n + 1 < 500 else [])]")
+    assert record.dropped == {"edge": 1} and len(record.examples) == 1
 
 
 def test_exchange_of_two_items_is_as_fast_as_ever() -> None:
@@ -544,14 +610,86 @@ def test_long_work_is_compared_exactly_after_a_while() -> None:
     assert some.f(100, 0.1 * 3) == 0
 
 
+XS, COUNTED = "[0.1, 0.7, 0.4]", "\n    for c, p in rows: sums[c], counts[c] = sums.get(c, 0) + p, counts.get(c, 0) + 1\n    return "
+
+
+@pytest.mark.parametrize(("code", "is_question"), [
+    *((f"def f(): {code}", True) for code in (
+        f"return sum({XS}) / 3", f"return math.fsum({XS}) / 3", "return (0.1 + 0.7 + 0.4) / 3", "return (0.1 + (0.7 + 0.4)) / 3", f"return functools.reduce(lambda a, b: a + b, {XS}) / 3", f"return [*itertools.accumulate({XS})][-1] / 3",
+        f"\n    s = 0\n    for x in {XS}: s += x\n    return s / 3", f"\n    s = 0\n    for x in {XS}: s = s + x\n    return s / 3", f"\n    s = sum({XS})\n    return s / 3", f"\n    s: float = sum({XS})\n    return s / 3",
+        f"return s / 3 if (s := sum({XS})) else 0", f"\n    s, n = sum({XS}), 3\n    return s / n", f"\n    n, (s, *_) = 3, [sum({XS})]\n    return s / n", f"\n    s = sum({XS})\n    s /= 3\n    return s", f"\n    s = [sum({XS})]\n    s[0] /= 3\n    return s",
+        f"return [s / n for s, n in [(sum({XS}), 3)]][0]", f"\n    for i, (s, n) in enumerate([(sum({XS}), 3)]): return s / n", f"\n    a = s = sum({XS})\n    return a / 3", f"\n    first = last / 3 if (last := sum({XS})) else 0\n    return first",
+        "return [(a + b + c) / 3 for a, b, c in ((0.1, 0.2, 0.3), (0.3, 0.2, 0.1))]", f"\n    [s, n] = sum({XS}), 3\n    return s / n", f"\n    *s, n = sum({XS}), 3\n    return s[0] / n", f"\n    s: float\n    s = sum({XS})\n    return s / 3",
+    )),
+    *((f"{own}\ndef f(): return {code}", True) for own, code in (
+        ("def total(xs): return sum(xs)", f"total({XS}) / 3"), ("def whole(xs): return total(xs)\ndef total(xs):\n    s = 0\n    for x in xs: s += x\n    return s", f"whole({XS}) / 3"), ("def ratio(a, b): return a / b", f"ratio(sum({XS}), 3)"),
+        ("def whole(xs): return total(xs)\ndef total(xs): return added(xs)\ndef added(xs):\n    s = 0\n    for x in xs: s += x\n    return s", f"whole({XS}) / 3"),
+        ("class Marks:\n    s = 0\n    def add(self, x): self.s += x\n    def mean(self): return self.s / 3", f"[(marks := Marks()), [marks.add(x) for x in {XS}], marks.mean()][-1]"),
+        ("def mean(xs):\n    xs = iter(xs)\n    return statistics.mean(xs)", f"mean({XS})"), ("", f"statistics.mean({XS})"), ("", f"statistics.fmean(x for x in {XS})"), ("", "statistics.mean({1: 0.1, 2: 0.7, 3: 0.4}.values())"),
+        ("def f(rows):\n    sums, counts = {}, {}" + COUNTED + "[s / counts[c] for c, s in sums.items()]\ng = f", "g([('a', 0.1), ('a', 0.7), ('a', 0.4)])"), ("def f(rows):\n    sums, counts = {}, {}" + COUNTED + "sums['a'] / counts['a']\ng = f", "g([('a', 0.1), ('a', 0.7), ('a', 0.4)])"),
+    )),
+    *((f"def f(): {code}", False) for code in (
+        "return 0.7 / 3", "return (0.1 + 0.7) / 3", f"return max({XS}) / 3", "return sum([4, 5, 8]) / 3", f"return sum({XS}) / 1", "return sum([0.1, 0.7]) / 2", "return sum([]) / 3", "return sum([0.0, 0.0]) / 3", f"return statistics.median({XS})", "return statistics.mean([0.1, 0.7])",
+        "return statistics.mean([1.5, 2.25, 4])", f"return sum({XS}) // 3", f"return 3 / sum({XS})", f"return len({XS}) / 7", "\n    a = sum([1])\n    p = 0.7\n    p /= 3\n    return p", f"return [sum(xs) / 3 for xs in ({XS}, [0.2, 0.2, 0.2])]", f"return sum({XS}) / 3, [math.fsum(xs) / 3 for xs in ({XS}, [0.2, 0.2, 0.2])]",
+        "return (0.1 + 0.2 + 0.3) / 3, [math.fsum(xs) / 3 for xs in ([0.3, 0.2, 0.1], [0.5, 0.7, 0.2])]", "return statistics.mean(data=[0.1, 0.7, 0.4])",
+        "return (0.1 + 0.7) * 2 / 3", "\n    p = 0.7\n    p = p * 2\n    return p / 3", f"\n    places, s = iter([0, 1]), [sum({XS}), 5.0]\n    s[next(places)] /= 3\n    return s",
+    )),
+    ("def mean(xs): return (min(xs) + max(xs)) / 2\ndef f(): return mean([0.1, 0.7, 0.4])", False),
+    ("class Money:\n    def __init__(self, x): self.x = x\n    def __add__(self, x): return Money(self.x + x)\n    def __truediv__(self, n): return Money(self.x / n)\ndef f():\n    total = Money(0)\n    for x in [0.1, 0.7, 0.4]: total += x\n    return (total / 3).x", False),
+    ("class Total:\n    x = 0\n    def __iadd__(self, x): self.x += x; return self\n    def __itruediv__(self, n): self.x /= n; return self\ndef f():\n    total = same = Total()\n    for x in [0.1, 0.7, 0.4]: total += x\n    total /= 3\n    return total is same and total.x", True),
+])  # fmt: skip
+def test_which_divisions_are_averages(code: str, is_question: bool) -> None:
+    """Of numbers that are added up, and not only of two: ``0.1 + 0.7 + 0.4`` is not the same sum in every program."""
+    some = types.ModuleType("solution")
+    exec(edges.compiled(f"import functools, itertools, math, statistics\n{code}", "solution.py"), vars(some))  # noqa: S102
+    usual = some.f()
+    edges.move(edges.CLOSE)
+    assert some.f() == usual and edges.move(edges.MORE) == is_question
+    more = some.f()
+    assert edges.move(edges.LESS) == is_question and (more == usual, some.f() == usual, more == some.f()) == (not is_question,) * 3
+    edges.move(edges.AS_IS)
+
+
+@pytest.mark.parametrize("code", [
+    "len(set(xs))", "len(frozenset(x for x in xs))", "len({x for x in xs})", "xs.index(max(xs))", "max(range(len(xs)), key=xs.__getitem__)", "sorted(range(len(xs)), key=xs.__getitem__)[:3]", "xs.sort() or xs[1]",
+    "bisect.bisect_left(sorted(xs), xs[1])", "heapq.nlargest(1, range(len(xs)), xs.__getitem__)", "xs[1] in xs[::2]", "xs[1] not in (*xs[::2],)", "xs[::2] == xs[1::2]", "max(xs[0::2], xs[1::2])[0]", "bisect.bisect_left(xs, xs[1])",
+])
+def test_many_numbers_at_once_are_compared_exactly(code: str) -> None:
+    """``max`` of a million numbers would take a second instead of some milliseconds, as if the reference were stuck."""
+    some = types.ModuleType("solution")
+    exec(edges.compiled(f"import bisect, heapq\ndef f(xs): return {code}", "solution.py"), vars(some))  # noqa: S102
+    many, few = ([0.3, 0.1 * 3] * (count // 2) for count in (4 * edges.MOST, 10))
+    exact = some.f([*many]), some.f([*few])
+    edges.move(edges.CLOSE)
+    close = some.f([*few])
+    edges.move(edges.CLOSE)
+    assert (some.f([*many]), close != exact[1]) == (exact[0], True)
+    edges.move(edges.AS_IS)
+
+
+@pytest.mark.parametrize("way", [edges.CLOSE, edges.MORE])
+@pytest.mark.parametrize("code", ["a >= b", "max(a, b)", "divmod(a, b)", "a % b", "sum([a, b, a]) / 3", "statistics.mean([a, b, a])"])
+def test_each_of_many_questions_counts(code: str, way: int) -> None:
+    """However many of them there are, the reference is never much slower than usual."""
+    some = types.ModuleType("solution")
+    exec(edges.compiled(f"import statistics\ndef f(n, a, b):\n    for _ in range(n): {code}", "solution.py"), vars(some))  # noqa: S102
+    edges.move(way)
+    some.f(edges.MOST + 1, 0.7, 0.4)
+    assert -9 < edges._left <= 0 and not vars(edges.builtins)["_pygrader_close"]
+    edges.move(edges.AS_IS)
+
+
 @pytest.mark.parametrize(("code", "exact"), [
-    ("sum(a / 3 >= b / 3 for _ in range(n))", edges.MOST - edges.MOST // 3), ("sum(means[0] >= means[1] for means in [(a / 3, b / 3)] for _ in range(n))", 2), ("sum(max(a, 1) / 3 >= a for _ in range(n))", 0),
+    ("sum((a + a + a) / 3 >= (b + b + b) / 3 for _ in range(n))", edges.MOST - edges.MOST // 3 - 1),
+    ("sum(means[0] >= means[1] for means in [((a + a + a) / 3, (b + b + b) / 3)] for _ in range(n))", 0), ("sum(max(a, 1) / 3 >= a for _ in range(n))", 0),
 ])
 def test_averages_are_compared_exactly_after_a_while(code: str, exact: int) -> None:
     """A comparison is one question, and so are a division and ``max``: they all take more time in this run."""
     some = types.ModuleType("solution")
     exec(edges.compiled(f"def f(n, a, b): return {code}", "solution.py"), vars(some))  # noqa: S102
-    edges.move(edges.APART)
+    edges.move(edges.CLOSE)
+    some.f(3, 0.7, 0.7)
+    edges.move(edges.MORE)
     assert some.f(edges.MOST, 0.7, 0.7) == exact
     assert edges._left <= 0 and not vars(edges.builtins)["_pygrader_close"]
     edges.move(edges.AS_IS)
@@ -1545,16 +1683,18 @@ def test_edge_of_typed_numbers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
     assert record.dropped == {"edge": 1} and len(record.examples) == 2
 
 
-def test_reference_is_asked_five_times_for_a_usual_example() -> None:
-    """As it is, with bigger numbers, with smaller ones, as if nothing had been rounded, and as if averages were not equal."""
-    calls = []
-    program = types.SimpleNamespace(f=lambda x: calls.append(x) or x)
-    assert len(Record(Block("f(floats(0, 9))", ["f"], 1), "seed", 100, program, 1000, lambda: 0.0).make().examples) == 100
-    assert len(calls) == 500
-    for text, questions in (("f([one_of(1.0, 2.0), 3.0])", 5), ("f([one_of(1.5, 0.0), one_of(0.0)])", 5), ("f([one_of(1.5, 2.5), 3.0])", 6)):
-        calls.clear()
-        assert len(Record(Block(text, ["f"], 1), "seed", 100, program, 1000, lambda: 0.0).make().examples) == 2
-        assert len(calls) == 2 * questions  # only of several numbers can rounding hide something
+@pytest.mark.parametrize(("text", "code", "questions"), [
+    ("f(floats(0, 9))", "", 4), ("f([one_of(1.0, 2.0), 3.0])", "", 4), ("f([one_of(1.5, 0.0), one_of(0.0)])", "", 4), ("f([one_of(1.5, 2.5), 3.0])", "", 5),
+    ("f([one_of(1.5, 2.5), 3.0, 4.0])", "sum(x) / len(x)", 7), ("f([one_of(1, 2), 3, 4])", "sum(x) / len(x)", 4), ("f([one_of(1.5, 2.5), 3.0])", "sum(x) / len(x)", 5),
+])  # fmt: skip
+def test_reference_is_asked_four_times_for_a_usual_example(text: str, code: str, questions: int) -> None:
+    """As it is, with bigger numbers, with smaller ones, and as if nothing had been rounded.
+
+    Once more when rounding can hide something, that is only of several numbers. And twice with other averages, if it has them.
+    """
+    program = _program(f"log = []\ndef f(x): return log.append(x) or {code or 'x'}", reference=True)
+    record = Record(Block(text, ["f"], 1), "seed", 100, program, 1000, lambda: 0.0, move=edges.move).make()
+    assert len(record.examples) in (2, 100) and len(program.log) == len(record.examples) * questions
 
 
 def test_many_roundings_do_not_take_all_the_time() -> None:
@@ -1817,6 +1957,7 @@ SQUARES = "import math\ndef f(x): return {}math.sqrt(max(0, sum(i * i for i in x
     ("f(lists(floats(150, 200), 1, 15))", DEVIATION.format(""), SQUARES.format(""), DEVIATION.replace("/ len(x))", "/ max(1, len(x) - 1))").format("")),
     ("f(lists(floats(169, 171), 1, 15))", DEVIATION.format(""), SQUARES.format(""), DEVIATION.format("1.0001 * ")),
     ("f(lists(floats(-9, 9), 1, 15))", DEVIATION.format("m, "), SQUARES.format("sum(x) / len(x), "), DEVIATION.format("m, 0 * ")),
+    ("f(lists(integers(1, 9), 5))", *(one.replace("def f(x):", "def f(x):\n    x = [i / 3 for i in x]\n   ") for one in (DEVIATION.format(""), SQUARES.format(""), DEVIATION.format("1.0001 * ")))),
     ("f((integers(1, 9), integers(-9, 9)), (integers(1, 9), integers(-9, 9)))", ANGLE, COSINE, ANGLE.replace("abs(", "0.99999 * abs(")),
     ("f((floats(1, 9), floats(-9, 9)), (floats(1, 9), floats(-9, 9)))", ANGLE, COSINE, ANGLE.replace("abs(", "1e-4 + abs(")),
 ])  # fmt: skip
@@ -1827,6 +1968,67 @@ def test_root_of_what_rounding_leaves(text: str, one: str, other: str, wrong: st
             record = _record(text, reference, seed=f"root {seed}")
             assert len(record.examples) > 80 and _wrong(record, program) == 0, (seed, reference)
             assert _wrong(record, wrong) > 0
+
+
+AREA = "import math\ndef f(a, b, c): return abs((b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1])) / 2"
+HERON = """import math
+def f(a, b, c):
+    x, y, z = math.dist(a, b), math.dist(b, c), math.dist(a, c)
+    p = (x + y + z) / 2
+    return math.sqrt(max(0, p * (p - x) * (p - y) * (p - z)))"""
+LOOPS = """def f(x):
+    s = q = 0
+    for i in x:
+        s += i
+        q += i ** 2
+    return s / len(x), abs(q / len(x) - (s / len(x)) ** 2) ** 0.5"""
+
+
+@pytest.mark.parametrize(("text", "one", "other", "wrong"), [
+    ("x = floats(1, 99)\nf([x] * 5)", DEVIATION.format(""), SQUARES.format(""), DEVIATION.format("0.01 + ")),
+    ("x = floats(1, 99)\nf([x] * integers(1, 9))", DEVIATION.format("m, "), SQUARES.format("sum(x) / len(x), "), DEVIATION.format("m, 0.002 + ")),
+    ("x = floats(1e3, 1e5)\nf([x] * 5)", DEVIATION.format(""), SQUARES.format(""), DEVIATION.format("0.1 + ")),
+    ("x = floats(1e5, 1e6)\nf([x] * 5)", DEVIATION.format(""), SQUARES.format(""), DEVIATION.format("1.0 + ")),
+    ("x = floats(1e5, 1e6)\nf([x] * 5)", DEVIATION.format("m, "), SQUARES.format("sum(x) / len(x), "), DEVIATION.format("m, 1.0 + ")),
+    ("x = floats(1e5, 1e6)\nf([x] * 99)", DEVIATION.format("m, "), LOOPS, DEVIATION.format("m, 1.0 + ")),
+    ("x = floats(0, 1)\nf([x] * 5)", DEVIATION.format(""), SQUARES.format(""), DEVIATION.format("2e-4 + ")),
+    ("x, y = floats(1, 99), one_of(*[0] * 24, 5)\nf([x, x, x, x, x + y])", DEVIATION.format(""), SQUARES.format(""), DEVIATION.format("0.01 + ")),
+    ("x, y = floats(0, 1), floats(0.1, 1)\nf((x, y), (x, y))", ANGLE, COSINE, ANGLE.replace("abs(", "1e-3 + abs(")),
+    ("x, y, k = integers(1, 99), integers(1, 99), integers(2, 9)\nf((x, y), (k * x, k * y))", ANGLE, COSINE, ANGLE.replace("abs(", "0.01 + abs(")),
+    ("x, y = floats(0, 1), floats(0.1, 1)\nf((x, y), (x, y))", f"{ANGLE}, a[0]", f"{COSINE}, a[0]", f"{ANGLE}, a[0]".replace("abs(", "1e-4 + abs(")),
+    ("x, y, k = floats(1, 9), floats(1, 9), integers(2, 9)\nf((0, 0), (x, y), (k * x, k * y))", AREA, HERON, AREA.replace("abs(", "0.002 + abs(")),
+    ("x, y, k = integers(1, 30), integers(1, 30), integers(2, 9)\nf((0, 0), (x, y), (k * x, k * y))", AREA, HERON, AREA.replace("abs(", "0.01 + abs(")),
+    ("x, y, k = integers(1, 30), integers(1, 30), integers(2, 9)\nf((0, 0), (x, y), (k * x, k * y + one_of(*[0] * 24, 50)))", AREA, HERON, AREA.replace("abs(", "0.01 + abs(")),
+    ("x, y = floats(1, 99), floats(1, 99)\nf((0, 0), (x, y), (0.3 * x, 0.3 * y))", AREA, HERON, AREA.replace("abs(", "0.01 + abs(")),
+])  # fmt: skip
+def test_right_answer_that_is_always_zero(text: str, one: str, other: str, wrong: str) -> None:
+    """The deviation of equal numbers, the angle of a vector with itself. No usual answer tells here what is small."""
+    for seed in range(4):
+        record = _record(text, one, seed=f"zero {seed}")
+        assert len(record.examples) > 60 and _wrong(record, other) == 0, seed
+        assert _wrong(record, wrong) == len(record.examples)
+
+
+@pytest.mark.parametrize(("text", "code", "wrong"), [
+    ("x = floats(1, 99)\nf([x] * 5)", DEVIATION.format("m, "), DEVIATION.format("m + 1e-4, ")),
+    ("f(lists(floats(1000, 10**6), 1, 20))", "def f(x): return sum(x), float(max(x) > 2e6)", "def f(x): return sum(x), float(max(x) < 2e6)"),
+    ("f(integers(1, 10**6))", "def f(n): return n - n", "def f(n): return 1"), ("f(integers(1, 10**6))", "def f(n): return n - n", "def f(n): return 1.0"),
+])  # fmt: skip
+def test_mistake_beside_an_answer_that_is_always_zero(text: str, code: str, wrong: str) -> None:
+    record = _record(text, code)
+    assert _wrong(record, code) == 0 and _wrong(record, wrong) == len(record.examples)
+
+
+def test_small_answer_beside_big_whole_numbers() -> None:
+    """The last digit of 1234567890123456 is exact in every program."""
+    record = _record("f(integers(10**15, 2 * 10**15))", "def f(n): return float(n % 10)")
+    assert _wrong(record, "def f(n): return n % 10") == 0 and _wrong(record, "def f(n): return float(n % 10 + 1)") == len(record.examples) == 100
+
+
+def test_biggest_number_of_a_range_when_there_is_an_answer_beyond_it() -> None:
+    """1 and 1 are the most that there may be. The reference is exact there, and ``0.1 * a + 0.2 * b <= 0.3`` is not."""
+    record = _record("f(floats(0, 1), floats(0, 1))", "def f(a, b): return a + 2 * b <= 3")
+    assert record.dropped == {"edge": 1} and _wrong(record, "def f(a, b): return 0.1 * a + 0.2 * b <= 0.3") == 0
 
 
 def test_big_numbers_beside_a_root_do_not_hide_a_mistake() -> None:
@@ -1850,6 +2052,17 @@ def test_roots_of_two_sizes(answer: str) -> None:
     assert _wrong(record, short) == 0 == _wrong(_record(line, short), long)
     equal = [xs for xs in _given(record) if len(set(xs)) == 1]
     assert len(equal) > 5 and _wrong(record, long.replace("return ", "s = s if len(set(x)) > 1 else 0.001\n    return ")) == len(equal)
+
+
+@pytest.mark.parametrize(("low", "high"), [(0, 100), (900, 1100), (9000, 11_000), (0, 10_000), (990_000, 1_010_000)])
+def test_rounding_of_squares_beside_a_root(low: int, high: int) -> None:
+    """The first number is always nothing, and rounding leaves more of the squares than of the numbers themselves."""
+    rest = "sum(i * i for i in x) - len(x) * (sum(x) / len(x)) ** 2 - sum((i - sum(x) / len(x)) ** 2 for i in x), "
+    long, short = DEVIATION.format(rest), SQUARES.format(rest)
+    for seed in "abcde":
+        record = _record(f"f(lists(floats({low}, {high}), 1, 15))", long, seed=seed)
+        assert record.examples and _wrong(record, short) == 0, seed
+        assert _wrong(record, long.replace(", math", f", {high / 100} + math")) == len(record.examples)
 
 
 def test_small_number_beside_a_root_is_still_compared() -> None:
