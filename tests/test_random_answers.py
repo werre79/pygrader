@@ -402,6 +402,13 @@ def test_order_of_a_set_that_does_not_matter(code: str) -> None:
     assert not record.dropped and len(record.examples) == 100
 
 
+@pytest.mark.parametrize("code", ["return random.randint(1, 2)", "return random.sample(range(n), 2)", "return random.random() < 0.1"])
+def test_random_reference_is_not_told_about_sets(code: str) -> None:
+    """It gives the same answer twice by chance, and another one when its sets are turned round."""
+    record = _record("f(integers(2, 60))", f"import random\nrandom.seed(1)\ndef f(n): {code}")
+    assert record.dropped["unstable"] > 1 and "order" not in record.dropped
+
+
 def test_two_answers_that_are_as_good() -> None:
     """The most frequent number: where two are, nobody can say which one is right, and all the others are asked about."""
     record = _record("f(lists(integers(0, 3), 1, 12))", "def f(xs): return max(set(xs), key=xs.count)")

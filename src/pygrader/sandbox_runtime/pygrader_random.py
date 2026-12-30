@@ -2129,6 +2129,8 @@ class Record:
             self.stopped = "few"
         if not self.examples:
             self.dropped += self._emptied
+        if self.dropped["unstable"]:  # it is random, and not only where sets are turned round
+            self.dropped["unstable"] += self.dropped.pop("order", 0)
         if self.dropped["order"] > len(self.examples):
             raise LineError(block.last_line, ORDER)
         self._drop_hidden()
