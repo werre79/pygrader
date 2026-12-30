@@ -1228,7 +1228,7 @@ def ask(block: Block, case: Case, program: Any, like: Answers | None = None) -> 
     out = io.StringIO()
     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
         if block.script:
-            return [_typed(case["steps"][0][1]["_typed"], program.__name__, out)]
+            return [_typed(case["steps"][0][1]["_typed"], program.__name__, out, work=like is not None)]
         lender = _Lender(block.live)
         space = block.space() | {"_lent": lender, "_near": _Near(block, case)}
         for name in block.uses:  # only these: each of them is a question to the program
@@ -1295,8 +1295,12 @@ def _typing(lines: Iterable[str], out: io.StringIO) -> Iterator[list[int]]:
         yield typed.cuts
 
 
-def _typed(lines: list[str], name: str, out: io.StringIO) -> tuple[str, Any]:
-    """What a program prints when these lines are typed in for it."""
+def _typed(lines: list[str], name: str, out: io.StringIO, *, work: bool) -> tuple[str, Any]:
+    """What a program prints when these lines are typed in for it.
+
+    A student may write ``input()`` at the end, to see the window until a key is pressed. What such a program has
+    printed is compared as usual, but the reference has to manage with the lines that the teacher has described.
+    """
     with _typing(lines, out) as cuts:
         try:
             runpy.run_module(name, run_name="__main__")
@@ -1305,6 +1309,8 @@ def _typed(lines: list[str], name: str, out: io.StringIO) -> tuple[str, Any]:
         except StudentGoneError:
             raise
         except Exception as error:  # noqa: BLE001 - whatever the program raises is its answer
+            if work and isinstance(error, EOFError):
+                return "ok", ("printed", out.getvalue(), "", cuts, _refusal(error))
             return "refused", _refusal(error)
     return "ok", ("printed", out.getvalue(), "", cuts)
 
@@ -1345,7 +1351,7 @@ def _without_prompts(given: Sequence[Answers], *, alike: bool, answer: Callable[
     for [(kind, value)], (*before, last) in zip(given, pieces, strict=True):
         if _mark(value) == "printed":
             lines = [line for line in itertools.chain(*before) if answer(_words(line))]
-            value = ("printed", "\n".join(lines + last), "нічого, крім запрошень до вводу" if value[1].strip() else "", [])
+            value = ("printed", "\n".join(lines + last), "нічого, крім запрошень до вводу" if value[1].strip() else "", [], *value[4:])
         bare.append([(kind, value)])
     return bare
 
@@ -1439,7 +1445,7 @@ def _answer(
     """The answer to one question. Besides what ``_Reader`` gives, its value may be:
 
     ``("printed", text, note)`` or ``("changed", [[name, value], ...], note)`` when nothing is returned
-    (a whole program has one part more: how much was printed each time it read a line),
+    (a whole program has one part more, how much was printed each time it read a line, and perhaps how it broke off),
     ``("nothing", note)`` when the reference returns something here, ``("raised", "ValueError")``. A
     note is for a person: it says what the program did instead. ``("held", True, "i = 5", [0])`` is of
     a condition. The last list has the numbers of questions to which an empty answer is a usual one.
@@ -1564,7 +1570,8 @@ def said(block: Block, answers: Answers, *, labels: bool = False) -> str:
     if kind not in ("ok", "endless"):
         text = _visible(value)
     elif mark == "printed":
-        text = _visible(value[1]).strip("\n") if value[1].strip() else value[2] or "нічого не надруковано"
+        text, end = _visible(value[1]).strip("\n") if value[1].strip() else value[2], "".join(value[4:])
+        text = f"{text} ({end})" if text and end else text or end or "нічого не надруковано"
     elif mark == "changed":
         text = value[2] or _changes(value[1])
     elif mark == "nothing":

@@ -544,6 +544,28 @@ def test_what_is_shown_has_no_words_that_ask(typed: Callable[..., Any]) -> None:
     assert compare("print('Скільки чисел?')\nn = int(input()) / 0")["got"] == "ZeroDivisionError: division by zero"
 
 
+@pytest.mark.parametrize("text", ["n = integers(0, 4)\nkeyboard(n, *lists(integers(0, 9), n))", "keyboard(2, 7, 8)"])
+def test_a_program_may_wait_for_a_key_at_the_end(typed: Callable[..., Any], text: str) -> None:
+    """``input()`` keeps the window of the program open, and here nobody presses a key."""
+    compare = typed(text, PROMPTS["input"])
+    waits = ("input('Натисніть Enter, щоб вийти')", "print('Натисніть Enter')\ninput()", "print('\\nКінець')\ninput(), input()")
+    for number, code in enumerate(PROMPTS.values()):
+        assert compare(f"{code}\n{waits[number % len(waits)]}")["wrong"] == 0, code
+    end = " (EOFError: EOF when reading a line)"
+    assert compare(ASKED.replace("s = 0", "s = 1") + "input()")["got"].endswith(end)
+    assert compare(ASKED.replace("s = 0", "s = 1") + "input()")["got"].startswith("Сума: ")
+    assert compare(ASKED + "print('Сума:', s + 1)\ninput()")["wrong"]
+    assert compare("n = input()\nwhile True: input()")["got"] == "EOFError: EOF when reading a line"
+    assert compare("n = input()\nprint('Числа')\nwhile True: input()")["got"] == "нічого, крім запрошень до вводу" + end
+
+
+def test_reference_may_not_wait_for_lines_that_nobody_types(typed: Callable[..., Any]) -> None:
+    with pytest.raises(AssertionError):
+        typed("keyboard(2, 7)", PROMPTS["input"])
+    assert typed("keyboard(integers(0, 1), 7)", PROMPTS["input"]).record.dropped == {}
+    assert typed("keyboard(integers(0, 2), 7)", PROMPTS["input"]).record.dropped == {"refused:EOFError": 1}
+
+
 DIALOGUE = "while n := int(input({!r})):\n    print('парне' if n % 2 == {} else 'непарне')\n"
 
 
