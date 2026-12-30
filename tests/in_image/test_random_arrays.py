@@ -272,7 +272,7 @@ def test_order_of_equal_items(code: str, dropped: bool) -> None:
         "pd.cut(s, [0, 59.9, 100], labels=['F', 'C']).tolist()", "pd.cut(rows.total, 3, labels=False).tolist()", "np.digitize(t, [60])", "np.histogram(s, 'auto')[0].sum()", "np.histogram(t)[0].sum()",
         "np.searchsorted(['a', 'c'], rows.name)", "p.between(50, 70).tolist()", "rows.query('total > 50.5').name.tolist()", "rows.query('name == \"a\" or name == @low').name.tolist()",
         "p.nunique(dropna=False) > 1", "np.unique(t).size", "rows.value_counts('name').size", "(two := pd.concat([rows, rows])).drop_duplicates(inplace=True) or two.name.tolist()",
-        "pd.cut(pd.to_datetime(['2026-01-01', '2026-01-05', '2026-01-09']), 2, labels=False).tolist()", "p.astype(str).between('5', '6').size", "Own().unique(s)", "Own().between(s, 60)",
+        "pd.cut(pd.to_datetime(['2026-01-01', '2026-01-05', '2026-01-09']), 2, labels=False).tolist()", "p.astype(str).between('5', '6').size", "Own().unique(s)", "Own().between(s, 60)", "s.mean() in s, np.mean(s) not in s, s.mean() is None",
     )),
 ])
 def test_what_rounding_has_decided_about_arrays(code: str, dropped: bool) -> None:
@@ -284,6 +284,40 @@ def test_what_rounding_has_decided_about_arrays(code: str, dropped: bool) -> Non
     text = "f(np.array(one_of([[72, 49], [65, 52], [53, 63]], [[60, 60], [20, 10], [10, 20]], [[9, 10], [70, 71], [80, 75]])))"
     record = Record(Block(text, ["f"], 1), "seed", 100, program, 5000, lambda: 0.0, move=edges.move).make()
     assert record.dropped == ({"edge": 1} if dropped else {}) and len(record.examples) == 3 - dropped
+
+
+@pytest.mark.parametrize("code", [
+    "means = t.groupby('town').price.mean()\n    return sorted(means[means >= t.price.mean()].index)", "means = t.groupby('town').price.mean()\n    return means.index[means - t.price.mean() >= 0].tolist()",
+    "means = t.groupby('town').agg({'price': 'mean'}).price\n    return sorted(means[means >= t.price.mean()].index)", "means = t.pivot_table(index='town', values='price').price\n    return sorted(means[~(means < t.price.mean())].index)",
+    "means = t.groupby('town').price.aggregate('mean')\n    return sorted(means[sum(t.price) / len(t) <= means].index)", "return sorted(c for c in set(t.town) if np.nanmean(t.price[t.town == c]) >= np.nanmean(t.price))",
+    "return sorted(t[t.groupby('town').price.transform('mean') >= t.price.mean()].town.unique())", "return sorted(c for c in set(t.town) if np.mean(t.price[t.town == c]) >= np.mean(t.price))",
+    "return sorted(c for c, part in t.groupby('town') if part.price.mean() >= t.price.mean())", "groups = t.groupby('town').price\n    means = groups.sum() / groups.count()\n    return sorted(means[means >= t.price.sum() / len(t)].index)",
+    "a = t.price.to_numpy()\n    return sorted(c for c in set(t.town) if a[t.town == c].mean() >= a.mean())", "return sorted(c for c in set(t.town) if np.average(t.price[t.town == c]) >= t.price.sum() / len(t))",
+])
+def test_average_of_a_part_that_is_everything(code: str) -> None:
+    """See the test of the same name in ``test_random_answers.py``."""
+    towns = "[['a', 'a', 'a'], [1.1, 2.2, 3.3]], ['a', [0.7]], [['a', 'b', 'b'], [1.5, 0.7, 0.2]], [['a', 'a', 'a'], [1, 1, 2]], [['b', 'b'], [1.5, 2.25]]"
+    program = types.ModuleType("solution")
+    head = "import numpy as np\nimport pandas as pd\ndef f(row):\n    t = pd.DataFrame({'town': row[0], 'price': row[1]})\n    "
+    exec(edges.compiled(head + code, "solution.py"), vars(program))  # noqa: S102
+    record = Record(Block(f"f(one_of({towns}))", ["f"], 1), "seed", 100, program, 5000, lambda: 0.0, move=edges.move).make()
+    assert record.dropped == {"edge": 1} and len(record.examples) == 4
+
+
+def test_which_averages_may_be_different() -> None:
+    """Not that of one number or of whole ones, and not 4.5: every program has the same."""
+    edges.move(edges.APART)
+    for total, count in ((np.array([[0.7, 1.4, 3.0, 1.5]]), np.array([1, 3, 7, 3])), (pd.Series([2.6, 1.1]), 1), (np.timedelta64(5, "D"), 2)):
+        edges.share(total, count)
+    for numbers in (np.array([0.7]), np.array([[4, 5, 7]]), pd.Series([1.5, 2.5, 9.5]), [0.7]):
+        edges.mean(np.mean, numbers)
+    assert [*edges._means] == [1.4 / 3]
+    edges.mean(np.array([[0.1, 0.2], [0.4, 0.7]]).mean, axis=1)
+    assert len(edges._means) == 3
+    column = pd.Series([1.4 / 3] * 1000)
+    assert edges.near("Eq", column, column).all() and edges._left < edges.MOST - 1000
+    edges.move(edges.AS_IS)
+    assert not edges._means
 
 
 def test_comparison_gives_what_it_always_gives() -> None:

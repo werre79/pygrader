@@ -465,6 +465,27 @@ def test_what_rounding_has_decided(line: str, code: str, right: str) -> None:
     assert record.dropped == {"edge": 1} and record.examples and _wrong(record, code) == _wrong(record, right) == 0
 
 
+TOWNS = "f(one_of([['a', 0.1], ['a', 0.2], ['a', 0.3]], [['a', 0.7]], [['a', 1.5], ['b', 0.7], ['b', 0.2]], [['a', 1], ['a', 1], ['a', 2]], [['b', 1.5], ['b', 2.25]]))"
+PRICES = "\n    prices = {c: [p for d, p in rows if d == c] for c, _ in rows}\n    whole = [p for _, p in rows]\n    return "
+ANOTHER = f"def f(rows):\n    total = 0\n    for _, p in rows: total += p{PRICES}sorted(c for c in prices if sum(prices[c]) / len(prices[c]) >= total / len(whole))"
+
+
+@pytest.mark.parametrize("code", [
+    f"def f(rows):{PRICES}sorted(c for c in prices if sum(prices[c]) / len(prices[c]) >= sum(whole) / len(whole))",
+    f"def f(rows):{PRICES}sorted(c for c in prices if not sum(whole) / len(whole) > sum(prices[c]) / len(prices[c]))",
+    f"def f(rows):{PRICES}sorted(c for c in prices if sum(prices[c]) / len(prices[c]) - sum(whole) / len(whole) >= 0)",
+    f"def mean(xs): return sum(xs) / len(xs)\ndef f(rows):{PRICES}sorted(c for c in prices if mean(prices[c]) >= mean(whole))",
+    f"def mean(xs):\n    s = 0\n    for x in xs: s += x\n    return s / len(xs)\ndef f(rows):{PRICES}sorted([c for c in prices if mean(whole) <= mean(prices[c])])",
+    f"from statistics import mean\ndef f(rows):{PRICES}sorted(c for c in prices if mean(prices[c]) >= mean(whole))",
+    f"import statistics\ndef f(rows):{PRICES}sorted(c for c in prices if statistics.fmean(prices[c]) >= sum(whole) / len(whole) - 0)",
+    "def f(rows):\n    sums, counts, whole = {}, {}, sum(p for _, p in rows) / len(rows)\n    for c, p in rows: sums[c], counts[c] = sums.get(c, 0) + p, counts.get(c, 0) + 1\n    return sorted(c for c in sums if sums[c] / counts[c] >= whole)",
+])
+def test_average_of_a_part_that_is_everything(code: str) -> None:
+    """The prices of the only town and all the prices are the same numbers. Added in two ways, they give two averages."""
+    record = _record(TOWNS, code)
+    assert record.dropped == {"edge": 1} and len(record.examples) == 4 and _wrong(record, ANOTHER) == 0
+
+
 @pytest.mark.parametrize(("line", "code"), [
     ("f(integers(0, 30))", "def f(n): return n >= 18"), ("f(lists(integers(2, 5), 1, 8))", "def f(xs): return sum(xs) / len(xs) >= 4.5"),
     ("f(integers(0, 100), integers(0, 100))", "def f(a, b): return 0.5 * a + 0.5 * b >= 60"), ("f(integers(0, 9))", "def f(n): return 1e13 + n > 1e13 + 4"),
@@ -474,6 +495,9 @@ def test_what_rounding_has_decided(line: str, code: str, right: str) -> None:
     ("f(lists(integers(0, 9), 1, 5))", "def f(xs): return 0 <= 5 < len(xs) != xs[5 % len(xs)], xs[0] < 5 is True, 3 in xs, xs[0] is not None"),
     ("f(lists(integers(0, 9), 1, 5))", "def f(xs): return xs[0] - 5 > 0, 0 <= 5 - xs[0], 0 < xs[0] - 5 < 3, xs[0] - 5 == False, 0 in xs, xs[0] - 5 in [0], xs[0] - 5 is None"),
     ("f(lists(integers(0, 9), 1, 5))", "def f(xs): return xs[0] + 5 > 0, xs[0] * 3 == 0, xs[0] - 5 > 2, 1 < xs[0] - 5, xs[0] - 5 != 1"),
+    ("f(lists(integers(0, 9), 1, 5))", "def mean(xs): return sum(xs) / len(xs)\ndef f(xs): return mean(xs) == mean(xs[::-1]), mean(xs) >= mean(xs * 2), mean(xs) > 4.7, mean(xs) < 13 / 3"),
+    ("f(one_of([0.1, 0.2, 0.3], [0.7], [0.4, 0.1, 0.3], [0.3, 0.9], [0.9, 0.3, 0.1], [0.2, 0.6, 0.1, 0.9]))", "def f(xs):\n    means = [sum(xs[:n]) / n for n in range(1, len(xs) + 1)]\n    return means.index(max(means)), [m == max(means) for m in means], means == [*means]"),
+    ("f(one_of([0.1, 0.2, 0.3], [0.7], [0.4, 0.1, 0.3], [0.3, 0.9], [0.9, 0.3, 0.1], [0.2, 0.6, 0.1, 0.9]))", "def f(xs):\n    best = [mean(xs) for _ in range(2)]\n    return best[0] == best[1], best[0] / 1 == best[1]\ndef mean(xs): return sum(xs) / len(xs)"),
     ("f(lists(integers(0, 9), 1, 5))", "def f(xs): return set(xs), {*xs}, {x * 0.5 for x in xs}, {1, 2} | set(), frozenset(x for x in xs), sorted(set('ab')), len({*xs, 0.5})"),
     ("f(integers(1, 9))", "class Own:\n    def sort(self, key=1): return key\ndef max(xs): return xs * 2\ndef f(n): return Own().sort(), Own().sort(key=n), max(n)"),
     ("f(integers(1, 9))", "def f(n): return (m := n * 0.1) > 0.45, m, [y for x in range(n) if (y := x / 7) < 0.5]"),
@@ -518,6 +542,19 @@ def test_long_work_is_compared_exactly_after_a_while() -> None:
     assert 0 < some.g(edges.MOST, 0.1 * 3) <= edges.MOST // 100 + 1
     edges.move(edges.AS_IS)
     assert some.f(100, 0.1 * 3) == 0
+
+
+@pytest.mark.parametrize(("code", "exact"), [
+    ("sum(a / 3 >= b / 3 for _ in range(n))", edges.MOST - edges.MOST // 3), ("sum(means[0] >= means[1] for means in [(a / 3, b / 3)] for _ in range(n))", 2), ("sum(max(a, 1) / 3 >= a for _ in range(n))", 0),
+])
+def test_averages_are_compared_exactly_after_a_while(code: str, exact: int) -> None:
+    """A comparison is one question, and so are a division and ``max``: they all take more time in this run."""
+    some = types.ModuleType("solution")
+    exec(edges.compiled(f"def f(n, a, b): return {code}", "solution.py"), vars(some))  # noqa: S102
+    edges.move(edges.APART)
+    assert some.f(edges.MOST, 0.7, 0.7) == exact
+    assert edges._left <= 0 and not vars(edges.builtins)["_pygrader_close"]
+    edges.move(edges.AS_IS)
 
 
 @pytest.mark.parametrize("text", [
@@ -1508,13 +1545,13 @@ def test_edge_of_typed_numbers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
     assert record.dropped == {"edge": 1} and len(record.examples) == 2
 
 
-def test_reference_is_asked_four_times_for_a_usual_example() -> None:
-    """As it is, with bigger numbers, with smaller ones, and as if nothing had been rounded."""
+def test_reference_is_asked_five_times_for_a_usual_example() -> None:
+    """As it is, with bigger numbers, with smaller ones, as if nothing had been rounded, and as if averages were not equal."""
     calls = []
     program = types.SimpleNamespace(f=lambda x: calls.append(x) or x)
     assert len(Record(Block("f(floats(0, 9))", ["f"], 1), "seed", 100, program, 1000, lambda: 0.0).make().examples) == 100
-    assert len(calls) == 400
-    for text, questions in (("f([one_of(1.0, 2.0), 3.0])", 4), ("f([one_of(1.5, 0.0), one_of(0.0)])", 4), ("f([one_of(1.5, 2.5), 3.0])", 5)):
+    assert len(calls) == 500
+    for text, questions in (("f([one_of(1.0, 2.0), 3.0])", 5), ("f([one_of(1.5, 0.0), one_of(0.0)])", 5), ("f([one_of(1.5, 2.5), 3.0])", 6)):
         calls.clear()
         assert len(Record(Block(text, ["f"], 1), "seed", 100, program, 1000, lambda: 0.0).make().examples) == 2
         assert len(calls) == 2 * questions  # only of several numbers can rounding hide something

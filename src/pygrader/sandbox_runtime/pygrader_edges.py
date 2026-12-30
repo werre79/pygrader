@@ -7,6 +7,9 @@ the examples where the answer changes. ``round`` is a function, the judge replac
 
 ``0.3 * a + 0.7 * b >= 60`` is false for 53 and 63, because 15.9 + 44.1 is 59.99999999999999. So the reference is asked once
 more as if nothing had been rounded: such numbers are equal then in everything that it compares, sorts and divides.
+
+``mean(prices[town]) >= mean(all_prices)`` is true for the only town. A program that adds these prices in two ways has two
+averages, and one is a trifle bigger. So the last question is what the reference would say if its averages were not equal.
 """
 
 from __future__ import annotations
@@ -30,7 +33,7 @@ import types
 from collections.abc import Callable, Iterator
 from typing import Any
 
-AS_IS, UP, DOWN, TURNED, STABLE, CLOSE = 0, 1, -1, 2, 3, 4  # what the judge asks for: DOWN turns the order as well
+AS_IS, UP, DOWN, TURNED, STABLE, CLOSE, APART = 0, 1, -1, 2, 3, 4, 5  # what the judge asks for: DOWN turns the order as well
 TRIFLE = 2.0**-46  # of the number: more than a right program loses by rounding
 CUTS = ("int", "floor", "ceil", "trunc", "fix", "rint")
 ROUNDS = re.compile(r"\.|[eEfFgGn%]$")  # ``.2f`` of ``f"{x:.2f}"``: with ``>8`` all the digits stay
@@ -47,6 +50,7 @@ SIGNS: dict[str, Callable[[Any, Any], Any]] = {
     "Is": operator.is_, "IsNot": operator.is_not, "In": lambda one, among: one in among, "NotIn": lambda one, among: one not in among,
 }  # fmt: skip
 TURNS = {"Lt": "Gt", "LtE": "GtE", "Gt": "Lt", "GtE": "LtE", "Eq": "Eq", "NotEq": "NotEq"}  # ``0 < x`` is ``x > 0``
+MEANS = ("mean", "fmean", "nanmean", "average", "transform", "agg", "aggregate", "pivot_table")
 LIMITS = ("cut", "digitize", "histogram", "searchsorted", "between", "query")
 RANKS = (
     "max", "min", "sorted", "sort", "set", "frozenset", "nlargest", "nsmallest", "bisect", "bisect_left", "bisect_right", "divmod", "is_integer",
@@ -54,13 +58,15 @@ RANKS = (
 )  # fmt: skip
 
 _way, _left = AS_IS, 0
+_means: dict[float, set[Any]] = {}  # the averages of this question, and the places where they were made
 
 
 def move(way: int) -> None:
     """From now on numbers and orders are as this ``way`` says."""
     global _way, _left
     _way, _left = way, MOST
-    vars(builtins)["_pygrader_close"] = way == CLOSE
+    _means.clear()
+    vars(builtins)["_pygrader_close"] = way in (CLOSE, APART)
 
 
 def watch(folder: str) -> None:
@@ -80,7 +86,7 @@ def watch(folder: str) -> None:
 
 @functools.lru_cache  # a script starts anew for each example
 def compiled(source: Any, path: str) -> types.CodeType:
-    vars(builtins).update({f"_pygrader_{one.__name__}": one for one in (edge, walk, show, take, ties, near, ranked, split, set)})
+    vars(builtins).update({f"_pygrader_{one.__name__}": one for one in (edge, walk, show, take, ties, near, ranked, split, share, mean, set)})
     vars(builtins).setdefault("_pygrader_close", False)
     for changes in ([_Edges(), _Twice()], [_Edges()]):
         tree = ast.parse(source, path)
@@ -196,6 +202,8 @@ def _whole(value: Any) -> Any:
 def near(sign: str, a: Any, b: Any) -> Any:
     """``a >= b`` or another comparison."""
     if _spend(1) and sign not in ("Is", "IsNot"):
+        if _way == APART:
+            return SIGNS[sign](a, b) ^ _are_apart(a, b) if sign in TURNS else SIGNS[sign](a, b)
         if sign not in ("In", "NotIn"):
             a, b = _level_two(a, b)
         elif type(b) in (list, tuple, set, frozenset, dict):
@@ -366,6 +374,63 @@ def split(sign: str, a: Any, b: Any) -> Any:
     return a // b if sign == "FloorDiv" else a % b
 
 
+# --- as if two averages of the same numbers were not equal ------------------------------
+
+
+def share(a: Any, b: Any) -> Any:
+    """``total / count``."""
+    value = a / b
+    if _way == APART:
+        if isinstance(value, NUMBERS):
+            if b != 1 and a % 1 != 0:
+                _keep(value)
+        elif _spend(1):
+            with contextlib.suppress(Exception):  # a path, or a class of the reference
+                for total, count, one in zip(*(one.ravel().tolist() for one in sys.modules["numpy"].broadcast_arrays(a, b, value)), strict=True):
+                    if count != 1 and total % 1 != 0:
+                        _keep(one)
+    return value
+
+
+def mean(function: Any, *args: Any, **named: Any) -> Any:
+    """``np.mean(prices)``, ``prices.groupby(towns).mean()``."""
+    value = function(*args, **named)
+    if _way == APART and _spend(1):
+        with contextlib.suppress(Exception):
+            of = getattr(function, "__self__", None)
+            if not (_is_array(of) or _is_array(function) or function.__module__ == "statistics"):
+                return value  # a function of the reference itself: it divides, see ``share``
+            of = of if _is_array(of) else args[0]
+            numbers = sys.modules["numpy"].ravel(of).tolist() if hasattr(of, "tolist") else [*of]
+            if not (all(isinstance(one, NUMBERS) for one in numbers) and (len(numbers) == 1 or all(one % 1 == 0 for one in numbers))):
+                for one in [value] if isinstance(value, NUMBERS) else _numbers(sys.modules["numpy"].ravel(value).tolist()):
+                    _keep(one)
+    return value
+
+
+def _keep(value: Any) -> None:
+    """An average that may be a trifle bigger or smaller in another program. 4.5 is the same in all of them."""
+    if value * 1024 % 1 != 0 and _spend(1):
+        frame, place = sys._getframe(2), []
+        while frame is not None and len(place) < 8:  # ``mean(xs)`` of the reference itself is asked from several places
+            place += id(frame.f_code), frame.f_lasti
+            frame = frame.f_back
+        _means.setdefault(value, set()).add((*place,))
+
+
+def _are_apart(a: Any, b: Any) -> Any:
+    """Whether these two are the same average, and it was made in two places. An array of answers for arrays."""
+    if isinstance(a, NUMBERS) and isinstance(b, NUMBERS):
+        return len(_means.get(a, set()) | _means.get(b, set())) > 1 and math.isclose(a, b)
+    if _means and (hasattr(a, "dtype") or hasattr(b, "dtype")):
+        with contextlib.suppress(Exception):  # other shapes, texts, dates
+            numpy = sys.modules["numpy"]
+            x, y = numpy.broadcast_arrays(a, b)
+            _spend(x.size)
+            return numpy.reshape([bool(_are_apart(one, other)) for one, other in zip(x.ravel().tolist(), y.ravel().tolist(), strict=True)], x.shape)
+    return False
+
+
 # --- the calls --------------------------------------------------------------------------
 
 
@@ -481,6 +546,8 @@ class _Exact(ast.NodeTransformer):
         self.generic_visit(node)
         if isinstance(node.op, (ast.Mod, ast.FloorDiv)):
             return self._call(split, ast.Constant(type(node.op).__name__), node.left, node.right)
+        if isinstance(node.op, ast.Div):
+            return self._call(share, node.left, node.right)
         return node
 
     def visit_Set(self, node: ast.Set) -> ast.AST:
@@ -495,8 +562,9 @@ class _Exact(ast.NodeTransformer):
 
     def visit_Call(self, node: ast.Call) -> ast.AST:
         self.generic_visit(node)
-        if (node.func.attr if isinstance(node.func, ast.Attribute) else getattr(node.func, "id", "")) in RANKS:
-            return self._call(ranked, node.func, *node.args, keywords=node.keywords)
+        name = node.func.attr if isinstance(node.func, ast.Attribute) else getattr(node.func, "id", "")
+        if name in RANKS or name in MEANS:
+            return self._call(ranked if name in RANKS else mean, node.func, *node.args, keywords=node.keywords)
         return node
 
     def _call(self, function: Any, *args: ast.expr, keywords: Any = ()) -> ast.expr:

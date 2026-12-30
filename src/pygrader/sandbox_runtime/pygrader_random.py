@@ -2309,9 +2309,12 @@ class Record:
             return True
 
         def is_rounded() -> bool:
-            """It says that 0.3 * 53 + 0.7 * 63 is less than 60, though the data are whole numbers."""
-            with self._moving(4):
-                return not good(self._ask_about(case, answers, limit_ms))
+            """It says that 0.3 * 53 + 0.7 * 63 is less than 60, though the data are whole numbers. See ``pygrader_edges.py``."""
+            for way in (4, 5):
+                with self._moving(way):
+                    if not good(self._ask_about(case, answers, limit_ms)):
+                        return True
+            return False
 
         moved = [*ask_moved()]
         if not all(map(good, moved)):  # equal numbers may have to stay equal, and the data never leave their ranges
@@ -2347,7 +2350,8 @@ class Record:
         """Meanwhile ``round``, ``int`` and others get a trifle bigger or smaller numbers: 0.125 is rounded in two ways.
 
         See ``pygrader_edges.py``: with -1 and 2 the program also goes through its sets the other way round, with 1 and 3
-        equal items stay in their order when they are sorted, and with 4 it compares as if nothing had been rounded.
+        equal items stay in their order when they are sorted, with 4 it compares as if nothing had been rounded, and with
+        5 as if two averages of the same numbers were not equal.
         """
         numpy, pandas = sys.modules.get("numpy"), sys.modules.get("pandas")
         places: list[tuple[Any, str]] = [(builtins, "round")]
