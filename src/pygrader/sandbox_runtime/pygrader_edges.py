@@ -13,6 +13,8 @@ import builtins
 import contextlib
 import decimal
 import importlib.machinery
+import re
+import string
 import sys
 import types
 from typing import Any
@@ -20,10 +22,13 @@ from typing import Any
 AS_IS, UP, DOWN, TURNED, STABLE = 0, 1, -1, 2, 3  # what the judge asks for: DOWN turns the order as well
 TRIFLE = 2.0**-46  # of the number: more than a right program loses by rounding
 CUTS = ("int", "floor", "ceil", "trunc", "fix", "rint")
-WALKS = (  # they go through what they get, and the order may be seen in what they give
-    "list", "tuple", "enumerate", "zip", "map", "filter", "iter", "max", "min", "sorted", "join", "extend", "fromkeys", "deque", "Counter",
-    "reduce", "chain", "islice", "accumulate", "combinations", "permutations", "product",
-)  # fmt: skip
+ROUNDS = re.compile(r"\.|[eEfFgGn%]$")  # ``.2f`` of ``f"{x:.2f}"``: with ``>8`` all the digits stay
+PERCENT = re.compile(r"%(?:\(\w*\))?[^%a-zA-Z]*([%a-zA-Z])")
+WALKS = {  # which arguments they go through: the order may be seen in what they give
+    **dict.fromkeys(("list", "tuple", "enumerate", "iter", "max", "min", "sorted", "join", "extend", "fromkeys", "deque", "Counter"), slice(1)),
+    **dict.fromkeys(("islice", "accumulate", "combinations", "permutations"), slice(1)),
+    **dict.fromkeys(("filter", "reduce"), slice(1, 2)), "map": slice(1, None), **dict.fromkeys(("zip", "chain", "product"), slice(None)),
+}  # fmt: skip
 
 _way = AS_IS
 
@@ -67,13 +72,25 @@ def edge(value: Any, always: bool) -> Any:
     if not (exact or isinstance(value, float) or getattr(getattr(value, "dtype", None), "kind", "") == "f"):
         return value
     with contextlib.suppress(Exception):  # an infinite Decimal
-        return value + value * (always or value % 1 != 0) * _way * (decimal.Decimal(TRIFLE) if exact else TRIFLE)
+        return value * (1 + (always or value % 1 != 0) * _way * (decimal.Decimal(TRIFLE) if exact else TRIFLE))
     return value
+
+
+class _Turned(set):  # type: ignore[type-arg]
+    """Still a set, because a function of the reference may be called ``extend``, too."""
+
+    def __init__(self, items: Any) -> None:
+        super().__init__(items)
+        self._items = [*items][::-1]
+
+    def __iter__(self) -> Any:
+        now = [*super().__iter__()]
+        return iter(self._items if len(now) == len(self._items) and all(one in self for one in self._items) else now)
 
 
 def walk(value: Any) -> Any:
     """A set to go through: ``for x in set(xs)``."""
-    return list(value)[::-1] if _way in (DOWN, TURNED) and isinstance(value, (set, frozenset)) else value
+    return _Turned(value) if _way in (DOWN, TURNED) and isinstance(value, (set, frozenset)) else value
 
 
 def take(value: Any) -> Any:
@@ -94,7 +111,7 @@ def ties(sort: Any, *args: Any, **named: Any) -> Any:
         by = named.get("by", args[0] if args else "")
         if not isinstance(by, list) or len(by) == 1:  # pandas keeps the order of equal rows when there are several columns
             return of[turn].sort_values(*args, **named, kind="stable")
-    elif (numpy := sys.modules.get("numpy")) is not None and (sort is numpy.argsort or isinstance(of, numpy.ndarray)):
+    elif not named and (numpy := sys.modules.get("numpy")) is not None and (sort is numpy.argsort or isinstance(of, numpy.ndarray)):
         [numbers, *more] = [of, *args] if isinstance(of, numpy.ndarray) else args
         if not more and type(numbers) in (list, tuple, numpy.ndarray) and numpy.ndim(numbers) == 1:
             places = numpy.asarray(numbers)[turn].argsort(kind="stable")
@@ -109,7 +126,7 @@ class _Edges(ast.NodeTransformer):
         of, name = (node.func.value, node.func.attr) if isinstance(node.func, ast.Attribute) else (None, getattr(node.func, "id", ""))
         if name in CUTS and len(node.args) == 1:
             node.args = [_call(edge, node.args[0], name == "rint" or _adds_half(node.args[0]))]
-        elif name == "format" and (of is None or ":" in _text(of)):  # ``format(x, ".2f")``, ``"{:.2f}".format(x)``
+        elif name == "format" and _is_rounding(node, of):  # ``format(x, ".2f")``, ``"{:.2f}".format(x)``
             node.args = [_call(edge, one, True) for one in node.args]
             for one in node.keywords:
                 one.value = _call(edge, one.value, True)
@@ -117,8 +134,8 @@ class _Edges(ast.NodeTransformer):
             node.func.value = _call(edge, node.func.value, False)
         elif isinstance(node.func, ast.Attribute) and name == "quantize" and ("HALF" in given or "ROUND_" not in given):
             node.func.value = _call(edge, node.func.value, True)
-        elif name in WALKS:
-            node.args = [_call(walk, one) for one in node.args]
+        elif name in WALKS and not (name in ("max", "min") and len(node.args) > 1):
+            node.args[WALKS[name]] = [_call(walk, one) for one in node.args[WALKS[name]]]
         elif of is not None and name == "pop" and not given:
             return _call(take, of)
         elif of is not None and name in ("argsort", "sort_values"):
@@ -127,14 +144,19 @@ class _Edges(ast.NodeTransformer):
 
     def visit_FormattedValue(self, node: ast.FormattedValue) -> ast.AST:
         self.generic_visit(node)
-        if node.format_spec is not None:
+        if isinstance(node.format_spec, ast.JoinedStr) and ROUNDS.search("".join(map(_text, node.format_spec.values))):
             node.value = _call(edge, node.value, True)
         return node
 
     def visit_BinOp(self, node: ast.BinOp) -> ast.AST:
+        """``"%d %.2f" % (a, b)``: the first number is cut off like ``int(a)``, the second one is rounded."""
         self.generic_visit(node)
-        if isinstance(node.op, ast.Mod) and _text(node.left):  # "%.2f" % x
-            node.right = _call(edge, node.right, True)
+        kinds = [kind for kind in PERCENT.findall(_text(node.left)) if kind != "%"] if isinstance(node.op, ast.Mod) else []
+        always = [None if kind not in "diouxXeEfFgG" else kind in "eEfFgG" for kind in kinds]
+        if isinstance(node.right, ast.Tuple) and len(node.right.elts) == len(kinds):
+            node.right.elts = [one if how is None else _call(edge, one, how) for one, how in zip(node.right.elts, always, strict=True)]
+        elif set(always) - {None}:
+            node.right = _call(edge, node.right, True in always)
         return node
 
     def visit_Starred(self, node: ast.Starred) -> ast.AST:
@@ -170,6 +192,14 @@ def _call(function: Any, node: ast.expr, *more: bool) -> ast.expr:
 
 def _text(node: ast.expr) -> str:
     return node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else ""
+
+
+def _is_rounding(node: ast.Call, of: ast.expr | None) -> bool:
+    if of is None:
+        return len(node.args) == 2 and bool(ROUNDS.search(_text(node.args[1])))
+    with contextlib.suppress(ValueError):
+        return any(ROUNDS.search(how or "") for _, _, how, _ in string.Formatter().parse(_text(of)))
+    return False
 
 
 def _adds_half(node: ast.expr) -> bool:

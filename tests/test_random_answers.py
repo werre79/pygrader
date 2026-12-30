@@ -359,13 +359,15 @@ HALVES = "f(integers(1, 100), one_of(2, 4, 8, 16))"
         "'{x:.2f}'.format(x=a / b)", "'{:.2f}'.format(*[a / b])", "format(a / b, '.2f')", "Decimal(a / b).quantize(Decimal('0.01'), ROUND_HALF_UP)",
         "(Decimal(a) / b).quantize(Decimal('0.01'))", "int(a / b * 100 + 0.5) / 100", "math.floor(0.5 + a / b * 100) / 100", "math.ceil(a / b * 100 - 0.5) / 100",
     )),
-    ("f(integers(1, 100))", "def f(n): return int(n * 0.29 / 0.29)", 6),
+    *(("f(integers(1, 100))", f"def f(n): return {text}", 6) for text in ("int(n * 0.29 / 0.29)", "'%d' % (n * 0.29 / 0.29)", "'%d %s' % (n * 0.29 / 0.29, n)")),
     ("f(integers(1, 100))", "def f(n): return math.trunc(n * 1.1 / 1.1)", 4),
     ("f(integers(1, 100))", "def f(n): return floor(n * 1.1 / 1.1)", 4),
     *((line, f"def f(a, b=1): return {text}", 0) for line, text in (  # these numbers every program has
         (HALVES, "int(a / b)"), (HALVES, "math.ceil(a / b)"), (HALVES, "f'{a / b}'"), (HALVES, "'%s' % (a / b)"), (HALVES, "'{}'.format(a / b)"), (HALVES, "f'{a / b:.2f}'"),
         (HALVES, "str((Decimal(a) / b).quantize(Decimal('0.01'), 'ROUND_DOWN'))"), (HALVES, "str((Decimal(a) / 4).quantize(Decimal('0.01'), ROUND_FLOOR))"),
         (HALVES, "int(str(a) + '0') + int('ff', 16) + int(*[7])"), (HALVES, "f'{a:05d} {b!r:>9} {None}' + '%s' % [b]"),
+        (HALVES, "'%d' % (a / b)"), (HALVES, "'%d%% %s' % (a / b, a)"), (HALVES, "'%d %d' % divmod(a, b * 1.0)"),
+        (HALVES, "f'{math.inf if a > 9 else -math.inf if a > 5 else math.nan:.2f}'"),
     )),
 ])
 def test_where_the_reference_rounds(line: str, reference: str, dropped: int) -> None:
@@ -376,11 +378,30 @@ def test_where_the_reference_rounds(line: str, reference: str, dropped: int) -> 
     assert _wrong(record, code) == 0 and edges.edge(0.5, True) == 0.5
 
 
+@pytest.mark.parametrize("text", [
+    "f'{name:<8}{price:>8}'", "name.ljust(8) + str(price).rjust(8)", "'{:<8}{:>8}'.format(name, price)", "'%-8s%8s' % (name, price)", "format(price, '>8')",
+    "f'{name:<8}{round(price, 1):>8}|'", "f'{name}{price / 3:^25}|'", "f'{price * 3:>{len(name) + 7}}'", "f'{name:>5}{price:8.2f}'",
+])
+def test_fractions_in_columns(text: str) -> None:
+    """A column that does not say how many digits rounds nothing."""
+    record = _record("row(texts('абв', 1, 5), floats(0, 100))", f"def row(name, price): return {text}")
+    assert not record.dropped and len(record.examples) == 100
+
+
+@pytest.mark.parametrize("text", ["f'{b:>4}{a / b:>10}'", "f'{b:>4}{a / b:{len(str(b)) + 9}}'", "'{:>4}{:>10}'.format(b, a / b)", "'%4s%10s' % (b, a / b)", "'%4d' % b + format(a / b, '>10')"])
+def test_columns_that_are_too_narrow(text: str) -> None:
+    """``30.3333333333333333``: nobody can see any more where the second number begins."""
+    record = _record("row(integers(1, 9), integers(1, 9))", f"def row(a, b): return {text}")
+    assert not record.dropped and len(record.examples) == 81
+
+
 WALKS = [
     "return list(set(xs))", "return [x for x in set(xs)]", "return [*{*xs}, 1]", "return (str(x) for x in frozenset(xs))", "return ' '.join({str(x) for x in xs})",
     "return [x for _, x in enumerate(set(xs))]", "a, *b = {*xs, -1, 200}; return a, b", "return next(iter({*xs, 7}))", "return sorted(set(xs), key=lambda x: 0)",
     "out = []\n    for x in set(xs): out.append(x)\n    return out", "left, out = set(xs), []\n    while left: out.append(left.pop())\n    return out",
     "out = []; out.extend(set(xs)); return out", "return list(dict.fromkeys(set(xs)))", "return list(zip(set(xs), range(100)))", "return max(set(xs), key=lambda x: 0, default=0)",
+    "return list(map(str, set(xs)))", "return list(filter(None, {*xs, 100, 101}))", "return list(chain([1], set(xs)))", "return reduce(lambda a, b: a * 3 + b, {*xs, 5})",
+    "few = set(range(99))\n    few -= few - {1, 8}\n    return ' '.join(map(str, few))",  # a copy of it has another order: 8, 1
 ]
 
 
@@ -388,7 +409,7 @@ WALKS = [
 def test_order_of_a_set_is_no_answer(code: str) -> None:
     """``list(set(xs))``: Python promises no order there, and ``dict.fromkeys(xs)`` of a right program has another one."""
     with pytest.raises(LineError, match=r"порядк.* sorted\(") as caught:
-        _record("xs = lists(integers(0, 99), 0, 6)\nf(xs)", f"def f(xs):\n    {code}")
+        _record("xs = lists(integers(0, 99), 0, 6)\nf(xs)", f"from functools import *\nfrom itertools import *\ndef f(xs):\n    {code}")
     assert caught.value.line == 2
 
 
@@ -396,9 +417,12 @@ def test_order_of_a_set_is_no_answer(code: str) -> None:
     "return sorted(set(xs))", "return set(xs)", "return {x: xs.count(x) for x in set(xs)}", "return sum(set(xs)) / 7", "return sum(x / 7 for x in set(xs))", "return max({0, *xs})",
     "return [x for x in xs if x in set(xs)]", "return list({x: 1 for x in xs})", "xs = list(xs); return [xs.pop() for _ in xs[:]]", "return [*set(xs)] == 5",
     "left = set(xs)\n    while left: left.pop()\n    return len(left)",
+    # it is still a set there
+    "return reduce(lambda a, b: a | b, [{x} for x in xs], set())", "return max({*xs, 1}, {2, 3}, key=len) | {5}", "bag = Bag(); bag.extend({*xs}); return bag.all | {1}",
 ])
 def test_order_of_a_set_that_does_not_matter(code: str) -> None:
-    record = _record("f(lists(integers(0, 99), 0, 6))", f"def f(xs):\n    {code}")
+    bag = "class Bag:\n    def extend(self, more): self.all = {7} | more"
+    record = _record("f(lists(integers(0, 99), 0, 6))", f"from functools import *\n{bag}\ndef f(xs):\n    {code}")
     assert not record.dropped and len(record.examples) == 100
 
 
@@ -448,11 +472,13 @@ def test_numbers_that_nobody_has_rounded() -> None:
     for text, other in (
         ("0.89 грн", "0.8900000000000001 грн"), ("12345.6789", "12345.678900000001"), ("Середнє: 5.333333333333333", "Середнє: 5.333333333333334"),
         ("1.4999999999999999e-05", "1.5e-05"), ("5.0", "4.999999999999999"), ("-0.1, 2", "-0.10000000000000001, 2"),
+        ("кіт     0.89|", "кіт0.8900000000000001|"), ("|0.89      |  7", "|0.8900000000000001|  7"), (" 0.89 0.5", " 0.89 0.49999999999999994"),
     ):
         assert returned.same(text, other, 1.0) and returned.same(other, text, 1.0), text
     for text, other in (
         ("0.89 грн", "0.8910000000000001 грн"), ("0.3333333333333333", "0.33"), ("0.89 грн", "0.890 грн"), ("5", "4.999999999999999"),
         ("0.8900000000000001 грн", "0.8900000000000001 $"), ("0.123456789", "0.123456799"),
+        ("  0.89|", "   0.89|"), ("7  0.89|", "7 0.8900000000000001  |  "), ("a  0.89 0.5", "a 0.89 0.49999999999999994"), ("a\n0.89", "a 0.8900000000000001"),
     ):
         assert not returned.same(text, other, 1.0) and not returned.same(other, text, 1.0), text
 

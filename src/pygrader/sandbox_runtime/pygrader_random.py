@@ -1784,17 +1784,22 @@ class Rule:
         """Two texts that differ only by one unit of the last digit in some numbers: ``0.12`` and ``0.13``.
 
         ``0.8900000000000001`` is what Python makes of a number that nobody has rounded, so it is compared as a number.
+        In a column its digits take the place of spaces: ``f"{x:>20}"``.
         """
         x, y = _FRACTION.split(a), _FRACTION.split(b)
-        if len(x) != len(y) or x[::2] != y[::2]:
+        if len(x) != len(y):
             return False
-        for one, other in zip(x[1::2], y[1::2], strict=True):
+        for place in range(1, len(x), 2):
+            one, other = x[place], y[place]
             digits, numbers = len(one.partition(".")[2]), (float(one), float(other))
-            alike = len(other.partition(".")[2]) == digits and abs(numbers[0] - numbers[1]) <= 1.001 * 10.0**-digits
+            if len(other.partition(".")[2]) == digits and abs(numbers[0] - numbers[1]) <= 1.001 * 10.0**-digits:
+                continue
             exact = max(len(text.lstrip("-0.").replace(".", "")) for text in (one, other)) >= 15
-            if not (alike or (exact and self.numbers(*numbers, scale))):
+            if not (exact and self.numbers(*numbers, scale)):
                 return False
-        return True
+            for some in (x, y):
+                some[place - 1], some[place + 1] = some[place - 1].rstrip(" "), some[place + 1].lstrip(" ")
+        return x[::2] == y[::2]
 
 
 def _is_part(whole: complex, broken: complex) -> bool:

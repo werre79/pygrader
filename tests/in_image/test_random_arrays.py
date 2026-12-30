@@ -220,7 +220,8 @@ def test_where_the_reference_rounds_arrays(code: str, dropped: bool) -> None:
     *((code, False) for code in (
         "np.sort(a)", "a[np.argsort(a)]", "np.argsort(a, kind='stable')", "a.argsort(kind='stable')", "np.argsort(np.array([a, a]), axis=1).shape",
         "rows.sort_values('mark', kind='stable')['name'].tolist()", "rows.sort_values(['mark', 'name'])['name'].tolist()", "rows.sort_values('mark')['mark'].tolist()",
-        "Own().argsort(a), Own().sort_values(a)", "np.unique(a)", "np.array(sorted(set(a.tolist())))",
+        "Own().argsort(a), Own().sort_values(a)", "np.unique(a)", "np.array(sorted(set(a.tolist())))", "np.argsort(a=a).shape",
+        "np.array([*zip(a, range(9))], [('x', float), ('y', int)]).argsort(order='y')", "f'{np.array([np.inf, -np.inf]).round(1)[0]:.1f}'",
     )),
 ])
 def test_order_of_equal_items(code: str, dropped: bool) -> None:
