@@ -367,6 +367,7 @@ HALVES = "f(integers(1, 100), one_of(2, 4, 8, 16))"
         (HALVES, "str((Decimal(a) / b).quantize(Decimal('0.01'), 'ROUND_DOWN'))"), (HALVES, "str((Decimal(a) / 4).quantize(Decimal('0.01'), ROUND_FLOOR))"),
         (HALVES, "int(str(a) + '0') + int('ff', 16) + int(*[7])"), (HALVES, "f'{a:05d} {b!r:>9} {None}' + '%s' % [b]"),
         (HALVES, "'%d' % (a / b)"), (HALVES, "'%d%% %s' % (a / b, a)"), (HALVES, "'%d %d' % divmod(a, b * 1.0)"),
+        (HALVES, "int(a ** 0.5) + floor(b ** 0.5) + int(b * 0.5)"), (HALVES, "[n for n in range(2, a) if all(n % d for d in range(2, int(n ** 0.5) + 1))]"),
         (HALVES, "f'{math.inf if a > 9 else -math.inf if a > 5 else math.nan:.2f}'"),
     )),
 ])

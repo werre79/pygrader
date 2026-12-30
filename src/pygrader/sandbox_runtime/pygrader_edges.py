@@ -203,5 +203,6 @@ def _is_rounding(node: ast.Call, of: ast.expr | None) -> bool:
 
 
 def _adds_half(node: ast.expr) -> bool:
-    """``int(x + 0.5)`` rounds a half up, and ``round(x)`` to an even number."""
-    return isinstance(node, ast.BinOp) and any(isinstance(one, ast.Constant) and one.value == 0.5 for one in (node.left, node.right))
+    """``int(x + 0.5)`` rounds a half up, and ``round(x)`` to an even number. ``int(n ** 0.5)`` rounds nothing."""
+    added = [node.left, node.right] if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Sub)) else []
+    return any(isinstance(one, ast.Constant) and one.value == 0.5 for one in added)
