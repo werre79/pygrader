@@ -113,7 +113,7 @@ def take(value: Any) -> Any:
 def ties(sort: Any, *args: Any, **named: Any) -> Any:
     """``np.argsort(a)`` and ``rows.sort_values("price")`` leave equal items in any order: here in the old one, or turned."""
     of, turn = getattr(sort, "__self__", None), slice(None, None, -1 if _way in (DOWN, TURNED) else None)
-    if _way == AS_IS or {"kind", "stable", "inplace", "axis"} & named.keys():
+    if _way == AS_IS or {"kind", "inplace", "axis"} & named.keys():
         return sort(*args, **named)
     if type(of).__module__.partition(".")[0] == "pandas" and sort.__name__ == "sort_values":
         by = named.get("by", args[0] if args else "")
@@ -133,7 +133,7 @@ class _Edges(ast.NodeTransformer):
         self.generic_visit(node)
         of, name = (node.func.value, node.func.attr) if isinstance(node.func, ast.Attribute) else (None, getattr(node.func, "id", ""))
         if name in CUTS and len(node.args) == 1:
-            node.args = [_call(edge, node.args[0], name == "rint" or _adds_half(node.args[0]))]
+            node.args = [_call(edge, node.args[0], _adds_half(node.args[0]))]
         elif name == "format" and _is_rounding(node, of):  # ``format(x, ".2f")``, ``"{:.2f}".format(x)``
             node.args = [_call(edge, one, True) for one in node.args]
             for one in node.keywords:

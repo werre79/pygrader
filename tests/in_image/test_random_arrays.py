@@ -202,7 +202,7 @@ def test_condition_about_arrays(line: str, right: str, wrong: str) -> None:
         "(a * 1.1 / 1.1).astype(dtype='int64')", "np.floor(pd.Series(a * 1.1 / 1.1))", "[int(x) for x in a * 1.1 / 1.1]",
         "math.floor(np.float64(a[0] * 1.1 / 1.1))",
     )),
-    *((code, False) for code in ("np.floor(a / 2)", "(a / 2).astype(int)", "(a / 7).astype(float)", "np.ceil(a)", "pd.Series(a / 2).astype(str)", "f'{a} {a[0]:.0f}'")),
+    *((code, False) for code in ("np.floor(a / 2)", "(a / 2).astype(int)", "(a / 7).astype(float)", "np.ceil(a)", "pd.Series(a / 2).astype(str)", "f'{a} {a[0]:.0f}'", "pd.Series(a / 2).astype(str).str.len()")),
 ])
 def test_where_the_reference_rounds_arrays(code: str, dropped: bool) -> None:
     text = "f(np.array([integers(1, 100) for _ in range(3)]))"
@@ -221,6 +221,9 @@ def test_where_the_reference_rounds_arrays(code: str, dropped: bool) -> None:
         "np.sort(a)", "a[np.argsort(a)]", "np.argsort(a, kind='stable')", "a.argsort(kind='stable')", "np.argsort(np.array([a, a]), axis=1).shape",
         "rows.sort_values('mark', kind='stable')['name'].tolist()", "rows.sort_values(['mark', 'name'])['name'].tolist()", "rows.sort_values('mark')['mark'].tolist()",
         "Own().argsort(a), Own().sort_values(a)", "np.unique(a)", "np.array(sorted(set(a.tolist())))", "np.argsort(a=a).shape",
+        "np.argsort(a, -1, 'stable')", "np.argsort(a, stable=True)", "np.argsort(np.outer([1, -1], np.unique(a)))", "np.argsort(rows.set_index('name')['mark'].drop_duplicates()).to_dict()",
+        "rows.sort_values('mark', inplace=True) or rows['mark'].tolist()", "rows[['mark']].assign(n=1).T.sort_values(by='mark', axis=1).to_numpy()",
+        "rows.assign(n=1).sort_values(['mark', 'n'])['name'].tolist()",
         "np.array([*zip(a, range(9))], [('x', float), ('y', int)]).argsort(order='y')", "f'{np.array([np.inf, -np.inf]).round(1)[0]:.1f}'",
     )),
 ])
@@ -236,6 +239,16 @@ def test_order_of_equal_items(code: str, dropped: bool) -> None:
             record.make()
     else:
         assert bool(record.make().dropped["order"]) is dropped and record.dropped.total() == record.dropped["order"] and len(record.examples) >= 30
+
+
+def test_reference_sorts_in_its_own_way_first() -> None:
+    a = np.tile([1.0, 0.0], 50)
+    assert edges.ties(np.argsort, a).tolist() == np.argsort(a).tolist()
+    edges.move(edges.UP)
+    assert edges.ties(np.argsort, a).tolist() == [*range(1, 100, 2), *range(0, 100, 2)]
+    edges.move(edges.DOWN)
+    assert edges.ties(np.argsort, a).tolist() == [*range(99, 0, -2), *range(98, -1, -2)]
+    edges.move(edges.AS_IS)
 
 
 @pytest.mark.parametrize(("code", "loose"), [

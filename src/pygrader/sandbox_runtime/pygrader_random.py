@@ -535,7 +535,9 @@ class _Noted(ast.NodeTransformer):
 
     def visit(self, node: Any) -> Any:
         first = node
-        while isinstance(first, (ast.Call, ast.Attribute)):  # ``s`` of ``s.items().first``
+        while isinstance(first, (ast.Call, ast.Attribute, ast.Subscript)):  # ``s`` of ``s.items(1)[0].first``
+            if first is node and isinstance(node, ast.Subscript):  # ``f(xs)[0]``: the whole list says more
+                break
             first = first.func if isinstance(first, ast.Call) else first.value
         if not (isinstance(first, ast.Name) and first.id in (self.given if first is node else self.program)):
             return self.generic_visit(node)
@@ -2047,7 +2049,7 @@ def _is_plain(rows: Any, size: int, *, search: bool) -> bool:
                 break
             if any(x.numerator.bit_length() + x.denominator.bit_length() > 26 for row in left for x in row):  # 0.1 has more
                 return False
-            if (abs(by.numerator) - 1) & abs(by.numerator) or (by.denominator - 1) & by.denominator:
+            if (abs(by.numerator) - 1) & abs(by.numerator):  # the denominators are always such
                 return False
             left.remove(best)
             left = [[x - row[column] / by * y for x, y in zip(row, best, strict=True)] for row in left]

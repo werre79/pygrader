@@ -9,6 +9,7 @@ import datetime
 import decimal
 import fractions
 import importlib
+import importlib.machinery
 import itertools
 import json
 import math
@@ -32,6 +33,7 @@ from pygrader_random import (
     _compare,
     _measured,
     _words,
+    _zeros,
     agree,
     ask,
     case_size,
@@ -123,11 +125,16 @@ def test_two_answers(line: str, expected: object, got: object, same: bool) -> No
     ("{datetime.date(2026, 1, 5), nan}", "{nan, datetime.date(2026, 1, 5)}", True), ("frozenset({14, 6}) {8, 1}", "frozenset({6, 14}) {1, 8}", True),
     ("{2: 1, 1: 2}", "{1: 2, 2: 1}", False),  # a dictionary has the order that a program gives it
     ("{x; y} {1, 2", "{y; x} {2, 1", False), ("{" + "9" * 5000 + ", 1}", "{1, " + "9" * 5000 + "}", False),  # nothing that Python shows
+    ("{1,2}", "{2,1}", False), ("{ 'a', 'b' }", "{ 'b', 'a' }", False), ("{'\0', 1}", "{1, '\0'}", False), ("{" + "(" * 5000, "{" + "(" * 4999, False),
 ])
 def test_set_that_a_text_shows(typed: Callable[..., Any], expected: str, got: str, same: bool) -> None:
     """``print({14, 6})``: the order there comes from how the set was made, and no program chooses it."""
     assert _said("f(integers(1, 1))", f"def f(x): return {expected!r}", f"def f(x): return {got!r}")[2] is same
     assert typed("keyboard()", f"print({expected!r})")(f"print({got!r})")["wrong"] == (not same)
+
+
+def test_text_of_a_program_gives_no_warnings(recwarn: pytest.WarningsRecorder) -> None:
+    assert not _said("f(1)", r"def f(x): return r'{1 is 2, \d}'", r"def f(x): return r'{1 is 3, \d}'")[2] and not recwarn.list
 
 
 def test_sets_that_programs_make_in_their_own_way() -> None:
@@ -416,6 +423,32 @@ def test_columns_that_are_too_narrow(text: str) -> None:
     """``30.3333333333333333``: nobody can see any more where the second number begins."""
     record = _record("row(integers(1, 9), integers(1, 9))", f"def row(a, b): return {text}")
     assert not record.dropped and len(record.examples) == 81
+
+
+@pytest.mark.parametrize(("line", "code"), [
+    ("f(integers(1, 999))", "def f(n): return float((Decimal(n) / 100).quantize(Decimal('0.01'), ROUND_DOWN))"),
+    ("f(integers(1, 9), integers(1, 9))", "def f(a, b): return '%.3f of %d' % (a / 8, b / 1)"),
+    ("f(integers(1, 9), integers(1, 9))", "def f(a, b): return '%.3f%% of %d' % (a / 8, b / 1)"),
+    ("f(integers(1, 99))", "def f(n):\n    try: return '{'.format(n)\n    except ValueError: return n"),
+    ("f(integers(1, 99))", "def f(n: int): return f.__annotations__['n'](n)"),
+    ("f(lists(integers(1, 9), 1, 5))", "def extend(some):\n    some.add(100)\n    return sum(some)\ndef f(xs): return extend(set(xs))"),
+    ("f(lists(integers(1, 9), 1, 5))", "def f(xs):\n    left, n = set(xs), 0\n    while True:\n        try: left.pop()\n        except KeyError: return n\n        n += 1"),
+    ("f(lists(integers(1, 9), 1, 5), lists(integers(1, 9), 1, 5))", "def f(xs, ys): return max(set(xs), set(ys), key=lambda some: sorted(some))"),
+])
+def test_what_is_no_chance(line: str, code: str) -> None:
+    """The trial run changes nothing in these programs that somebody could see."""
+    record = _record(line, f"from decimal import *\n{code}")
+    assert not record.dropped and len(record.examples) > 50
+
+
+def test_files_of_a_reference_are_watched_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The judge asks for it before every example."""
+    loader = importlib.machinery.SourceFileLoader
+    monkeypatch.setattr(loader, "source_to_code", loader.source_to_code)
+    edges.watch("/submission")
+    first = loader.source_to_code
+    edges.watch("/submission")
+    assert loader.source_to_code is first
 
 
 WALKS = [
@@ -829,6 +862,9 @@ def test_condition_shows_what_the_program_gave() -> None:
     assert _said("x = one_of([7])\nabs(f(x)) < 1", code.format(0).replace("- 5", "- 7"), code.format(0))[1] == "False (f(7) = 2)"
     empty = "not f(one_of([3]))"
     assert _said(empty, "def f(x): return []", "def f(x): return [x]") == ("True (f(3) = [])", "False (f(3) = [3])", False)
+    several = "def tools(): return [sum, min]"
+    assert _said("tools()[1]([4, 2]) == 2", several, several.replace("min", "max")) == ("True (tools()[1]([4, 2]) = 2)", "False (tools()[1]([4, 2]) = 4)", False)
+    assert _said("f([4, 2])[0] == 2", "def f(xs): return sorted(xs)", "def f(xs): return xs")[1] == "False (f([4, 2]) = [4, 2])"
     thing = "class Box:\n    size = 3\n    def __len__(self): return self.size\ndef make(n): return Box()"
     assert _said("b = make(integers(1, 1))\nlen(b) == 3", thing, thing.replace("3", "4"))[1] == "False (b = об'єкт Box)"
 
@@ -881,6 +917,24 @@ def test_condition_shows_what_the_program_gave() -> None:
         "def second(row): return row[1]",
         "def second(row): return row.pop()",
         "def second(row): return row[0]",
+    ),
+    (
+        "rows = lists(lists(integers(0, 9), 2), 1, 5)\nsorted(rows, key=second) == sorted(rows, key=lambda row: row[1])",
+        "def second(row): return row[1]",
+        "def second(row): return row[-1]",
+        "def second(row):\n    row[:] = [0, 0]\n    return 0",
+    ),
+    (  # each of them has all the numbers
+        "xs = lists(integers(1, 9), 1, 5)\nout = []\nfor box in boxes():\n    out.append(box.total(xs))\nout",
+        "class Box:\n    def total(self, xs): return sum(xs)\ndef boxes(): return [Box(), Box()]",
+        "class Box:\n    def total(self, xs): return sum(xs.pop() for _ in range(len(xs)))\ndef boxes(): return [Box(), Box()]",
+        "class Box:\n    def total(self, xs): return 0\ndef boxes(): return [Box(), Box()]",
+    ),
+    (
+        "xs = lists(integers(0, 9), 0, 6)\ntools()[0](xs) == sorted(xs)",
+        "def tools(): return [sorted]",
+        "def tools(): return [lambda xs: [xs.pop(xs.index(min(xs))) for _ in range(len(xs))]]",
+        "def tools(): return [lambda xs: xs.clear() or []]",
     ),
     (  # the reference uses its data up, and the line looks at them after it
         "xs = lists(integers(0, 9), 0, 6)\ny = total(xs)\ny == sum(xs) and type(y) is int",
@@ -1423,6 +1477,21 @@ all(U[i][j] == 0 for i in range(len(a)) for j in range(i))
     record = _record(text, LU)
     assert record.dropped == {"refused:ValueError": 1, "hidden": 1}
     assert sorted(one.case["data"]["a"][0] for one in record.examples) == [[1, 2], [1, 2, 3], [2, 1]]
+
+
+NONE, SOME = {"inverse", "any corner"}, {"corner", "any corner"}
+
+
+@pytest.mark.parametrize(("rows", "zeros", "plain"), [
+    ([[2, 1], [1, 1]], set(), set()), ([[2, 2], [1, 1]], NONE, NONE), ([[0, 1], [1, 1]], SOME, SOME), ([[0.5, 2], [-0.25, -1]], NONE, NONE),
+    ([[49, 1], [49, 1]], NONE, set()), ([[-3, 9], [5, -15]], NONE, set()), ([[1, 0.1], [3, 0.3]], NONE, set()),  # 0.3 - 3 * 0.1 is not quite 0
+    ([[1, 3], [3, 9]], NONE, {"any corner"}),  # some programs begin with the row of 3, because it is the biggest number
+    ([[2, 3], [1, 1.5], [3, 5]], {"any corner"}, {"any corner"}), ([[1, 2, 3], [2, 4, 5], [0.1, 0.5, 0.7]], SOME, SOME),
+    ([[0, 0, 0], [1, 2, 3]], NONE | SOME, NONE | SOME), ([[1] * 21] * 21, set(), set()),
+])
+def test_zeros_that_nobody_can_miss(rows: list[list[float]], zeros: set[str], plain: set[str]) -> None:
+    case = {"data": {"rows": rows}, "steps": []}
+    assert _zeros(case) == zeros and _zeros(case, plain=True) == plain
 
 
 def test_zero_in_any_corner() -> None:
