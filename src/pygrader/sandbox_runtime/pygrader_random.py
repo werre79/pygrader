@@ -2479,12 +2479,12 @@ class Record:
                 still = one.still if size > 0.1 and one.still < 1e7 else min(one.still, usual)
                 one.scale = max(least, min(one.scale, max(still, change / TINY, one.change / TINY)))
         even = len({*map(len, numbers)}) == 1  # ``E`` of each ``wave, E``, but not of lists of any length
-        self._allow_roots(numbers, even, change, rest)
+        self._allow_roots(numbers, even, rest)
         near = [self._rule.step or self._rule.near * 1e-3 * one.scale for one in self.examples]
         same_place = zip(*numbers, strict=True) if even else [sizes]
         self.tiny = not exact and any(any(some) and all(map(operator.le, some, near)) for some in same_place)
 
-    def _allow_roots(self, numbers: list[list[float]], even: bool, change: float, rest: float) -> None:
+    def _allow_roots(self, numbers: list[list[float]], even: bool, rest: float) -> None:
         """Where the answer is nothing, a right program may have the root of what rounding has left there.
 
         That is the 8th digit and not the 16th one: the deviation of five equal numbers near 170 is 0.0 or 0.0000019,
@@ -2506,7 +2506,7 @@ class Record:
         never = max(5e-7 * data, min(9e-3, (1e-4 if alone else 5e-6) * data))
         for place in zip(*pairs, strict=True) if even else [[*itertools.chain(*pairs)]]:
             usual, biggest = _nearly_biggest([number for number, _ in place]), max((number for number, _ in place), default=0.0)
-            root, left, dust = (never, never, rest) if usual <= rest else (1e-3 * usual, 1e-5 * usual, 1e-10 * usual)
+            root, left, dust = (never, 0.0, rest) if usual <= rest else (1e-3 * usual, 1e-5 * usual, 1e-10 * usual)
             root = min([root, *(number / 10 for number, moved in place if not _is_nothing(number, moved, left, dust))])
             places.append((root, biggest / 10 if biggest > rest else math.inf, left, dust))
         for one, some in zip(self.examples, numbers, strict=True):

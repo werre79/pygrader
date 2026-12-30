@@ -2112,12 +2112,29 @@ def test_small_number_beside_a_root_is_still_compared() -> None:
     assert len(equal) > 5 and _wrong(record, small.replace("1e-5", "(1.2e-5 if len(set(x)) == 1 else 1e-5)")) == len(equal)
 
 
+def test_seldom_answer_is_still_compared() -> None:
+    """Nearly all answers are zero, but the few others are answers of whole numbers, and small ones are no rounding."""
+    record = _record("f((one_of(1, 2, 3, 60, 70, 80, 99), integers(0, 14)))", "def f(p): return 1 / (3 * p[0]) if p[1] == 7 else 0.0")
+    small = [a for a, b in _given(record) if b == 7 and a >= 60]
+    assert 0 < len(small) < 5 and _wrong(record, "def f(p): return 1 / (3 * p[0]) if p[1] == 7 and p[0] < 60 else 0.0") == len(small)
+
+
+def test_answer_that_is_nearly_always_zero() -> None:
+    """The root is as big as if the answer were always zero, though one point of twenty is not on the line."""
+    line = "a, b, k, d = (floats(-400, 400), floats(-400, 400)), (floats(401, 1200), floats(-400, 400)), floats(0, 1), one_of(" + "0, " * 19 + "5)"
+    for seed in range(4):
+        record = _record(f"{line}\nf(a, b, (a[0] + k * (b[0] - a[0]), a[1] + k * (b[1] - a[1]) + d))", AREA, seed=f"nearly {seed}")
+        assert len(record.examples) > 60 and _wrong(record, HERON) == 0, seed
+
+
 def test_root_is_much_less_than_other_answers() -> None:
     """Of numbers near a million the short formula leaves 0.01, but the answer is 0.03 and not nothing."""
     record = _record("f(lists(floats(10**6, 10**6 + 0.1), 2, 9))", DEVIATION.format(""))
     assert record.examples and _wrong(record, DEVIATION.format("1.1 * ")) > len(record.examples) / 2
     record = _record("f(one_of(0, 1, 2, 10**7))", "def f(n): return n * 1e-4")
     assert _wrong(record, "def f(n): return n * 1e-4 or 1e-9") == 0 and _wrong(record, "def f(n): return n * 1e-4 or 5e-5") == 1
+    record = _record("f(integers(1, 90))", "def f(n): return n * 1e-6")  # millimetres in kilometres: no answer is nothing
+    assert _wrong(record, "def f(n): return n / 10**6") == 0 and _wrong(record, "def f(n): return n * 1.1e-6") == len(record.examples)
     record = _record("f(integers(1, 30))", "def f(n): return 1 / 3 ** n")  # from 0.3 to 5e-15, and the 10th is 2e-5
     assert _wrong(record, "def f(n): return (1.3 if n == 10 else 1) / 3 ** n") == 1
 
