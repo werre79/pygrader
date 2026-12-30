@@ -242,6 +242,7 @@ def test_docker_gets_two_containers(monkeypatch: pytest.MonkeyPatch, tmp_path: P
 def test_why_dropped() -> None:
     assert why_dropped({"dropped": {"slow": 5}, "edge": ""}) == "еталон думав надто довго"
     assert why_dropped({"dropped": {"edge": 1}, "edge": "grade(60.0)"}) == "відповідь «на межі», наприклад grade(60.0)"
+    assert why_dropped({"dropped": {"edge": 1}, "edge": ""}) == "відповідь «на межі»"
     assert why_dropped({"dropped": {"hidden": 2, "stuck": 1}, "edge": ""}) == (
         "похибка округлення сховала від еталона нуль у матриці (2); еталон зависає на майже таких самих числах (1)"
     )

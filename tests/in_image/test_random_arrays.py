@@ -479,6 +479,15 @@ def test_labels_are_shown_when_they_matter(monkeypatch: pytest.MonkeyPatch, answ
     assert (result["got"], result["expected"]) == (seen, "{3: 1}")
 
 
+def test_numbers_of_rows_are_not_shown_beside_other_rows(monkeypatch: pytest.MonkeyPatch) -> None:
+    record = _record("f(pd.DataFrame({'mark': [integers(3, 3)]}))", lambda t: t["mark"] * 2)
+    monkeypatch.setitem(sys.modules, "program", types.SimpleNamespace(f=lambda t: t["mark"] * 3))  # type: ignore[arg-type]
+    result: dict[str, Any] = {}
+    with pytest.raises(pytest.fail.Exception):
+        _compare({"text": record.block.text, "uses": ["f"], "line": 1, "live": [], "data": store(record)}, "program", result)
+    assert (result["got"], result["expected"]) == ("[9]", "[6]")
+
+
 def test_rows_with_labels_stand_in_any_order() -> None:
     """``groupby`` sorts the labels, a loop with a dictionary does not. Both are right."""
     prices = pd.DataFrame({"city": ["b", "a", "b"], "price": [1.5, 2, 3]})
@@ -553,6 +562,13 @@ def test_changed_array_and_table() -> None:
         xs[0] += 1
 
     record = _record("f(arrays(integers(0, 9), 2))", add)
+    assert len(record.examples) == 100 and said(record.block, record.examples[0].answers).startswith("дані стали [")
+
+    def flatten(xs: Any) -> None:
+        xs.resize((4,), refcheck=False)
+
+    record = _record("f(arrays(integers(0, 9), 2, 2))", flatten)  # the same numbers in another shape
+    assert record.live == {"_1"}
     assert len(record.examples) == 100 and said(record.block, record.examples[0].answers).startswith("дані стали [")
 
     def column(table: Any) -> None:

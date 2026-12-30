@@ -54,6 +54,19 @@ def test_objects_of_the_program_are_not_copied_with_a_list(tmp_path: Path) -> No
     assert trial.checks[0]["examples"] == 9 and trial.again["random"]["0"]["wrong"] == 0
 
 
+def test_boxes_of_a_list_are_the_same_ones_in_the_next_action(tmp_path: Path) -> None:
+    code = "class Box: items = 0\ndef fill(boxes, x):\n    for box in boxes: box.items += x\ndef total(boxes): return sum(box.items for box in boxes)"
+    trial = Trial(tmp_path, "boxes = [Box(), Box()]\nfill(boxes, integers(1, 9))\ntotal(boxes)", code)
+    assert trial.checks[0]["examples"] == 9 and trial.again["random"]["0"]["wrong"] == 0
+    [lazy] = trial.results(code.replace("+= x", "+= 0"))
+    assert lazy["wrong"] == 9 and lazy["expected"].endswith("2")
+
+
+def test_long_example_is_cut(tmp_path: Path) -> None:
+    [check] = Trial(tmp_path, "f(texts('ab', 1700, 1900), texts('ab', 1700, 1900))", "def f(a, b): return len(a)").results("def f(a, b): return 0")
+    assert 1_900 < len(check["example"]) <= 2_100 and check["example"].startswith("f('")
+
+
 def test_example_on_the_edge_is_told_in_one_line(tmp_path: Path) -> None:
     trial = Trial(tmp_path, "xs = one_of([0.1, 0.2], [1.5, 2.5])\nf(xs, xs)", "def f(xs, ys): return xs[0] + ys[1] >= 0.3")
     [check] = trial.checks
@@ -370,9 +383,10 @@ def test_a_program_with_a_keyboard_begins_anew_in_each_example(tmp_path: Path) -
         main.format("import io, sys; sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8'); items = []"),
         main.format("items = []") + "import io, sys\n    sys.stdout = io.StringIO()\n",
         main.format("items = []") + "import sys\n    sys.stdout.close()\n",
+        main.format("items = []") + "import sys, types\n    sys.modules['odd'] = types.SimpleNamespace(__path__=5)\n",
         "import io, sys\ndef show(n):\n    print(n)\n    sys.stdout = io.StringIO()\nif __name__ == '__main__':\n    items = []\n    " + read.replace("\n", "\n    "),
     ]
-    assert [[result["wrong"] for result in trial.results(one)] for one in programs] == [[0, 0]] * 7
+    assert [[result["wrong"] for result in trial.results(one)] for one in programs] == [[0, 0]] * 8
 
 
 def test_reference_that_cuts_off_a_fraction(tmp_path: Path) -> None:
@@ -513,7 +527,7 @@ def test_reference_that_hangs(tmp_path: Path) -> None:
 @pytest.mark.parametrize("loop", [
     "pass", "round(x, 3)", "s.append(x) if len(s) < 5 else None", "time.sleep(0.01)", "sum(range(1000))",
     "\n        try: x.missing\n        except Exception: x = float(x)", "\n        try: x.missing\n        except: x = float(x)",
-    "ask(x)", "s.append(ask(x)) if not s else None",
+    "\n        try: sum(range(300))\n        except: pass", "ask(x)", "s.append(ask(x)) if not s else None",
 ])
 def test_reference_that_hangs_on_close_numbers(tmp_path: Path, loop: str) -> None:
     """A trifle is added to the numbers by the system, so it also has to stop the loop that never ends then."""

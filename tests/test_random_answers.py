@@ -1144,6 +1144,11 @@ def test_actions_that_are_always_refused() -> None:
     assert not record.examples and 100 <= record.dropped["refused:KeyError"] <= 301 and record.refusal.startswith("KeyError: ")
 
 
+def test_program_is_asked_for_each_item() -> None:
+    record = _record("xs = lists(integers(0, 9), 1, 5)\nf(sum(f(x) for x in xs))", "def f(x): return x + 1")
+    assert len(record.examples) == 100 and _wrong(record, "def f(x): return x + 1 if x < 9 else x") > 5
+
+
 def test_condition_shows_what_the_program_gave() -> None:
     search = "i = search(one_of([3]), one_of([[1, 4]]))\n0 <= i <= 2 and [1, 4][:i] + [3] + [1, 4][i:] == [1, 3, 4]"
     right, wrong = "def search(x, xs): return 1", "def search(x, xs): return 5"
@@ -1416,6 +1421,7 @@ def test_said_is_short_and_printable() -> None:
     ("f(lists(integers(0, 9), 1, 5))", "def f(xs): xs.clear()", "дані стали []"), ("f(integers(1, 9))", "def f(n): print('так')", "так"),
     ("f(integers(1, 9))", "def f(n): return n > 1", ""), ("f(integers(1, 9)) > 0", "def f(n): return n", ""), ("f(5)", "def f(n): return n", ""),
     ("raises(ValueError, f(integers(1, 9)))", "def f(n): raise ValueError", ""), ("s = f()\ns.append(integers(0, 9)) | len(s)", "f = list", ""),
+    ("s = Stack()\ns.push(integers(0, 9)) | s.size()", "class Stack:\n    n = 0\n    def push(self, x): self.n += 1\n    def size(self): return self.n", ""),
 ])
 def test_one_answer_for_all_examples(line: str, reference: str, only: str) -> None:
     """``is_armstrong(integers(100, 999))``: a program that always says ``False`` may get the points."""
@@ -1427,7 +1433,8 @@ def test_one_answer_for_all_examples(line: str, reference: str, only: str) -> No
     ("d = dicts(integers(0, 9), booleans(), 2, 5)\nf(d)", "def f(d): d[10] = 1", ["order"]), ("f(integers(2, 9))", "def f(n): return {'a': n}", []),
     ("f(integers(2, 9))", "def f(n): return set(range(n))", []), ("f(integers(2, 9))", "def f(n): return 'map', [n, 2]", []),
     ("f(integers(2, 9))", "def f(n):\n    for k in range(n): print('*' * k)", ["layout"]), ("f(integers(2, 9))", "def f(n): print(' ' * n + '*')", ["layout"]),
-    ("f(integers(2, 9))", "def f(n): print(n, '  ', n)", ["layout"]), ("f(integers(2, 9))", "def f(n): print(n, n)", []), ("f(integers(2, 9))", "def f(n): return f'\\n{n}\\n'", []),
+    ("f(integers(2, 9))", "def f(n): print(n, '  ', n)", ["layout"]), ("f(integers(2, 9))", "def f(n): print(n, n)", []), ("f(integers(2, 9))", "def f(n): print('', n)", ["layout"]),
+    ("f(integers(2, 9))", "def f(n):\n    if n > 5: return n\n    print(n, '  ', n)", []), ("f(integers(2, 9))", "def f(n): return f'\\n{n}\\n'", []),
 ])
 def test_what_is_not_compared(line: str, reference: str, loose: list[str]) -> None:
     assert told(_record(line, reference))["loose"] == loose
@@ -1446,6 +1453,9 @@ def test_what_a_program_with_a_keyboard_is_told_about(typed: Callable[..., Any])
     assert about("print('так')") == {"always": "так", "signs": "", "loose": []}
     receipt = "print('-----')\nfor x in xs: print(x)\nprint('_____')\nprint('Разом:', sum(xs))\nprint('-----')"
     assert about(receipt) == {"always": "", "signs": "«-----», «_____»", "loose": ["layout"]}
+    assert about("print('Числа:', n)\nprint('*' * n)\nprint()\nprint('Усе')") == {"always": "", "signs": "", "loose": ["layout"]}  # the stars are an answer
+    empty = told(typed(data, prompts + "print()").record)  # of no use to compare, but it is not always the same
+    assert empty["asks"] == empty["always"] == ""
     assert about("for k in range(n + 3): print('*' * k)") == {"always": "", "signs": "", "loose": ["layout"]}  # the drawing itself
 
 
@@ -1624,6 +1634,17 @@ def test_relation_that_rounding_hides_is_an_edge(text: str, code: str, right: st
     record = _record(text, code)
     assert record.dropped == {"edge": 1} and len(record.examples) == 1 and _wrong(record, right) == 0
     assert record.edge is not None and _wrong(_record(text, right), code) == 0
+
+
+@pytest.mark.parametrize("numbers", ["11.8, 9.1, 20.9", "1077.97, 6.07, 1084.04", "802.56, 494.59, 1297.15", "3317.27, 1493.62, 4810.89", "130120.38, 81408.54, 211528.92"])
+def test_relation_that_rounding_hides_from_a_dictionary(numbers: str) -> None:
+    """Nobody compares the two sums here, so only other units show that they are equal."""
+    a, b, money = map(float, numbers.split(","))
+    keys = "def f(a, b, money): return len({a + b: 1, money: 2})" if a + b != money else "def f(a, b, money): return len({money - a: 1, b: 2})"
+    record = _record(f"f(*one_of(({numbers}), (2.5, 4.0, 7.5)))", keys)
+    assert record.dropped == {"edge": 1} and len(record.examples) == 1
+    record = _record("f(floats(1, 1), one_of(0.9, 0.7), one_of(0.1))", "def f(whole, a, b): return len({whole - a: 1, b: 2})")
+    assert record.dropped == {"edge": 1} and len(record.examples) == 1  # the end of a range goes together with the others
 
 
 def test_relation_with_the_end_of_a_range() -> None:
