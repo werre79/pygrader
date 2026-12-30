@@ -436,6 +436,8 @@ SCORE, WHOLE = "score = lambda row: 0.3 * row[1] + 0.7 * row[2]", "score = lambd
         ("0.3 * a + 0.7 * b not in {60: 1}", "3 * a + 7 * b != 600"), ("60 <= max(0.3 * a + 0.7 * b, 1) < 75", "600 <= 3 * a + 7 * b < 750"),
         ("(lambda s: s >= 60)(0.3 * a + 0.7 * b)", "3 * a + 7 * b >= 600"), ("(1, 'FC'[bisect([60], 0.3 * a + 0.7 * b)])\nfrom bisect import bisect", "(1, 'FC'[3 * a + 7 * b >= 600])"),
         ("good(0.3 * a + 0.7 * b)\ngood = lambda s: s >= 60", "3 * a + 7 * b >= 600"),
+        ("0.3 * a + 0.7 * b - 60 >= 0", "3 * a + 7 * b >= 600"), ("0 > 0.3 * a - (60 - 0.7 * b)", "3 * a + 7 * b < 600"), ("0.0 == (s := 0.3 * a + 0.7 * b) - int(s)", "(3 * a + 7 * b) % 10 == 0"),
+        ("len({0.3 * a + 0.7 * b, 60})", "len({3 * a + 7 * b, 600})"),
     )),
     *(("f(one_of(3, 1, 2))", f"def f(n): return {code}\nfrom decimal import Decimal", f"def f(n): return {right}") for code, right in (
         ("n * 0.1 % 0.1 == 0", "True"), ("n / 10 // 0.1", "n"), ("divmod(n / 10, 0.1)", "(n, 0)"), ("Decimal(1) / n * n == 1", "True"), ("bisect_left([0.1, 0.2, 0.3], n * 0.1, 1)\nfrom bisect import bisect_left", "[1, 1, 1, 2][n]"),
@@ -449,6 +451,7 @@ SCORE, WHOLE = "score = lambda row: 0.3 * row[1] + 0.7 * row[2]", "score = lambd
     *((TABLE, f"import heapq\n{SCORE}\ndef f(rows): return {code}", f"{WHOLE}\ndef f(rows): return {right}") for code, right in (
         ("max(rows, key=score)[0]", "max(rows, key=score)[0]"), ("sorted(rows, key=score, reverse=True)[0][0]", "max(rows, key=score)[0]"),
         ("rows[[score(row) for row in rows].index(max(map(score, rows)))][0]", "max(rows, key=score)[0]"), ("heapq.nlargest(1, rows, key=score)[0][0]", "max(rows, key=score)[0]"),
+        *((how, "len(set(map(score, rows)))") for how in ("len(set(map(score, rows)))", "len(frozenset([score(row) for row in rows]))", "len({score(row) for row in rows})", "len({score(rows[0]), score(rows[1])})")),
         ("heapq.nlargest(1, rows, score)[0][0]", "max(rows, key=score)[0]"), ("max((score(row), row[0]) for row in rows)[1]", "max((score(row), row[0]) for row in rows)[1]"),
     )),
     *((TURNED, f"import heapq\n{SCORE}\ndef f(rows):\n    {code}", f"{WHOLE}\ndef f(rows): return min(rows, key=score)[0]") for code in (
@@ -469,6 +472,9 @@ def test_what_rounding_has_decided(line: str, code: str, right: str) -> None:
     ("f(integers(2, 99))", "def f(a):\n    lo, hi = 0, a\n    for _ in range(99):\n        mid = (lo + hi) / 2\n        lo, hi = (mid, hi) if mid * mid < a else (lo, mid)\n    return lo"),
     ("f(texts('ab', 0, 5), texts('ab', 0, 5))", "def f(a, b): return a < b, a == b, [a, 1.5] <= [b, 1.5], None == a, sorted([a, b]), max(a, b, key=len), max([a, b], key=None)"),
     ("f(lists(integers(0, 9), 1, 5))", "def f(xs): return 0 <= 5 < len(xs) != xs[5 % len(xs)], xs[0] < 5 is True, 3 in xs, xs[0] is not None"),
+    ("f(lists(integers(0, 9), 1, 5))", "def f(xs): return xs[0] - 5 > 0, 0 <= 5 - xs[0], 0 < xs[0] - 5 < 3, xs[0] - 5 == False, 0 in xs, xs[0] - 5 in [0], xs[0] - 5 is None"),
+    ("f(lists(integers(0, 9), 1, 5))", "def f(xs): return xs[0] + 5 > 0, xs[0] * 3 == 0, xs[0] - 5 > 2, 1 < xs[0] - 5, xs[0] - 5 != 1"),
+    ("f(lists(integers(0, 9), 1, 5))", "def f(xs): return set(xs), {*xs}, {x * 0.5 for x in xs}, {1, 2} | set(), frozenset(x for x in xs), sorted(set('ab')), len({*xs, 0.5})"),
     ("f(integers(1, 9))", "class Own:\n    def sort(self, key=1): return key\ndef max(xs): return xs * 2\ndef f(n): return Own().sort(), Own().sort(key=n), max(n)"),
     ("f(integers(1, 9))", "def f(n): return (m := n * 0.1) > 0.45, m, [y for x in range(n) if (y := x / 7) < 0.5]"),
     ("f(integers(1, 9))", "def f(n):\n    match n / 2:\n        case 0.5: return 'half'\n        case x if x > 3: return 'many'\n    return 'some'"),

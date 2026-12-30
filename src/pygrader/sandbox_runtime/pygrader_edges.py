@@ -46,9 +46,11 @@ SIGNS: dict[str, Callable[[Any, Any], Any]] = {
     "Eq": operator.eq, "NotEq": operator.ne, "Lt": operator.lt, "LtE": operator.le, "Gt": operator.gt, "GtE": operator.ge,
     "Is": operator.is_, "IsNot": operator.is_not, "In": lambda one, among: one in among, "NotIn": lambda one, among: one not in among,
 }  # fmt: skip
+TURNS = {"Lt": "Gt", "LtE": "GtE", "Gt": "Lt", "GtE": "LtE", "Eq": "Eq", "NotEq": "NotEq"}  # ``0 < x`` is ``x > 0``
+LIMITS = ("cut", "digitize", "histogram", "searchsorted", "between", "query")
 RANKS = (
-    "max", "min", "sorted", "sort", "nlargest", "nsmallest", "bisect", "bisect_left", "bisect_right", "divmod", "is_integer",
-    "argmax", "argmin", "idxmax", "idxmin", "rank",
+    "max", "min", "sorted", "sort", "set", "frozenset", "nlargest", "nsmallest", "bisect", "bisect_left", "bisect_right", "divmod", "is_integer",
+    "argmax", "argmin", "idxmax", "idxmin", "rank", "unique", "nunique", "duplicated", "drop_duplicates", "value_counts", "mode", *LIMITS,
 )  # fmt: skip
 
 _way, _left = AS_IS, 0
@@ -78,7 +80,7 @@ def watch(folder: str) -> None:
 
 @functools.lru_cache  # a script starts anew for each example
 def compiled(source: Any, path: str) -> types.CodeType:
-    vars(builtins).update({f"_pygrader_{one.__name__}": one for one in (edge, walk, show, take, ties, near, ranked, split)})
+    vars(builtins).update({f"_pygrader_{one.__name__}": one for one in (edge, walk, show, take, ties, near, ranked, split, set)})
     vars(builtins).setdefault("_pygrader_close", False)
     for changes in ([_Edges(), _Twice()], [_Edges()]):
         tree = ast.parse(source, path)
@@ -224,10 +226,16 @@ def _level_two(a: Any, b: Any) -> tuple[Any, Any]:
 def ranked(function: Any, *args: Any, **named: Any) -> Any:
     """``max(rows, key=score)``, ``rows.sort()``: two rows are equal where their scores are alike."""
     of, name = getattr(function, "__self__", None), getattr(function, "__name__", "")
-    if not _spend(1):
+    if name == "query" and _is_array(of):
+        named["level"] = named.get("level", 0) + 1  # ``@least`` is a name of the function that asks
+    if not _spend(1) or named.get("inplace"):
         return function(*args, **named)
     if function is divmod:
         return split("FloorDiv", *args), split("Mod", *args)
+    if function in (set, frozenset) and args:
+        items = [*args[0]]
+        _spend(len(items))
+        return function(_level(items))
     if name == "is_integer" and isinstance(of, float):
         return split("Mod", of, 1) == 0
     if function in (bisect.bisect_left, bisect.bisect_right) and len(args) > 1:
@@ -251,6 +259,10 @@ def ranked(function: Any, *args: Any, **named: Any) -> Any:
             return items
         of[:] = items
         return None
+    if name in LIMITS:
+        with contextlib.suppress(Exception):  # limits of another kind: texts, "auto"
+            function, args = _at_limits(name, function, args, named)
+        return function(*args, **named)
     if _is_array(of) and name != "sort":  # that one gives nothing back, it changes the array
         return getattr(_level_array(of), name)(*args, **named)
     if _is_array(function) and args:
@@ -260,7 +272,48 @@ def ranked(function: Any, *args: Any, **named: Any) -> Any:
 
 def _is_array(value: Any) -> bool:
     """A thing of numpy or pandas, and not of a class ``Matrix`` that the reference has written."""
-    return type(value).__module__.partition(".")[0] in ("numpy", "pandas")
+    kind = value if isinstance(value, types.FunctionType) else type(value)
+    return str(kind.__module__).partition(".")[0] in ("numpy", "pandas")
+
+
+def _at_limits(name: str, function: Any, args: tuple[Any, ...], named: dict[str, Any]) -> tuple[Any, tuple[Any, ...]]:
+    """The same call, but a number beside one of the limits is that limit: ``pd.cut(total, [0, 60, 100])``."""
+    of, numpy = getattr(function, "__self__", None), sys.modules["numpy"]
+
+    def given(place: int, word: str, other: Any = None) -> Any:
+        return args[place] if len(args) > place else named.get(word, other)
+
+    if name == "between":  # a limit may be a column as well
+        for limit in (given(0, "left"), given(1, "right")):
+            of = _level_two(limit, of)[1]
+        return getattr(of, name), args
+    if name == "query":
+        return getattr(_level_array(of, _beside([sign * float(one) for one in re.findall(r"\d+(?:\.\d+)?", args[0]) for sign in (1, -1)])), name), args
+    place, word, limits = 0, {"histogram": "a", "searchsorted": "v"}.get(name, "x"), of
+    if name == "searchsorted" and not _is_array(of):
+        place, limits = 1, given(0, "a")
+    value = given(place, word)
+    if name != "searchsorted":
+        limits = given(1, "bins", 10)
+        if isinstance(limits, int):
+            ends = given(2, "range") if name == "histogram" else None
+            limits = numpy.linspace(*ends or (numpy.nanmin(value), numpy.nanmax(value)), limits + 1)
+    change = _beside(numpy.ravel(limits).tolist())
+    value = _level_array(value, change)
+    if len(args) > place:
+        return function, (*args[:place], value, *args[place + 1 :])
+    named[word] = value
+    return function, args
+
+
+def _beside(limits: list[Any]) -> Callable[[list[Any]], list[Any]]:
+    limits = sorted(_numbers(limits))
+
+    def put(numbers: list[Any]) -> list[Any]:
+        places = ((one, bisect.bisect(limits, one)) for one in numbers)
+        return [next((limit for limit in limits[max(0, place - 1) : place + 1] if _alike(limit, one)), one) for one, place in places]
+
+    return put
 
 
 def _numbers(value: Any) -> Iterator[Any]:
@@ -286,13 +339,13 @@ def _level(values: list[Any]) -> list[Any]:
     return put(values) if same else values
 
 
-def _level_array(value: Any) -> Any:
+def _level_array(value: Any, change: Callable[[list[Any]], list[Any]] = _level) -> Any:
     if hasattr(value, "isetitem"):  # a table
         value = value.copy()
         for column in range(value.shape[1]):
-            value.isetitem(column, _level_array(value.iloc[:, column]))
+            value.isetitem(column, _level_array(value.iloc[:, column], change))
         return value
-    return _map(_level, value)
+    return _map(change, value)
 
 
 def _map(change: Callable[[list[Any]], list[Any]], value: Any) -> Any:
@@ -408,6 +461,12 @@ class _Exact(ast.NodeTransformer):
     def visit_Compare(self, node: ast.Compare) -> ast.AST:
         """``60 <= score(row) < 75`` asks for the score once, and for what follows only when it is not less than 60."""
         self.generic_visit(node)
+        if len(node.ops) == 1 and (sign := type(node.ops[0]).__name__) in TURNS:
+            one, other = node.left, node.comparators[0]
+            if _is_zero(one):
+                one, other, sign = other, one, TURNS[sign]
+            if _is_zero(other) and isinstance(one, ast.BinOp) and isinstance(one.op, ast.Sub):  # nothing says which difference is small
+                return self._call(near, ast.Constant(sign), one.left, one.right)
         left, parts = node.left, []
         for sign, right in zip(node.ops, node.comparators, strict=True):
             again = right
@@ -423,6 +482,16 @@ class _Exact(ast.NodeTransformer):
         if isinstance(node.op, (ast.Mod, ast.FloorDiv)):
             return self._call(split, ast.Constant(type(node.op).__name__), node.left, node.right)
         return node
+
+    def visit_Set(self, node: ast.Set) -> ast.AST:
+        self.generic_visit(node)
+        if all(isinstance(one, ast.Constant) for one in node.elts):
+            return node
+        return self._call(ranked, ast.Name("_pygrader_set", ast.Load()), ast.List(node.elts, ast.Load()))
+
+    def visit_SetComp(self, node: ast.SetComp) -> ast.AST:
+        self.generic_visit(node)
+        return self._call(ranked, ast.Name("_pygrader_set", ast.Load()), ast.ListComp(node.elt, node.generators))
 
     def visit_Call(self, node: ast.Call) -> ast.AST:
         self.generic_visit(node)
@@ -445,6 +514,10 @@ def _call(function: Any, node: ast.expr, *more: bool) -> ast.expr:
 
 def _text(node: ast.expr) -> str:
     return node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else ""
+
+
+def _is_zero(node: ast.expr) -> bool:
+    return isinstance(node, ast.Constant) and node.value == 0
 
 
 def _is_rounding(node: ast.Call, of: ast.expr | None) -> bool:

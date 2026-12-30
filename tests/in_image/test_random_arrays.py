@@ -255,19 +255,32 @@ def test_order_of_equal_items(code: str, dropped: bool) -> None:
         "np.floor(s) == s", "(np.trunc(p) == p).tolist()", "s == (-np.floor(-s)).astype(int)", "p.astype(int) == p",
         "p[:2].nlargest(1).index.tolist()", "p[:2][::-1].nsmallest(1).index.tolist()", "rows[:2].nlargest(1, 'total').name.tolist()", "p[:2].rank().tolist()", "rows.rank().total.tolist()",
         "np.argsort(s)[0]", "(-s).argsort()[2]", "p.sort_values().index.tolist()", "rows.sort_values('total').name.tolist()", "rows.sort_values(['total', 'name'], ascending=[True, False]).name.tolist()",
+        "pd.cut(s, [0, 60, 100], right=False, labels=['F', 'C']).tolist()", "pd.cut(s.tolist(), bins=[0, 60, 100], right=False, labels=False).tolist()",
+        "cut(p, [0, 60, 100], right=False).value_counts(sort=False).tolist()", "np.digitize(s, [60, 75])", "np.digitize(s[2], bins=np.array([75, 60]))", "np.digitize(-s, [-75, -60], right=True)",
+        "np.histogram(s, [0, 60, 100])[0]", "np.histogram([s[2], 62, 56], 3)[0]", "np.histogram([s[2], 62, 56], bins=2, range=(58, 62))[0]", "pd.cut([s[2], 62, 56], 3, right=False, labels=False).tolist()",
+        "pd.cut(x=p, bins=[0, 60, 100], right=False, labels=False).tolist()", "np.digitize(x=s, bins=[60, 75])", "np.histogram(a=s, bins=[0, 60, 100])[0]", "np.searchsorted(a=[60, 75], v=s, side='right')",
+        "np.histogram([s[2], 62, 56], 2, (58, 62))[0]", "pd.cut([s[2], 62, np.nan, 56], 3, False, labels=False)[:2].tolist()", "pd.cut([120 - s[2], 62, 56], 3, True, labels=False).tolist()",
+        "np.searchsorted([60, 75], s, side='right')", "np.array([60, 75]).searchsorted(s, side='right')", "pd.Series([60, 75]).searchsorted(p.max(), side='right')",
+        "p.between(60, 75).tolist()", "p.between(0, right=60, inclusive='left').tolist()", "p.between(p * 0 + 60, 75).tolist()", "rows[rows.total.between(60, 75)].name.tolist()",
+        "rows.query('total >= 60').name.tolist()", "rows.query('total >= 55.9').name.tolist()", "rows.assign(total=-rows.total).query('total <= -60').name.tolist()", "rows.query('total < 60 and name > @low').name.tolist()",
+        "p.nunique()", "p.unique().size", "np.unique(s).size", "pd.unique(s).size", "p.duplicated().tolist()", "rows.drop_duplicates('total').name.tolist()", "p.value_counts().size", "p.mode().size",
     )),
     *((code, False) for code in (
         "s", "np.sort(s)", "np.sort(p)", "(s := -s).sort() or s", "(p := -p).sort_values(inplace=True) or p", "(s.max(), p.min(), rows.total.max(), rows.max().size)", "s >= 59.9", "t >= 60", "t.argmax()", "(rows == rows).to_numpy().all()", "p.index == 'a'", "rows.name >= 'b'", "pd.to_datetime(['2026-01-02']) >= '2026-01-01'",
         "s[:, None] == None", "np.array([1e13 + 4]) == 1e13 + 5", "np.array([np.nan, np.inf]) == s[:2]", "rows.total.rank(ascending=False).size", "rows.set_index('name').total.max()", "pd.concat([p, p]).nlargest(2).size",
         "p.sort_values().round(3).tolist()", "np.maximum(s, 60)", "Own().rank(s), Own().argmax(s)", "np.array([True, False]) == s[:2].astype(bool)",
+        "pd.cut(s, [0, 59.9, 100], labels=['F', 'C']).tolist()", "pd.cut(rows.total, 3, labels=False).tolist()", "np.digitize(t, [60])", "np.histogram(s, 'auto')[0].sum()", "np.histogram(t)[0].sum()",
+        "np.searchsorted(['a', 'c'], rows.name)", "p.between(50, 70).tolist()", "rows.query('total > 50.5').name.tolist()", "rows.query('name == \"a\" or name == @low').name.tolist()",
+        "p.nunique(dropna=False) > 1", "np.unique(t).size", "rows.value_counts('name').size", "(two := pd.concat([rows, rows])).drop_duplicates(inplace=True) or two.name.tolist()",
+        "pd.cut(pd.to_datetime(['2026-01-01', '2026-01-05', '2026-01-09']), 2, labels=False).tolist()", "p.astype(str).between('5', '6').size", "Own().unique(s)", "Own().between(s, 60)",
     )),
 ])
 def test_what_rounding_has_decided_about_arrays(code: str, dropped: bool) -> None:
     """72 and 49 points are as good as 65 and 52, and 53 and 63 are enough to pass. Fractions do not know that."""
-    own = "class Own:\n    def rank(self, a): return a[:1]\n    def argmax(self, a): return a[:2]\n"
-    names = "s = 0.3 * t[:, 0] + 0.7 * t[:, 1]; p = pd.Series(s, index=[*'abc']); rows = pd.DataFrame({'name': [*'abc'], 'total': s})"
+    own = "class Own:\n    def rank(self, a): return a[:1]\n    def argmax(self, a): return a[:2]\n    def unique(self, a): return a[1:]\n    def between(self, a, b): return a - b\n"
+    names = "low = 'a'; s = 0.3 * t[:, 0] + 0.7 * t[:, 1]; p = pd.Series(s, index=[*'abc']); rows = pd.DataFrame({'name': [*'abc'], 'total': s})"
     program = types.ModuleType("solution")
-    exec(edges.compiled(f"import numpy as np\nimport pandas as pd\n{own}def f(t):\n    {names}\n    return {code}", "solution.py"), vars(program))  # noqa: S102
+    exec(edges.compiled(f"import numpy as np\nimport pandas as pd\nfrom pandas import cut\n{own}def f(t):\n    {names}\n    return {code}", "solution.py"), vars(program))  # noqa: S102
     text = "f(np.array(one_of([[72, 49], [65, 52], [53, 63]], [[60, 60], [20, 10], [10, 20]], [[9, 10], [70, 71], [80, 75]])))"
     record = Record(Block(text, ["f"], 1), "seed", 100, program, 5000, lambda: 0.0, move=edges.move).make()
     assert record.dropped == ({"edge": 1} if dropped else {}) and len(record.examples) == 3 - dropped
