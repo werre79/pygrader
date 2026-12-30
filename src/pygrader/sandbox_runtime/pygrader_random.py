@@ -588,7 +588,7 @@ class _Lent(ast.NodeTransformer):
         return node
 
     def visit_Name(self, node: ast.Name) -> ast.AST:
-        if self.asks and isinstance(node.ctx, ast.Load) and node.id not in self.uses:
+        if self.asks and isinstance(node.ctx, ast.Load):
             return _parsed(f"_lent({node.id!r}, {node.id})")
         return node
 
@@ -608,7 +608,7 @@ class _Line:
         self.compile(block, self.tree)
 
     def compile(self, block: Block, tree: Any) -> None:
-        tree = _Lent(block, self.given | self.changed).visit(copy.deepcopy(tree))
+        tree = _Lent(block, self.given).visit(copy.deepcopy(tree))
         self.code = block.compiled(tree, "eval" if isinstance(tree, ast.expr) else "exec")
 
     @property
@@ -1029,7 +1029,7 @@ class _Reader:
         own = is_remote(value) or issubclass(kind, Missing)
         if not own and kind.__module__.partition(".")[0] in LIBRARIES.values():
             return self._of_library(value, depth)
-        if not issubclass(kind, Missing) and isinstance(value, Iterator):
+        if isinstance(value, Iterator):
             return self._items(value, depth, self.longest)
         if own or not wire.is_plain(value):
             return self._other(value, own, depth)
@@ -1096,7 +1096,7 @@ class _Reader:
                 return self.read(value.to_pytimedelta(), depth)
             if isinstance(value, (pandas.DataFrame, pandas.Series)):
                 index = value.index
-                counted = index.nlevels == 1 and index.name is None and pandas.api.types.is_integer_dtype(index.dtype)
+                counted = index.name is None and pandas.api.types.is_integer_dtype(index.dtype)
                 if counted:
                     labels = [one if type(one) is int else EMPTY for one in index[: max(self.room, 0)].tolist()]
                 else:  # ``groupby`` and ``value_counts`` name the index: it holds marks or years
@@ -1168,7 +1168,7 @@ class _Lender:
         if not _can_change(value) or not (now := _frozen(value, objects)):
             return value
         if self.live is not None and name not in self.live:
-            if name not in self.copies or self._given[name, id(self.copies[name])][1] != now or _frozen(self.copies[name]) != now:
+            if name not in self.copies or _frozen(self.copies[name]) != now:
                 self.copies[name] = copy.deepcopy(value, objects)
             value = self.copies[name]  # the program may have it already
         self._given.setdefault((name, id(value)), (value, now))
@@ -1622,7 +1622,7 @@ def _shown(value: Any) -> str:
 
 
 def _brief(value: Any) -> str:
-    if not issubclass(type(value), Missing) and isinstance(value, Iterator):
+    if isinstance(value, Iterator):
         return "генератор"  # reading it here would leave nothing for the others
     try:
         return _short(_shown(_Reader(room=100).read(value)), 120)
@@ -1647,7 +1647,8 @@ def _short(text: str, most: int) -> str:
 _FRACTION = re.compile(r"((?<![\d.])-?\d+\.\d+(?!\.?\d))")
 _NUMBER = re.compile(r"-?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?")
 _DATE = re.compile(r"\d+(?:\.\d+){2,}")  # or a version, or an address: no number at all
-_PRINTED = re.compile(rf"{_DATE.pattern}|(?:(?<![\w.)\]])-)?{_NUMBER.pattern[2:]}|\w+|[^\w\s]")
+_WORD = rf"\w+?(?=(?<!\d){_DATE.pattern})|\w+"  # ``v`` in ``v1.10.4``
+_PRINTED = re.compile(rf"{_DATE.pattern}|(?:(?<![\w.)\]])-(?!{_DATE.pattern}))?{_NUMBER.pattern[2:]}|{_WORD}|[^\w\s]")
 _IN_BRACES = re.compile(r"""\{(?:[^{}'"]++|'(?:[^'\\]|\\.)*+'|"(?:[^"\\]|\\.)*+")*+\}?""")
 
 
@@ -1689,7 +1690,9 @@ class Rule:
             return True
         if _is_number(a):
             return _is_nan(a) if b == EMPTY else _is_number(b) and self.numbers(a, b, scale)
-        if a is None or isinstance(a, (str, bytes)):
+        if a is None:
+            return b == EMPTY
+        if isinstance(a, (str, bytes)):
             return type(a) is type(b) is str and self._alike(a, b, scale)
         if a == EMPTY:
             return b is None or _is_nan(b)
@@ -2040,11 +2043,11 @@ def _first_zero(rows: Any, size: int, *, search: bool) -> int:
 
 def _is_plain(rows: Any, size: int, *, search: bool) -> bool:
     """Whether no program can miss this zero: until it is there, everybody divides only by 1, 2, 4, 0.5 and so on."""
-    picks: list[Callable[[Any], Any]] = [lambda row: 1, abs] if search else [lambda row: 0]  # any row with a number there, the biggest one
-    for pick in picks:
+    picks: list[Callable[[Any], Any]] = [lambda number: 1, abs]  # the first row with a number there, or the biggest one
+    for pick in picks if search else picks[:1]:
         left = [[*map(fractions.Fraction, row[:size])] for row in (rows if search else rows[:size])]
         for column in range(size):
-            best = max(left, key=lambda row: pick(row[column]) if row[column] else -1) if search else left[0]
+            best = max(left, key=lambda row: pick(row[column]) if row[column] else -1)
             if not (by := best[column]):
                 break
             if any(x.numerator.bit_length() + x.denominator.bit_length() > 26 for row in left for x in row):  # 0.1 has more
@@ -2139,7 +2142,7 @@ class Record:
         self.current: Case = {"data": {}, "steps": []}
         self.moved = 0
         self._refused: list[tuple[Case, str]] = []
-        self._broken: list[tuple[Case, LineError]] = []
+        self._broken: list[tuple[Case, str, LineError]] = []
         self._budget, self._spent_ms, self._spent, self._size = budget_ms, spent_ms, 0.0, 0
         self._chance = random.Random(f"{seed}\n{block.text}")
         self._rule = Rule(step=block.unit)
@@ -2275,7 +2278,7 @@ class Record:
                 error = LineError(self.block.last_line, text + hint)
                 if not _zeros(self.current):
                     raise error
-                self._broken.append((self.current, error))  # perhaps the matrix is to blame
+                self._broken.append((self.current, _word(answers), error))  # perhaps the matrix is to blame
                 return "hidden"
         if not _finite(value for _, value in answers) and _finite(_plain_data(self.current)):
             return "infinite"
@@ -2379,16 +2382,16 @@ class Record:
         The reference shows whether it looks for a zero: where everybody sees one, it refuses, or says something that it does
         not say about matrices without it. Where it did not notice such a zero, another right program would.
         """
-        told = [*self._refused, *((one.case, _word(one.answers)) for one in self.examples), *((case, "") for case, _ in self._broken)]
+        told = [*self._refused, *((one.case, _word(one.answers)) for one in self.examples), *((case, word) for case, word, _ in self._broken)]
         some = [(case, word, _zeros(case)) for case, word in told] if any(word for _, word in told) else []
         plain = [(word, _zeros(case, plain=True)) for case, word, zeros in some if zeros]
         hidden: set[int] = set()
         for zero in ("inverse", "corner", "any corner"):
-            usual = {"", *(word for _, word, zeros in some if zero not in zeros)}
+            usual = {word for _, word, zeros in some if zero not in zeros} or {""}
             found = {word for _, word, zeros in some if zero in zeros} - usual
             if found and not any(word in usual and zero in zeros for word, zeros in plain):
                 hidden |= {id(case) for case, word, zeros in some if zero in zeros and word in usual}
-        for case, error in self._broken:
+        for case, _, error in self._broken:
             if id(case) not in hidden:
                 raise error
         good = [one for one in self.examples if id(one.case) not in hidden]
@@ -2516,10 +2519,10 @@ def _nearly_biggest(numbers: list[float]) -> float:
 
 
 def _word(answers: Answers) -> str:
-    """An answer without numbers, which many examples may have: ``None``, ``True`` or "немає"."""
+    """An answer without numbers, which many examples may have: ``None``, ``True`` or "немає". In a condition, all that was answered."""
     with contextlib.suppress(ValueError):  # 10 ** 5000
-        text = repr(answers)
-        return "" if any(map(str.isdigit, text)) or any(_mark(value) == "held" for _, value in answers) else text
+        text = repr([value[2] if _mark(value) == "held" else (kind, value) for kind, value in answers])
+        return "" if any(map(str.isdigit, text)) else text
     return ""
 
 

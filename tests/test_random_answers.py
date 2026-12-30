@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import builtins
 import collections
 import contextlib
 import datetime
@@ -13,6 +14,7 @@ import importlib.machinery
 import itertools
 import json
 import math
+import re
 import time
 import types
 from collections.abc import Callable
@@ -32,6 +34,7 @@ from pygrader_random import (
     _asks,
     _compare,
     _measured,
+    _sets_in_order,
     _words,
     _zeros,
     agree,
@@ -134,7 +137,13 @@ def test_set_that_a_text_shows(typed: Callable[..., Any], expected: str, got: st
 
 
 def test_text_of_a_program_gives_no_warnings(recwarn: pytest.WarningsRecorder) -> None:
-    assert not _said("f(1)", r"def f(x): return r'{1 is 2, \d}'", r"def f(x): return r'{1 is 3, \d}'")[2] and not recwarn.list
+    assert not _said("f(1)", r"def f(x): return r'{1 is 2, \d}'", r"def f(x): return r'{1 is 3, \d}'")[2]
+    assert _sets_in_order(r"{'\d'}") == r"{'\d'}" and not recwarn.list
+
+
+@pytest.mark.parametrize("text", ["{'\ud800', 1}", "{" + "-" * 5000 + "1}", "{" + "-" * 10_000 + "1}", "{0x" + "f" * 5000 + "}", "{'\0'}"])
+def test_text_in_braces_that_python_does_not_read(text: str) -> None:
+    assert _sets_in_order(text) == text
 
 
 def test_sets_that_programs_make_in_their_own_way() -> None:
@@ -373,6 +382,9 @@ def test_condition_still_asks_what_python_asks() -> None:
     assert _wrong(pairs, "def f(n): return [[n, n / 7]]") == len(pairs.examples)
     assert _said("n = one_of(4)\n0 < f(n) < 0.3", "def f(n): return 0.1", "def f(n): return 0.3")[1:] == ("False (f(4) = 0.3)", False)
     assert _said("n = one_of(4)\nf(n) != 0.3 and not f(n) == 7", "def f(n): return 0.1 + 0.2", "def f(n): return 0.3")[1:] == ("False (f(4) = 0.3)", False)
+    assert _said("n = one_of(4)\n5 <= f(n) <= 10", "def f(n): return 7", "def f(n): return n")[1:] == ("False (f(4) = 4)", False)
+    for right, other in (("0.5", "'0.5'"), ("0.5", "None"), ("0.5", "[0.5]"), ("{'a': 0.5}", "{'b': 0.5}")):
+        assert _said(f"n = one_of(4)\nf(n) == {right}", f"def f(n): return {right}", f"def f(n): return {other}")[1:] == (f"False (f(4) = {other})", False)
     counted = "xs = one_of([[0.3, 0.1 + 0.2, 1]])\nf(xs) == len([x for x in xs if x <= 0.3])"
     assert _said(counted, "def f(xs): return 1", "def f(xs): return 2")[1:] == ("False (f(xs) = 2)", False)
 
@@ -476,6 +488,11 @@ def test_script_is_compiled_once() -> None:
     """It runs from the start for each example, and its text is the same."""
     script = "print(int(input()) + 1)"
     assert edges.compiled(script, "solution.py") is edges.compiled(script, "solution.py")
+
+
+def test_reference_may_compare_before_the_first_question(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delattr(builtins, "_pygrader_close", raising=False)
+    assert _program("LEAST = 5 if 2 < 3 else 1\ndef f(n): return n >= LEAST", reference=True).f(5)
 
 
 def test_exchange_of_two_items_is_as_fast_as_ever() -> None:
@@ -603,14 +620,22 @@ def test_a_reference_with_a_long_sum() -> None:
 
 def test_dates_and_versions_are_not_fractions() -> None:
     returned = Rule()
-    for text in ("05.11.2026", "Дата: 05.11.2026.", "3.14.2", "192.168.0.1", "(1.10.3)", "v1.10.4-rc", "о 05.11.2026р."):
-        for other in (text.replace(".1", ".2", 1), text.replace("1", "2", 1)):
+    for text in ("05.11.2026", "Дата: 05.11.2026.", "-05.11.2026", "3.14.2", "192.168.0.1", "(1.10.3)", "v1.10.4-rc", "о 05.11.2026р."):
+        middle, last = (re.sub(part, lambda found: str(int(found[0]) + 1), text, count=1) for part in (r"(?<=\.)\d+(?=\.)", r"\d+(?!.*\d)"))
+        for other in (text.replace(".1", ".2", 1), text.replace("1", "2", 1), middle, last):  # 05.12.2026, 05.11.2027
             assert not returned.same(text, other, 1e9), (text, other)
             assert not agree([("ok", ("printed", other, ""))], [("ok", ("printed", text, ""))], returned, 1e9, scenario=False), (text, other)
     for text in ("0.12", "-0.12", "x=0.12.", "0.12грн", "від 0.12, до 5", "1-0.12", "0.12..", "p0.12"):
         other = text.replace("0.12", "0.13")
         assert returned.same(text, other, 1.0) and not returned.same(text, text.replace("0.12", "0.14"), 1.0), text
     assert _words("до 05.11.2026") == _words("до 7") == ("до", "")
+
+
+@pytest.mark.parametrize("text", ["a" + "1" * 16_000, "a1" * 16_000, "-" + "1." * 16_000, "a-1.1" * 16_000, "1" * 16_000 + ".a"])
+def test_long_text_is_read_at_once(text: str) -> None:
+    start = time.perf_counter()
+    assert agree([("ok", ("printed", text, ""))], [("ok", ("printed", text + "!", ""))], Rule(), 1.0, scenario=False) is False
+    assert time.perf_counter() - start < 2
 
 
 def test_numbers_that_nobody_has_rounded() -> None:
@@ -1025,6 +1050,24 @@ def test_condition_shows_what_the_program_gave() -> None:
         "def tools(): return [lambda xs: [xs.pop(xs.index(min(xs))) for _ in range(len(xs))]]",
         "def tools(): return [lambda xs: xs.clear() or []]",
     ),
+    (  # inside a call of Python itself
+        "xs = lists(integers(0, 9), 1, 6)\ntotal(dict(marks=xs)), len(xs)",
+        "def total(d): return sum(d['marks'])",
+        "def total(d): return sum(d['marks'].pop() for _ in range(len(d['marks'])))",
+        "def total(d): return 0",
+    ),
+    (  # this line compares an answer with the data, and not the data themselves
+        "xs = lists(integers(0, 9), 0, 6)\nunpack(pack(xs)) == xs",
+        "def pack(xs): return [*xs]\ndef unpack(ys): return ys",
+        "def pack(xs): return [xs.pop(0) for _ in range(len(xs))]\ndef unpack(ys): return ys",
+        "def pack(xs): return xs[1:]\ndef unpack(ys): return ys",
+    ),
+    (
+        "xs = one_of(None, [1, 2], [3], [4, 5])\nxs is None or total(xs) == sum(xs)",
+        "def total(xs): return sum(xs)",
+        "def total(xs): return sum(xs.pop() for _ in range(len(xs)))",
+        "def total(xs): return 0",
+    ),
     (  # the reference uses its data up, and the line looks at them after it
         "xs = lists(integers(0, 9), 0, 6)\ny = total(xs)\ny == sum(xs) and type(y) is int",
         "def total(xs):\n    s = 0\n    while xs: s += xs.pop()\n    return s",
@@ -1036,6 +1079,20 @@ def test_what_a_program_does_with_its_data_is_its_own_business(text: str, refere
     record = _record(text, reference)
     assert record.examples and _wrong(record, reference) == _wrong(record, right) == 0 and _wrong(record, wrong) > 0
     assert not record.live
+
+
+def test_objects_in_a_list_are_not_copied() -> None:
+    """Only data are: what the program does with its own objects is seen."""
+    text = "boxes = [Box(), Box()]\nfill(boxes, integers(1, 9))\nboxes[0].size() == boxes[1].size() == 1"
+    record = _record(text, "class Box:\n    def __init__(self): self.items = []\n    def size(self): return len(self.items)\ndef fill(boxes, x):\n    for box in boxes: box.items.append(x)")
+    assert len(record.examples) == 9
+
+
+def test_line_changes_the_data_itself() -> None:
+    """Only the program gets copies: what the description adds to the list is there."""
+    text = "xs = lists(integers(0, 9), 0, 6)\nn = len(xs)\nfound = total(xs), xs.append(5)\ntotal(xs) == sum(xs) and len(xs) == n + 1"
+    record = _record(text, "def total(xs): return sum(xs)")
+    assert len(record.examples) == 100 and _wrong(record, "def total(xs): return sum(xs.pop() for _ in range(len(xs)))") == 0
 
 
 @pytest.mark.parametrize("line", [
@@ -1055,6 +1112,19 @@ def test_a_line_may_ask_whether_the_data_are_as_they_were(line: str) -> None:
     ("sort(lists(integers(0, 9), 0, 6))", "def sort(xs): xs.sort()", "def sort(xs): xs[:] = sorted(xs)", "def sort(xs): return sorted(xs)", {"_1"}),
     ("xs = lists(integers(0, 9), 0, 6)\nsort(xs), xs", "def sort(xs): xs.sort()", "def sort(xs): xs[:] = sorted(xs)", "def sort(xs): pass", set()),  # ``xs`` is in the line
     ("xs = lists(integers(0, 9), 0, 6)\nsort(xs)\nxs", "def sort(xs): xs.sort()", "def sort(xs): xs[:] = sorted(xs)", "def sort(xs): return sorted(xs)", set()),
+    (  # the second function finds the list as the first one has left it, and changes nothing
+        "xs = lists(integers(0, 9), 1, 6)\nsort(xs), least(xs)", "def sort(xs): xs.sort()\ndef least(xs): return xs[0]",
+        "def sort(xs): xs[:] = sorted(xs)\ndef least(xs): return min(xs)", "def sort(xs): pass\ndef least(xs): return xs[0]", {"xs"},
+    ),
+    (  # the reference changes the list too, and no answer depends on that
+        "xs = lists(integers(0, 9), 1, 6)\nleast(xs), most(xs)", "def least(xs):\n    xs.sort()\n    return xs[0]\ndef most(xs): return max(xs)",
+        "def least(xs): return min(xs.pop() for _ in range(len(xs)))\ndef most(xs): return max(xs)", "def least(xs): return xs[0]\ndef most(xs): return max(xs)", set(),
+    ),
+    (  # the line shows one list, and asks about the other one
+        "xs = lists(integers(0, 9), 0, 4)\nys = lists(integers(0, 9), 1, 4)\nmove(xs, ys), xs, count(ys)",
+        "def move(xs, ys): xs.append(ys.pop())\ndef count(ys): return len(ys)", "def move(xs, ys): xs += [ys.pop()]\ndef count(ys): return sum(1 for _ in ys)",
+        "def move(xs, ys): xs.append(ys[-1])\ndef count(ys): return len(ys)", {"ys"},
+    ),
     ("xs = lists(integers(0, 9), 0, 6)\nsort(xs)\nxs[0:]", "def sort(xs): xs.sort()", "def sort(xs): xs[:] = sorted(xs)", "def sort(xs): return sorted(xs)", {"xs"}),
     (
         "rows = lists(lists(integers(0, 9), 0, 4), 0, 3)\nfor row in rows:\n    sort(row)\nrows",
@@ -1576,6 +1646,7 @@ NONE, SOME = {"inverse", "any corner"}, {"corner", "any corner"}
     ([[2, 1], [1, 1]], set(), set()), ([[2, 2], [1, 1]], NONE, NONE), ([[0, 1], [1, 1]], SOME, SOME), ([[0.5, 2], [-0.25, -1]], NONE, NONE),
     ([[49, 1], [49, 1]], NONE, set()), ([[-3, 9], [5, -15]], NONE, set()), ([[1, 0.1], [3, 0.3]], NONE, set()),  # 0.3 - 3 * 0.1 is not quite 0
     ([[1, 3], [3, 9]], NONE, {"any corner"}),  # some programs begin with the row of 3, because it is the biggest number
+    ([[3, 3], [8, 8]], NONE, set()), ([[1, 2], [2, 4], [3, 6]], NONE, {"any corner"}),
     ([[2, 3], [1, 1.5], [3, 5]], {"any corner"}, {"any corner"}), ([[1, 2, 3], [2, 4, 5], [0.1, 0.5, 0.7]], SOME, SOME),
     ([[0, 0, 0], [1, 2, 3]], NONE | SOME, NONE | SOME), ([[1] * 21] * 21, set(), set()),
 ])
@@ -1626,13 +1697,27 @@ def f(rows):
 @pytest.mark.parametrize(("no", "yes"), [
     ("return True", "return False"), ("return False", "return True"), ("return None", "return m[0][0]"), ("return 'no'", "return 'yes'"),
     ("return 'no'", "return f'x = {m[0][0]}'"), ("return print('no')", "print('yes')"), ("return print('no')", "print('yes', m[0][0])"),
-    ("return 'none' if rows[0] == rows[1] else 'many'", "return 'one'"), ("raise ValueError", "return 'yes'"),
+    ("return 'none' if rows[0] == rows[1] else 'many'", "return 'one'"), ("raise ValueError", "return 'yes'"), ("return 0", "return 'yes'"),
 ])
 def test_question_about_a_zero_that_the_reference_has_not_noticed(no: str, yes: str) -> None:
     """What it says about [2, 2] and [1, 1] is never said about a matrix that has an inverse. So 7 and 25 have to get the same."""
     code = ELIMINATION.format(first="", no=no, yes=yes)
     record = _record("f(one_of([[2, 2], [1, 1]], [[2, 2], [2, 2]], [[7, 7], [25, 25]], [[2, 1], [1, 1]], [[0, 1], [1, 1]]))", code)
     assert record.dropped["hidden"] == 1 and [7, 7] not in [rows[0] for rows in _given(record)]
+
+
+def test_all_matrices_without_an_inverse() -> None:
+    """There is no usual answer to compare with, but a number is one."""
+    code = ELIMINATION.format(first="", no="raise ValueError", yes="return m[0][0]")
+    record = _record("f(one_of([[2, 2], [1, 1]], [[7, 7], [25, 25]]))", code)
+    assert record.dropped == {"refused:ValueError": 1, "hidden": 1} and not record.examples
+
+
+def test_condition_about_a_zero_that_the_reference_has_not_noticed() -> None:
+    """The line knows the right answer: for 7 and 25 the reference is wrong, and that is no mistake of the condition."""
+    text = "m = one_of([[2, 2], [1, 1]], [[7, 7], [25, 25]], [[2, 1], [1, 1]])\n(f(m) == 'no') == (m[0][0] * m[1][1] == m[0][1] * m[1][0])"
+    record = _record(text, ELIMINATION.format(first="", no="return 'no'", yes="return 'yes'"))
+    assert record.dropped == {"hidden": 1} and len(record.examples) == 2
 
 
 def test_other_refusals_have_nothing_to_do_with_a_zero() -> None:
@@ -1648,12 +1733,19 @@ def test_word_about_some_rows_only(word: str) -> None:
     assert not record.dropped and len(record.examples) == 4
 
 
+def test_answer_that_is_the_same_for_all_matrices() -> None:
+    record = _record("f(one_of([[7, 7], [25, 25]], [[2, 1], [1, 1]]))", "def f(rows): return True")
+    assert not record.dropped and len(record.examples) == 2
+
+
 def test_condition_that_a_matrix_without_an_inverse_breaks() -> None:
     """The numbers that rounding has left there fit nothing, and this is no mistake of the condition."""
     text = "m = one_of({})\nx = f(m)\nall(abs(sum(a * b for a, b in zip(row, x)) - row[-1]) < 1e-9 for row in m)"
     broken = "[[49, 49, 1], [1, 1, 1]]"
     record = _record(text.format(f"{broken}, {SEEN}, {USUAL}"), SOLVE.format(no="raise ValueError"))
     assert record.dropped == {"refused:ValueError": 1, "hidden": 1} and len(record.examples) == 2
+    record = _record(text.format(f"{broken}, {HIDDEN}, {SEEN}, {USUAL}"), SOLVE.format(no="raise ValueError"))  # the numbers may also fit
+    assert record.dropped == {"refused:ValueError": 1, "hidden": 2} and len(record.examples) == 2
     with pytest.raises(LineError, match="еталон не виконує цієї умови") as caught:
         _record(text.format(f"{broken}, {USUAL}"), SOLVE.format(no="raise ValueError"))
     assert "49, 49, 1" in str(caught.value) and caught.value.line == 3

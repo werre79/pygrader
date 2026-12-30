@@ -57,7 +57,7 @@ _way, _left = AS_IS, 0
 def move(way: int) -> None:
     """From now on numbers and orders are as this ``way`` says."""
     global _way, _left
-    _way, _left = way, MOST if way in (UP, DOWN, CLOSE) else 0
+    _way, _left = way, MOST
     vars(builtins)["_pygrader_close"] = way == CLOSE
 
 
@@ -236,7 +236,7 @@ def ranked(function: Any, *args: Any, **named: Any) -> Any:
     if function in (heapq.nlargest, heapq.nsmallest) and len(args) > 1:
         rest = dict(zip(("key",), args[2:], strict=False)) | named
         return ranked(sorted, args[1], **rest, reverse=name == "nlargest")[: args[0]]
-    in_place = isinstance(of, list) and name == "sort" and isinstance(function, types.BuiltinFunctionType)
+    in_place = isinstance(of, list) and isinstance(function, types.BuiltinFunctionType)  # ``xs.sort``, and not of an own class
     if in_place or function in (max, min, sorted):
         items = [*of] if in_place else [*args[0]] if len(args) == 1 else [*args]
         if not items:

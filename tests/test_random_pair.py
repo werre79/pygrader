@@ -33,6 +33,27 @@ def test_ten_examples_are_shown(tmp_path: Path) -> None:
     assert len(long) <= 2000 and long.startswith("f([") and " ... " in long and long.endswith("])")
 
 
+def test_list_that_the_line_shows_is_the_one_that_the_program_has(tmp_path: Path) -> None:
+    """All other data are copies. What the line shows is known from its text, so the record does not name it."""
+    trial = Trial(tmp_path, "xs = lists(integers(0, 9), 0, 5)\nadd(xs, 5), xs", "def add(xs, x): xs.append(x)")
+    assert trial.checks[0]["live"] == [] and trial.again["random"]["0"]["wrong"] == 0
+    assert trial.results("def add(xs, x): xs += [x]")[0]["wrong"] == 0
+    assert trial.results("def add(xs, x): xs + [x]")[0]["wrong"] == trial.checks[0]["examples"]
+
+
+def test_program_that_sorts_its_copy_and_returns_nothing_is_told_so(tmp_path: Path) -> None:
+    trial = Trial(tmp_path, "order(one_of([3, 1], [3, 2]))", "def order(xs): return sorted(xs)")
+    [result] = trial.results("def order(xs): xs.sort()")
+    assert result["wrong"] == 2 and (result["got"], result["expected"]) == ("None, а дані стали [1, 3]", "[1, 3]")
+
+
+def test_objects_of_the_program_are_not_copied_with_a_list(tmp_path: Path) -> None:
+    """What the program does with its own boxes is seen, wherever they stand."""
+    code = "class Box:\n    def __init__(self): self.items = []\n    def size(self): return len(self.items)\ndef fill(boxes, x):\n    for box in boxes: box.items.append(x)"
+    trial = Trial(tmp_path, "boxes = [Box(), Box()]\nfill(boxes, integers(1, 9))\nboxes[0].size() == boxes[1].size() == 1", code)
+    assert trial.checks[0]["examples"] == 9 and trial.again["random"]["0"]["wrong"] == 0
+
+
 def test_example_on_the_edge_is_told_in_one_line(tmp_path: Path) -> None:
     trial = Trial(tmp_path, "xs = one_of([0.1, 0.2], [1.5, 2.5])\nf(xs, xs)", "def f(xs, ys): return xs[0] + ys[1] >= 0.3")
     [check] = trial.checks
@@ -424,6 +445,13 @@ def test_refusal_is_of_the_program(tmp_path: Path) -> None:
     ]
     assert right["wrong"] == 0 and wrong["wrong"] == wrong["examples"]
     assert wrong["got"] == "у відповіді об'єкт замість звичайних даних"
+
+
+def test_object_that_the_judge_refuses_is_no_yes(tmp_path: Path) -> None:
+    """Every right answer is a yes here, and an object is a yes for Python."""
+    trial = Trial(tmp_path, "n = integers(0, 9)\nf(n) + 1 > f(n)", "def f(n): return n * n")
+    [result] = trial.results("class Yes:\n    def __add__(self, other): return self\n    def __gt__(self, other): return self\ndef f(n): return Yes()")
+    assert result["wrong"] == result["examples"] == 10 and result["got"] == "у відповіді об'єкт замість звичайних даних"
 
 
 def test_memory_of_earlier_calls_counts(tmp_path: Path) -> None:

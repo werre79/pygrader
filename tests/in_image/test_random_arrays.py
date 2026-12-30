@@ -167,9 +167,13 @@ def test_answers_with_tables() -> None:
     assert _equal(day, day.copy()) and not _equal(day, day + pd.Timedelta(days=1))
     monday = datetime.datetime(2026, 1, 5)
     assert _equal(day, pd.DataFrame({"day": [monday, None]}, dtype=object)) and _equal(day["day"][0], monday)
-    assert _equal(pd.Timedelta(days=1), datetime.timedelta(days=1)) and _equal(pd.Series([1, pd.NA], dtype="Int64"), [1, None])
+    assert _equal(pd.Timedelta(days=1), datetime.timedelta(days=1))
+    cells = pd.Series([1, pd.NA], dtype="Int64")
+    assert _equal(cells, [1, None]) and _equal([1, None], cells) and not _equal([1, 0], cells) and not _equal(cells, [1, 0])
     block, [answer, labels] = _answers("f(x)", table, pd.Series([1, 2], index=["a", "b"]))
     assert said(block, answer) == "pd.DataFrame({'city': ['Львів', nan], 'price': [1.5, nan]})" and said(block, labels) == "{'a': 1, 'b': 2}"
+    block, [rows] = _answers("f(x)", pd.Series([1, 2]))
+    assert said(block, rows) == "[1, 2]" and said(block, rows, labels=True) == "{0: 1, 1: 2}"
 
 
 @pytest.mark.parametrize(("line", "right", "wrong"), [
@@ -179,6 +183,7 @@ def test_answers_with_tables() -> None:
     ("f(a, b)[0] * 7 == b.sum()", "[b.sum() / 7]", "[b.sum() // 7 + 0.5]"),
     ("(f(a, b) == np.array(['a', 'b'])).all()", "np.array(['a', 'b'])", "np.array(['a', 'c'])"),
     ("(f(a, b) == b).all()", "b.copy()", "b + 1"),
+    ("(f(a, b) == b * 10**8).all()", "b * 10**8", "b * 10**8 + 1"),  # whole numbers match exactly
 ])
 def test_condition_about_arrays(line: str, right: str, wrong: str) -> None:
     """``==`` of two arrays is asked of each item, and fractions are compared there as in an answer."""
@@ -329,13 +334,16 @@ def test_labels_that_are_whole_numbers() -> None:
     assert not _equal(plain, pd.Series([2, 1, 1], index=["a", "b", "c"]))
     empty = marks[:0]
     assert _equal(empty.value_counts(), {}) and _equal({}, empty.value_counts()) and _equal(empty.value_counts(), []) and _equal(empty, {})
-    assert _equal(pd.Series([1, 2]), pd.Series([1, 2], index=pd.Index([1, None], dtype="Int64")))
+    assert _equal(counts.reset_index(drop=True), counts)  # the reference has only numbers of rows there, and says nothing about marks
+    missing = pd.Series([1, 2], index=pd.Index([1, None], dtype="Int64"))
+    for same in (pd.Series([1, 2]), pd.Series([1, 2], index=[1, float("nan")]), {1: 1, None: 2}, {1: 1, float("nan"): 2}):
+        assert _equal(same, missing) and _equal(missing, same)
 
     years = pd.DataFrame({"year": [2026, 2025, 2026], "sum": [1, 2, 3]}).groupby("year").sum()
     by_hand = pd.DataFrame({"sum": [4, 2]}, index=[2026, 2025])
     assert _equal(years, by_hand) and _equal(by_hand, years) and _equal(by_hand, by_hand.rename_axis("year")) and not _equal(by_hand, by_hand[::-1])
     assert not _equal(years, years.reset_index(drop=True)) and not _equal(years, years.set_index(years.index + 1)) and not _equal(years, years.reset_index())
-    assert not _equal(by_hand, by_hand.set_index(pd.Index(["a", "b"])))
+    assert not _equal(by_hand, by_hand.set_index(pd.Index(["a", "b"]))) and _equal(years.reset_index(drop=True), years)
 
 
 @pytest.mark.parametrize(("answer", "seen"), [(pd.Series([1], index=[4]), "{4: 1}"), (pd.Series([2]), "{0: 2}"), ([1], "[1]")])
@@ -410,6 +418,11 @@ def test_rows_without_an_inverse_where_rounding_hides_nothing() -> None:
     rows = "np.array(one_of([[5, 0], [3, 0]], [[4, 2], [4, 2]], [[4, 2], [3, 1]]))"
     record = _record(f"f({rows})", lambda a: np.average(a[:, 0], weights=a[:, 1]))
     assert record.dropped == {"refused:ZeroDivisionError": 1} and len(record.examples) == 2
+
+
+def test_endless_number_stays_endless_when_the_others_are_moved() -> None:
+    record = _record("f(arrays(one_of(0.5, 1.5, float('inf')), 3))", lambda a: [int(np.isinf(a).sum()), float(a.min())])
+    assert not record.dropped and len(record.examples) == 27
 
 
 def test_changed_array_and_table() -> None:
