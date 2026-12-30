@@ -251,7 +251,7 @@ def _refused(task: ResolvedTask, settings: Settings) -> list[RandomCheckResult]:
     ("def f(xs): return xs", "f(lists(texts('ab', 1000), 90))", "завеликі"),
     ("def f(x): return float('nan')", "f(integers(0, 9))", "нескінченніст"),
     ("def f(x): pass", "f(integers(0, 9))", "нічого не повернув"),
-    ("def f(xs): return xs[0] * 10 // 1", "xs = [one_of(0.3, 0.7), 1]\nxs.sort()\nf(xs)", "жодного прикладу: відповідь «на межі», наприклад f([0.3, 1]). Її"),
+    ("def f(xs): return xs[0] * 10 // 1", "xs = [one_of(0.3, 0.7), 1]\nxs.sort()\nf(xs)", "жодного прикладу: відповідь «на межі», наприклад f([0.3, 1]). Її вирішує похибка округлення"),
     ("import os\ndef f(x): os._exit(1)", "f(integers(0, 9))", "еталон завершився"),
 ])  # fmt: skip
 def test_what_the_reference_cannot(settings: Settings, pairs: LocalPairs, reference: str, text: str, words: str) -> None:

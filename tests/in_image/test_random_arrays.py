@@ -241,6 +241,60 @@ def test_order_of_equal_items(code: str, dropped: bool) -> None:
         assert bool(record.make().dropped["order"]) is dropped and record.dropped.total() == record.dropped["order"] and len(record.examples) >= 30
 
 
+@pytest.mark.parametrize(("code", "dropped"), [
+    *((code, True) for code in (
+        "s >= 60", "60 > s", "(s >= 60).sum()", "np.where(s < 60, 'F', 'C')", "s == 60", "s != np.array([60, 60, 60])", "[60, 60, 60] == s", "(s[:, None] == s).sum()",
+        "p >= 60", "p[60 <= p].index.tolist()", "p[p >= 60].index.tolist()", "p[p < p * 0 + 60].index.tolist()", "rows[rows.total >= 60].name.tolist()", "(p[:2] == p[:2].max()).tolist()",
+        "[x >= 60 for x in s]", "s.max() >= 60", "np.int64(60) <= s[2]", "p.map(lambda x: 'BC'[x < 60]).tolist()",
+        "s[:2].argmax()", "np.argmax(s[:2])", "np.argmax(s[:2].tolist())", "np.array([s, s]).argmax(axis=1) + (s[1] > s[0])", "s[:2][::-1].argmin()", "np.argmin(-s[:2])", "p[:2].idxmax()", "p[:2][::-1].idxmin()",
+        "np.floor(s) == s", "(np.trunc(p) == p).tolist()", "s == (-np.floor(-s)).astype(int)", "p.astype(int) == p",
+        "p[:2].nlargest(1).index.tolist()", "p[:2][::-1].nsmallest(1).index.tolist()", "rows[:2].nlargest(1, 'total').name.tolist()", "p[:2].rank().tolist()", "rows.rank().total.tolist()",
+        "np.argsort(s)[0]", "(-s).argsort()[2]", "p.sort_values().index.tolist()", "rows.sort_values('total').name.tolist()", "rows.sort_values(['total', 'name'], ascending=[True, False]).name.tolist()",
+    )),
+    *((code, False) for code in (
+        "s", "np.sort(s)", "np.sort(p)", "(s := -s).sort() or s", "(p := -p).sort_values(inplace=True) or p", "(s.max(), p.min(), rows.total.max(), rows.max().size)", "s >= 59.9", "t >= 60", "t.argmax()", "(rows == rows).to_numpy().all()", "p.index == 'a'", "rows.name >= 'b'", "pd.to_datetime(['2026-01-02']) >= '2026-01-01'",
+        "s[:, None] == None", "np.array([1e13 + 4]) == 1e13 + 5", "np.array([np.nan, np.inf]) == s[:2]", "rows.total.rank(ascending=False).size", "rows.set_index('name').total.max()", "pd.concat([p, p]).nlargest(2).size",
+        "p.sort_values().round(3).tolist()", "np.maximum(s, 60)", "Own().rank(s), Own().argmax(s)", "np.array([True, False]) == s[:2].astype(bool)",
+    )),
+])
+def test_what_rounding_has_decided_about_arrays(code: str, dropped: bool) -> None:
+    """72 and 49 points are as good as 65 and 52, and 53 and 63 are enough to pass. Fractions do not know that."""
+    own = "class Own:\n    def rank(self, a): return a[:1]\n    def argmax(self, a): return a[:2]\n"
+    names = "s = 0.3 * t[:, 0] + 0.7 * t[:, 1]; p = pd.Series(s, index=[*'abc']); rows = pd.DataFrame({'name': [*'abc'], 'total': s})"
+    program = types.ModuleType("solution")
+    exec(edges.compiled(f"import numpy as np\nimport pandas as pd\n{own}def f(t):\n    {names}\n    return {code}", "solution.py"), vars(program))  # noqa: S102
+    text = "f(np.array(one_of([[72, 49], [65, 52], [53, 63]], [[60, 60], [20, 10], [10, 20]], [[9, 10], [70, 71], [80, 75]])))"
+    record = Record(Block(text, ["f"], 1), "seed", 100, program, 5000, lambda: 0.0, move=edges.move).make()
+    assert record.dropped == ({"edge": 1} if dropped else {}) and len(record.examples) == 3 - dropped
+
+
+def test_comparison_gives_what_it_always_gives() -> None:
+    edges.compiled("", "solution.py")
+    edges.move(edges.CLOSE)
+    low, table = np.float64(0.1 * 3) - 1e-16, pd.DataFrame({"a": [0.3, 0.1 * 3], 5: ["x", "y"]})
+    column = pd.Series([0.1 * 3, 5], index=["a", "b"], name="total")
+    assert type(edges.near("Lt", 0.3, np.float64(0.1 * 3))) is type(edges.near("Eq", np.float64(0.1 * 3), 0.3)) is np.bool_ and low < 1
+    for sign, a, b in (("LtE", 0.3, column), ("GtE", column, 0.3), ("Eq", column, column * 1), ("Eq", column, np.array([0.3, 5]))):
+        same = edges.near(sign, a, b)
+        assert isinstance(same, pd.Series) and same.index.tolist() == ["a", "b"] and same["a"]
+    with pytest.raises(ValueError, match="identically-labeled"):
+        edges.near("Eq", column, column[::-1])
+    level = edges._level_array(table)
+    assert level["a"].nunique() == 1 and level[5].tolist() == ["x", "y"] and table["a"].nunique() == 2 and level.columns.tolist() == ["a", 5]
+    assert edges._level_array(column).name == "total" and edges._level_array(np.array([[0.3], [0.1 * 3]])).tolist() == [[0.3], [0.3]]
+    edges.move(edges.AS_IS)
+
+
+def test_big_arrays_are_compared_exactly_after_a_while() -> None:
+    edges.compiled("", "solution.py")
+    big = np.full(edges.MOST * 4, 0.1 * 3)
+    edges.move(edges.CLOSE)
+    assert [bool((edges.near("Eq", big, 0.3)).all()) for _ in range(4)] == [True, True, True, False]
+    edges.move(edges.CLOSE)
+    assert edges._level_array(big[:9]).size == 9 and edges._level_array(big) is not big and edges._level_array(big) is big
+    edges.move(edges.AS_IS)
+
+
 def test_reference_sorts_in_its_own_way_first() -> None:
     a = np.tile([1.0, 0.0], 50)
     assert edges.ties(np.argsort, a).tolist() == np.argsort(a).tolist()

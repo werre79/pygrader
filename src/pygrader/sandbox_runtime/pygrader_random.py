@@ -2305,11 +2305,16 @@ class Record:
                 beyond |= _is_beyond(again, answers)
             return True
 
+        def is_rounded() -> bool:
+            """It says that 0.3 * 53 + 0.7 * 63 is less than 60, though the data are whole numbers."""
+            with self._moving(4):
+                return not good(self._ask_about(case, answers, limit_ms))
+
         moved = [*ask_moved()]
         if not all(map(good, moved)):  # equal numbers may have to stay equal, and the data never leave their ranges
             ends = block.ends if any(_is_beyond(again, answers) for again in moved) else {}
             moved = [*ask_moved(ends), *ask_moved(dict.fromkeys(ends, 0))]
-        if not all(map(good, moved)) or hides_something():
+        if not all(map(good, moved)) or hides_something() or is_rounded():
             if not good(ask(block, case, self.program, answers)):
                 return "unstable", 0.0
             for way in (2, 3):  # only the order of sets and of equal items
@@ -2338,8 +2343,8 @@ class Record:
     def _moving(self, way: int) -> Iterator[None]:
         """Meanwhile ``round``, ``int`` and others get a trifle bigger or smaller numbers: 0.125 is rounded in two ways.
 
-        See ``pygrader_edges.py``: with -1 and 2 the program also goes through its sets the other way round, and with 1
-        and 3 equal items stay in their order when they are sorted.
+        See ``pygrader_edges.py``: with -1 and 2 the program also goes through its sets the other way round, with 1 and 3
+        equal items stay in their order when they are sorted, and with 4 it compares as if nothing had been rounded.
         """
         numpy, pandas = sys.modules.get("numpy"), sys.modules.get("pandas")
         places: list[tuple[Any, str]] = [(builtins, "round")]

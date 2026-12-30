@@ -408,6 +408,95 @@ def test_where_the_reference_rounds(line: str, reference: str, dropped: int) -> 
     assert _wrong(record, code) == 0 and edges.edge(0.5, True) == 0.5
 
 
+MARKS = "f(*one_of((53, 63), (60, 60), (50, 50), (70, 70)))"  # 15.9 + 44.1 is 59.99999999999999, and 18 + 42 is 60
+TABLE = "f(one_of([['b', 72, 49], ['a', 65, 52]], [['a', 9, 9], ['b', 9, 9]], [['a', 9, 10], ['b', 20, 1]]))"  # 55.89999999999999 and 55.9
+TURNED = TABLE.replace("['b', 72, 49], ['a', 65, 52]", "['a', 65, 52], ['b', 72, 49]")
+SCORE, WHOLE = "score = lambda row: 0.3 * row[1] + 0.7 * row[2]", "score = lambda row: 3 * row[1] + 7 * row[2]"
+
+
+@pytest.mark.parametrize(("line", "code", "right"), [
+    *((MARKS, f"def f(a, b): return {code}", f"def f(a, b): return {right}") for code, right in (
+        ("0.3 * a + 0.7 * b >= 60", "3 * a + 7 * b >= 600"), ("0.3 * a + 0.7 * b < 60", "3 * a + 7 * b < 600"), ("not 60 > a * 0.3 + b * 0.7", "3 * a + 7 * b >= 600"),
+        ("'BC'[60 <= 0.3 * a + 0.7 * b < 75] * 2", "'BC'[600 <= 3 * a + 7 * b < 750] * 2"), ("0.3 * a + 0.7 * b == 60", "3 * a + 7 * b == 600"),
+        ("0.3 * a + 0.7 * b != 60", "3 * a + 7 * b != 600"), ("(0.3 * a + 0.7 * b, 'x') >= (60, '')", "3 * a + 7 * b >= 600"), ("[0.3 * a + 0.7 * b] == [60]", "3 * a + 7 * b == 600"),
+        ("len([s for s in (0.3 * a + 0.7 * b, 1) if s >= 60]) > 0", "3 * a + 7 * b >= 600"), ("0.3 * a + 0.7 * b > 60 or 0.3 * a + 0.7 * b == 60", "3 * a + 7 * b >= 600"),
+        ("sum(y > 0 for y in [y for y in (0.3 * a + 0.7 * b, 1) if 60 <= y < 75]) > 0", "600 <= 3 * a + 7 * b < 750"), ("0.3 * a + 0.7 * b in (60, 75)", "3 * a + 7 * b == 600"),
+        ("0.3 * a + 0.7 * b not in {60: 1}", "3 * a + 7 * b != 600"), ("60 <= max(0.3 * a + 0.7 * b, 1) < 75", "600 <= 3 * a + 7 * b < 750"),
+        ("(lambda s: s >= 60)(0.3 * a + 0.7 * b)", "3 * a + 7 * b >= 600"), ("(1, 'FC'[bisect([60], 0.3 * a + 0.7 * b)])\nfrom bisect import bisect", "(1, 'FC'[3 * a + 7 * b >= 600])"),
+        ("good(0.3 * a + 0.7 * b)\ngood = lambda s: s >= 60", "3 * a + 7 * b >= 600"),
+    )),
+    *(("f(one_of(3, 1, 2))", f"def f(n): return {code}\nfrom decimal import Decimal", f"def f(n): return {right}") for code, right in (
+        ("n * 0.1 % 0.1 == 0", "True"), ("n / 10 // 0.1", "n"), ("divmod(n / 10, 0.1)", "(n, 0)"), ("Decimal(1) / n * n == 1", "True"), ("bisect_left([0.1, 0.2, 0.3], n * 0.1, 1)\nfrom bisect import bisect_left", "[1, 1, 1, 2][n]"),
+    )),
+    *(("f(one_of(29, 1, 2))", f"def f(n): return {code}", "def f(n): return True") for code in ("(n / 100 * 100).is_integer()", "n / 100 * 100 % 1 == 0", "n / 100 * 100 % 1 < 0.5")),
+    ("f(one_of(10, 3, 4))", "def f(n):\n    s = 0\n    for _ in range(n): s += 1 / n\n    return s == 1", "def f(n): return True"),
+    *((f"f(one_of({n}, 1, 2))", f"import math\ndef f(n):\n    x = {x}\n    return {code} == x", "def f(n): return True") for n, x, code in (
+        (64, "min(n, 64) ** (1 / 3) if n > 2 else n", "int(x)"), (29, "n / 100 * 100", "math.floor(x)"), (7, "n / 100 * 100", "math.ceil(x)"), (7, "n / 100 * 100", "int(math.ceil(x))"),
+    )),
+    ("f(one_of(1, 2, 3))", "def f(n):\n    s = count = 0\n    while s < n: s, count = s + 0.1, count + 1\n    return count", "def f(n): return 10 * n"),
+    *((TABLE, f"import heapq\n{SCORE}\ndef f(rows): return {code}", f"{WHOLE}\ndef f(rows): return {right}") for code, right in (
+        ("max(rows, key=score)[0]", "max(rows, key=score)[0]"), ("sorted(rows, key=score, reverse=True)[0][0]", "max(rows, key=score)[0]"),
+        ("rows[[score(row) for row in rows].index(max(map(score, rows)))][0]", "max(rows, key=score)[0]"), ("heapq.nlargest(1, rows, key=score)[0][0]", "max(rows, key=score)[0]"),
+        ("heapq.nlargest(1, rows, score)[0][0]", "max(rows, key=score)[0]"), ("max((score(row), row[0]) for row in rows)[1]", "max((score(row), row[0]) for row in rows)[1]"),
+    )),
+    *((TURNED, f"import heapq\n{SCORE}\ndef f(rows):\n    {code}", f"{WHOLE}\ndef f(rows): return min(rows, key=score)[0]") for code in (
+        "return sorted(rows, key=score)[0][0]", "return min(*rows, rows[0], key=score)[0]", "return heapq.nsmallest(1, rows, key=score)[0][0]",
+        "rows = [*rows]\n    rows.sort(key=score)\n    return rows[0][0]", "a, b = rows\n    return b[0] if score(b) < score(a) else a[0]",
+    )),
+])
+def test_what_rounding_has_decided(line: str, code: str, right: str) -> None:
+    """The data are whole numbers, and still the reference is wrong: 53 and 63 points give 60, and it has 59.99999999999999."""
+    record = _record(line, code)
+    assert record.dropped == {"edge": 1} and record.examples and _wrong(record, code) == _wrong(record, right) == 0
+
+
+@pytest.mark.parametrize(("line", "code"), [
+    ("f(integers(0, 30))", "def f(n): return n >= 18"), ("f(lists(integers(2, 5), 1, 8))", "def f(xs): return sum(xs) / len(xs) >= 4.5"),
+    ("f(integers(0, 100), integers(0, 100))", "def f(a, b): return 0.5 * a + 0.5 * b >= 60"), ("f(integers(0, 9))", "def f(n): return 1e13 + n > 1e13 + 4"),
+    ("f(integers(2, 99))", "def f(a):\n    x, old = a, 0\n    while x != old: x, old = (x + a / x) / 2, (x if x != old else x)\n    return x"),
+    ("f(integers(2, 99))", "def f(a):\n    lo, hi = 0, a\n    for _ in range(99):\n        mid = (lo + hi) / 2\n        lo, hi = (mid, hi) if mid * mid < a else (lo, mid)\n    return lo"),
+    ("f(texts('ab', 0, 5), texts('ab', 0, 5))", "def f(a, b): return a < b, a == b, [a, 1.5] <= [b, 1.5], None == a, sorted([a, b]), max(a, b, key=len), max([a, b], key=None)"),
+    ("f(lists(integers(0, 9), 1, 5))", "def f(xs): return 0 <= 5 < len(xs) != xs[5 % len(xs)], xs[0] < 5 is True, 3 in xs, xs[0] is not None"),
+    ("f(integers(1, 9))", "class Own:\n    def sort(self, key=1): return key\ndef max(xs): return xs * 2\ndef f(n): return Own().sort(), Own().sort(key=n), max(n)"),
+    ("f(integers(1, 9))", "def f(n): return (m := n * 0.1) > 0.45, m, [y for x in range(n) if (y := x / 7) < 0.5]"),
+    ("f(integers(1, 9))", "def f(n):\n    match n / 2:\n        case 0.5: return 'half'\n        case x if x > 3: return 'many'\n    return 'some'"),
+    ("f(integers(0, 9))", "def f(n): return 0 < n < 9 / n, 0 <= len(str(n)) < 3 <= n, n % 3, -n // 2, n / 4 % 1, -n / 4 // 1, divmod(n / 4, 2), '%s-%.1f%%' % (n, n / 2), (n / 2).is_integer()"),
+    ("f(integers(1, 9), integers(1, 9))", "class Matrix:\n    shape, dtype = (1, 2), float\n    def __init__(self, *row): self.row = row\n    def max(self): return max(self.row)\n    def rank(self): return 1\n    def sort(self): self.row = sorted(self.row)\n    def __eq__(self, other): return self.row == other.row\ndef f(a, b):\n    some = Matrix(a / 7, b / 7)\n    return some.max(), some.rank(), some.sort(), some.row, some == Matrix(a / 7, b / 7)"),
+    ("f(integers(0, 9))", "log = []\ndef one(n): return log.append(n) or n / 2\ndef f(n): return log.clear() or 1 < one(n) <= 4, len(log)"),
+    ("f(integers(0, 9))", "def f(n): return [x for x in [y for y in range(n) if 1 < abs(y) < 5]], 10 ** 400 > n * 0.5, n * 0.5 != 10 ** 400, float('nan') == n, n / 2 in range(4), n % 1.5"),
+    ("f(integers(0, 9))", "from decimal import Decimal\ndef f(n): return Decimal('nan') == n, Decimal('sNaN') is None, Decimal(n) / 4 % 1 == 0, Decimal(n) / 4 // 1, max([], default=n), max(range(n), default=1.5)"),
+    ("f(lists(integers(0, 9), 1, 5))", "from bisect import bisect\nimport heapq\ndef f(xs): return bisect(sorted(xs), 4), heapq.nlargest(2, xs), heapq.nsmallest(2, xs, key=lambda x: -x), sorted(xs, reverse=True), xs.sort(), xs"),
+])
+def test_comparison_that_is_as_exact_as_it_looks(line: str, code: str) -> None:
+    record = _record(line, code)
+    assert not record.dropped and len(record.examples) > 5
+
+
+def test_script_is_compiled_once() -> None:
+    """It runs from the start for each example, and its text is the same."""
+    script = "print(int(input()) + 1)"
+    assert edges.compiled(script, "solution.py") is edges.compiled(script, "solution.py")
+
+
+def test_exchange_of_two_items_is_as_fast_as_ever() -> None:
+    """A reference that sorts by itself does this thousands of times. No set can be there."""
+    assert "_pygrader_walk" not in edges.compiled("a, b = 1, 2\na, b = b, a\n[a, b] = [b, a]", "solution.py").co_names
+    assert "_pygrader_walk" in edges.compiled("a, b = {1, 2}", "solution.py").co_names
+
+
+def test_long_work_is_compared_exactly_after_a_while() -> None:
+    """In this run a comparison takes much more time, and the reference may need millions of them."""
+    edges.compiled("", "solution.py")
+    edges.move(edges.CLOSE)
+    some = types.ModuleType("solution")
+    exec(edges.compiled("def f(n, x): return sum(x == 0.3 for _ in range(n))\ndef g(n, x): return sum([x] * 100 == [0.3] * 100 for _ in range(n))", "solution.py"), vars(some))  # noqa: S102
+    assert some.f(edges.MOST + 100, 0.1 * 3) == edges.MOST
+    edges.move(edges.CLOSE)
+    assert 0 < some.g(edges.MOST, 0.1 * 3) <= edges.MOST // 100 + 1
+    edges.move(edges.AS_IS)
+    assert some.f(100, 0.1 * 3) == 0
+
+
 @pytest.mark.parametrize("text", [
     "f'{name:<8}{price:>8}'", "name.ljust(8) + str(price).rjust(8)", "'{:<8}{:>8}'.format(name, price)", "'%-8s%8s' % (name, price)", "format(price, '>8')",
     "f'{name:<8}{round(price, 1):>8}|'", "f'{name}{price / 3:^25}|'", "f'{price * 3:>{len(name) + 7}}'", "f'{name:>5}{price:8.2f}'",
@@ -1343,12 +1432,13 @@ def test_edge_of_typed_numbers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
     assert record.dropped == {"edge": 1} and len(record.examples) == 2
 
 
-def test_reference_is_asked_three_times_for_a_usual_example() -> None:
+def test_reference_is_asked_four_times_for_a_usual_example() -> None:
+    """As it is, with bigger numbers, with smaller ones, and as if nothing had been rounded."""
     calls = []
     program = types.SimpleNamespace(f=lambda x: calls.append(x) or x)
     assert len(Record(Block("f(floats(0, 9))", ["f"], 1), "seed", 100, program, 1000, lambda: 0.0).make().examples) == 100
-    assert len(calls) == 300
-    for text, questions in (("f([one_of(1.0, 2.0), 3.0])", 3), ("f([one_of(1.5, 0.0), one_of(0.0)])", 3), ("f([one_of(1.5, 2.5), 3.0])", 4)):
+    assert len(calls) == 400
+    for text, questions in (("f([one_of(1.0, 2.0), 3.0])", 4), ("f([one_of(1.5, 0.0), one_of(0.0)])", 4), ("f([one_of(1.5, 2.5), 3.0])", 5)):
         calls.clear()
         assert len(Record(Block(text, ["f"], 1), "seed", 100, program, 1000, lambda: 0.0).make().examples) == 2
         assert len(calls) == 2 * questions  # only of several numbers can rounding hide something
