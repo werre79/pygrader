@@ -33,6 +33,7 @@ from pygrader_random import (
     restore,
     said,
     store,
+    told,
 )
 
 NUMPY = """
@@ -234,6 +235,18 @@ def test_order_of_equal_items(code: str, dropped: bool) -> None:
             record.make()
     else:
         assert bool(record.make().dropped["order"]) is dropped and record.dropped.total() == record.dropped["order"] and len(record.examples) >= 30
+
+
+@pytest.mark.parametrize(("code", "loose"), [
+    ("rows.groupby('mark').sum()", ["order"]), ("rows.set_index('name')['mark']", ["order"]), ("rows.set_index('name')", ["order"]),
+    ("rows.groupby('mark').sum().reset_index()", []), ("rows", []), ("rows['mark']", []), ("rows.groupby('mark').sum()[:1]", []), ("a", []),
+])
+def test_order_of_labels_is_not_compared_and_the_teacher_knows(code: str, loose: list[str]) -> None:
+    names = "rows = pd.DataFrame({'mark': a, 'name': list('abcdefghijklmnopqrstuvwxyz'[:len(a)])})"
+    program = types.ModuleType("solution")
+    exec(edges.compiled(f"import pandas as pd\ndef f(a):\n    {names}\n    return {code}", "solution.py"), vars(program))  # noqa: S102
+    record = Record(Block("f(np.array(lists(integers(0, 99), 2, 8)))", ["f"], 1), "seed", 30, program, 5000, lambda: 0.0, move=edges.move).make()
+    assert len(record.examples) == 30 and told(record)["loose"] == loose
 
 
 def test_labels_that_are_whole_numbers() -> None:

@@ -2587,6 +2587,50 @@ def restore(text: str) -> tuple[list[Example], bool]:
     return found, data[0] == 1
 
 
+# --- what the teacher has to know about the answers -------------------------------------
+
+
+def told(record: Record) -> dict[str, Any]:
+    """What a program may guess in this check, what is not compared there, and what is, though nobody expects it."""
+    block, given = record.block, [one.answers for one in record.examples]
+    asks, tells = _asks(given) if block.script else ("", "")
+    signs, layout = _printing(given)
+    order = any(map(_is_unordered, _inside([value for answers in given for _, value in answers])))
+    loose = [name for name, some in {"order": order, "layout": layout}.items() if some]
+    return {"asks": asks, "tells": tells, "always": _always(record, given), "signs": signs, "loose": loose}
+
+
+def _always(record: Record, given: Sequence[Answers]) -> str:
+    """The answer that is right in all examples: ``is_armstrong(integers(100, 999))`` seldom says yes."""
+    block = record.block
+    if len(given) < 2 or block.scenario or block.condition or block.raises:
+        return ""
+    if block.script and any(map(str.strip, _texts(bare := _without_prompts(given, alike=True)))):
+        given = bare
+    rule, scales = Rule(step=block.unit, bools=record.bools), [one.scale for one in record.examples]
+    alike = all(agree(given[0], answers, rule, scale, scenario=False) for answers, scale in zip(given, scales, strict=True))
+    return said(block, given[0]) if alike else ""
+
+
+def _is_unordered(value: Any) -> bool:
+    """Pairs of a dictionary and rows with labels are compared in any order."""
+    items = {"map": 1, "table": 2}.get(_mark(value))
+    return items is not None and len(value[items]) > 1 and not (items == 2 and value[3])
+
+
+def _printing(given: Sequence[Answers]) -> tuple[str, bool]:
+    """Lines like ``-----`` that stand beside words in every example, and whether the places of the words may matter."""
+    printed = [value for answers in given for _, value in answers if _mark(value) == "printed"]
+    if not printed or len(printed) != len(given):
+        return "", False
+    texts = [value[1][value[3][-1] if len(value) > 3 and value[3] else 0 :].strip("\n") for value in printed]
+    lines = [[line.strip() for line in text.splitlines() if line.strip()] for text in texts]
+    words = re.compile(r"[^\W_]").search
+    common = [line for line in lines[0] if not words(line) and all(line in some for some in lines)]
+    layout = any(len(some) > 1 or "  " in text or text[:1] == " " for some, text in zip(lines, texts, strict=True))
+    return _quoted(common, 3) if any(map(words, texts)) else "", layout
+
+
 # --- the two runs -----------------------------------------------------------------------
 
 
@@ -2631,15 +2675,12 @@ def _make(check: dict[str, Any], name: str, peer: Any, result: dict[str, Any]) -
     except StudentGoneError:
         result["broke_on"] = _example(block, record.current)
         raise
-    asks, tells = _asks([one.answers for one in record.examples]) if block.script and record.examples else ("", "")
     if record.stopped == "big":
         result["stopped"] = "big"
         pytest.fail("the examples are too big", pytrace=False)
     result.update(
         examples=len(record.examples),
         typed=block.script,
-        asks=asks,
-        tells=tells,
         dropped=dict(record.dropped),
         refusal=_short(_visible(record.refusal), MAX_SAID),
         tiny=record.tiny,
@@ -2648,6 +2689,7 @@ def _make(check: dict[str, Any], name: str, peer: Any, result: dict[str, Any]) -
         stopped=record.stopped,
         shown=[[_example(block, one.case), said(block, one.answers)] for one in map(record.examples.__getitem__, _ten(len(record.examples)))],
         data=store(record),
+        **told(record),
     )
 
 

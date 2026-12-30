@@ -40,6 +40,7 @@ from pygrader_random import (
     said,
     scales_of,
     store,
+    told,
 )
 from pygrader_wire import ProtocolError
 
@@ -948,6 +949,48 @@ def test_said_is_short_and_printable() -> None:
     assert len(printed("a\n" * 100_000)) <= 500 and printed("  \n") == "нічого не надруковано"
     refused = said(block, [("refused", "ValueError: " + "\x00\n" * 1000)])
     assert len(refused) <= 500 and "\x00" not in refused
+
+
+# --- what the teacher is told about the answers -----------------------------------------
+
+
+@pytest.mark.parametrize(("line", "reference", "only"), [
+    ("f(integers(100, 999))", "def f(n): return n < 0", "False"), ("f(lists(integers(0, 9), 1, 5))", "def f(xs): return []", "[]"),
+    ("f(floats(1, 2))", "def f(x): return x / x * 0.3 if x > 1.5 else 0.1 + 0.2", "0.30000000000000004"), ("round(f(integers(1, 9)))", "def f(n): return n % 2", "1"),
+    ("f(lists(integers(0, 9), 1, 5))", "def f(xs): xs.clear()", "дані стали []"), ("f(integers(1, 9))", "def f(n): print('так')", "так"),
+    ("f(integers(1, 9))", "def f(n): return n > 1", ""), ("f(integers(1, 9)) > 0", "def f(n): return n", ""), ("f(5)", "def f(n): return n", ""),
+    ("raises(ValueError, f(integers(1, 9)))", "def f(n): raise ValueError", ""), ("s = f()\ns.append(integers(0, 9)) | len(s)", "f = list", ""),
+])
+def test_one_answer_for_all_examples(line: str, reference: str, only: str) -> None:
+    """``is_armstrong(integers(100, 999))``: a program that always says ``False`` may get the points."""
+    assert told(_record(line, reference))["always"] == only
+
+
+@pytest.mark.parametrize(("line", "reference", "loose"), [
+    ("f(integers(2, 9))", "def f(n): return {x: x * x for x in range(n)}", ["order"]), ("f(integers(2, 9))", "def f(n): return [1, {'a': n, 'b': 0}]", ["order"]),
+    ("d = dicts(integers(0, 9), booleans(), 2, 5)\nf(d)", "def f(d): d[10] = 1", ["order"]), ("f(integers(2, 9))", "def f(n): return {'a': n}", []),
+    ("f(integers(2, 9))", "def f(n): return set(range(n))", []), ("f(integers(2, 9))", "def f(n): return 'map', [n, 2]", []),
+    ("f(integers(2, 9))", "def f(n):\n    for k in range(n): print('*' * k)", ["layout"]), ("f(integers(2, 9))", "def f(n): print(' ' * n + '*')", ["layout"]),
+    ("f(integers(2, 9))", "def f(n): print(n, '  ', n)", ["layout"]), ("f(integers(2, 9))", "def f(n): print(n, n)", []), ("f(integers(2, 9))", "def f(n): return f'\\n{n}\\n'", []),
+])
+def test_what_is_not_compared(line: str, reference: str, loose: list[str]) -> None:
+    assert told(_record(line, reference))["loose"] == loose
+
+
+def test_what_a_program_with_a_keyboard_is_told_about(typed: Callable[..., Any]) -> None:
+    prompts = "def ask(text):\n    print(text)\n    return int(input())\nn = ask('n = ')\nxs = [ask('Число:') for _ in range(n)]\n"
+    data = "n = integers(1, 6)\nkeyboard(n, *lists(integers(-9, 9), n))"
+
+    def about(last: str) -> dict[str, Any]:
+        found = told(typed(data, prompts + last).record)
+        assert found.pop("asks") == "«n =», «Число:»" and found.pop("tells") == ""
+        return found
+
+    assert about("print(sum(xs))") == {"always": "", "signs": "", "loose": []}
+    assert about("print('так')") == {"always": "так", "signs": "", "loose": []}
+    receipt = "print('-----')\nfor x in xs: print(x)\nprint('_____')\nprint('Разом:', sum(xs))\nprint('-----')"
+    assert about(receipt) == {"always": "", "signs": "«-----», «_____»", "loose": ["layout"]}
+    assert about("for k in range(n + 3): print('*' * k)") == {"always": "", "signs": "", "loose": ["layout"]}  # the drawing itself
 
 
 # --- the record of the reference --------------------------------------------------------

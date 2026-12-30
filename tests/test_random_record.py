@@ -140,7 +140,7 @@ def test_a_trial_makes_the_record_once(settings: Settings, pairs: LocalPairs) ->
     assert (record["format"], record["clock"], record["checks"]) == (1, [], checks)
     [check] = checks
     assert check.keys() == {
-        "title", "text", "line", "uses", "examples", "typed", "asks", "tells", "dropped", "refusal", "edge", "tiny", "live", "stopped", "shown", "data"
+        "title", "text", "line", "uses", "examples", "typed", "asks", "tells", "dropped", "refusal", "edge", "tiny", "live", "always", "signs", "loose", "stopped", "shown", "data"
     }  # fmt: skip
     assert (check["title"], check["text"], check["line"], check["uses"]) == ("top_k", TEXT, 1, ["top_k"])
     assert check["examples"] == 100 and len(check["shown"]) == 10 and base64.b64decode(check["data"])
@@ -239,7 +239,8 @@ def _refused(task: ResolvedTask, settings: Settings) -> list[RandomCheckResult]:
 
 
 @pytest.mark.parametrize(("reference", "text", "words"), [
-    ("def f(xs): return list(set(xs))", 'f(lists(texts("abc", 1), 1, 5))', "по-різному"),
+    ("def f(xs): return min(xs, key=hash)", 'f(lists(texts("abc", 1), 1, 5))', "по-різному"),
+    ("def f(xs): return list(set(xs))", 'f(lists(texts("abc", 1), 1, 5))', "рядок 1: відповідь еталона залежить від порядку, якого Python не обіцяє"),
     ("def f(x):\n    while x > 5: pass\n    return x", "f(integers(0, 9))", "еталон не відповів за 4 с"),
     ("class A: pass\ndef f(x): return A()", "f(integers(0, 9))", "жодного прикладу: еталон відповів об'єктом: об'єкт A."),
     ("def f(x): raise ValueError('zero')", "f(integers(0, 9))", "жодного прикладу: еталон відмовився: ValueError: zero."),
@@ -260,7 +261,7 @@ def test_what_the_reference_cannot(settings: Settings, pairs: LocalPairs, refere
 
 def test_example_where_the_reference_differs(settings: Settings, pairs: LocalPairs) -> None:
     text = 'f(lists(texts("abc", 1), 1, 5))\n\ng(integers(0, 9))'
-    unsure, sure = _refused(_version(settings, text, "def f(xs): return list(set(xs))\ndef g(x): return x"), settings)
+    unsure, sure = _refused(_version(settings, text, "def f(xs): return min(xs, key=hash)\ndef g(x): return x"), settings)
     assert unsure.wrong and unsure.example is not None and unsure.example.startswith("f(['")
     assert unsure.got != unsure.expected and sure.model_dump(exclude_defaults=True) == {
         "title": "g", "status": "passed", "examples": 10}  # fmt: skip
@@ -391,7 +392,7 @@ def test_works_wait_for_a_trial(settings: Settings, pairs: LocalPairs, suites: A
 
 
 def test_trial_that_fails_on_random_data(settings: Settings, pairs: LocalPairs, suites: Any) -> None:
-    trial = _graded(_version(settings, 'top_k(lists(texts("abc", 1), 5), 3)', "def top_k(xs, k): return list(set(xs))\n"), settings, trial=True)
+    trial = _graded(_version(settings, 'top_k(lists(texts("abc", 1), 5), 3)', "def top_k(xs, k): return min(xs, key=hash)\n"), settings, trial=True)
     assert (trial.status, trial.score) == ("PARTIAL", 80.0) and trial.random_suite is not None
     [check] = trial.random_suite.checks
     assert check.note is not None and "по-різному" in check.note

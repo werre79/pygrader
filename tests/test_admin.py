@@ -341,6 +341,7 @@ def test_form_explains_the_words(admin: SimpleNamespace) -> None:
     given = samples(page)
     assert len(given) >= 4 and any("50 * np.eye(n)" in sample for sample in given)  # such systems have one solution
     assert "їх шукають у програмі студента" in plain(page) and any("add(xs, 5), xs" in sample for sample in given)
+    assert "Дроби порівнюються з похибкою" in plain(page) and "list(d.items())" in page and "table.reset_index()" in page
     reference = Names(frozenset({"top_k", "Stack", "solve", "search", "average", "unique", "add"}), {}, ())
     for sample in given:
         checks, errors = parse(sample, reference, ["numpy"])
@@ -412,6 +413,18 @@ def test_trial_tells_about_data_that_the_reference_changes(admin: SimpleNamespac
     changed = "Еталон змінює дані, які отримує{}, і від цього залежить відповідь. Програма, яка лишить їх без змін, втратить перевірку."
     assert changed.format(" (xs, ys)") in text and changed.format("") in text
     assert text.count("порівнюйте з тим, що підготовано до виклику") == 2
+
+
+def test_trial_tells_what_is_not_compared(admin: SimpleNamespace) -> None:
+    record = json.loads(json.dumps(RECORD))
+    record["checks"][0] |= {"always": "<b>False</b>", "loose": ["order", "layout"], "signs": "«-----»"}
+    page = tried(admin, FIRST, RIGHT, record=record, status="PASSED", score=100.0)
+    text = plain(page)
+    assert "Еталон відповідає однаково на всі приклади: <b>False</b>. Перевірку пройде й програма, яка завжди відповідає так само." in text and "<b>False" not in page
+    assert "Порядок пар словника, рядків із мітками і стовпців таблиці не порівнюється." in text and "list(d.items())" in text
+    assert "відступи, порожні рядки й місця переносів - ні" in text and "Порівнюються й рядки без слів: «-----»." in text
+    for words in ("однаково на всі", "не порівнюється.", "порожні рядки", "без слів"):
+        assert text.count(words) == 1, words  # nothing about the second check
 
 
 def test_trial_says_what_is_wrong(admin: SimpleNamespace) -> None:

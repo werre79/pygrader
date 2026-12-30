@@ -70,6 +70,9 @@ class _RecordedCheck(BaseModel):
     edge: str  # the simplest example that is left out because a trifle in it changes the answer
     tiny: bool  # some number of the answers is so small that zero is accepted too
     live: list[str]  # data that the reference changes, and the answers depend on that
+    always: str  # the answer that is right in all examples, when there is one
+    signs: str  # lines without words, such as ``-----``, that the reference prints in every example
+    loose: list[str]  # what is not compared in these answers: the "order" of pairs, the "layout" of a text
     stopped: str | None  # why there are less examples than usual
     shown: list[list[str]]  # some examples with their answers, for the teacher
     data: str  # all of them, only the judge reads this
