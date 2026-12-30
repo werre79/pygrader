@@ -170,6 +170,30 @@ def test_answers_with_tables() -> None:
     assert said(block, answer) == "pd.DataFrame({'city': ['Львів', nan], 'price': [1.5, nan]})" and said(block, labels) == "{'a': 1, 'b': 2}"
 
 
+@pytest.mark.parametrize(("line", "right", "wrong"), [
+    ("(a @ f(a, b) == b).all()", "np.linalg.inv(a) @ b", "np.zeros(2)"),
+    ("np.all(f(a, b) >= np.linalg.solve(a, b))", "np.linalg.inv(a) @ b", "np.linalg.solve(a, b) - 1e-3"),
+    ("(pd.Series(f(a, b)) == pd.Series(np.linalg.solve(a, b))).all()", "np.linalg.inv(a) @ b", "np.linalg.solve(a, b) + 1e-3"),
+    ("f(a, b)[0] * 7 == b.sum()", "[b.sum() / 7]", "[b.sum() // 7 + 0.5]"),
+    ("(f(a, b) == np.array(['a', 'b'])).all()", "np.array(['a', 'b'])", "np.array(['a', 'c'])"),
+    ("(f(a, b) == b).all()", "b.copy()", "b + 1"),
+])
+def test_condition_about_arrays(line: str, right: str, wrong: str) -> None:
+    """``==`` of two arrays is asked of each item, and fractions are compared there as in an answer."""
+    def program(code: str) -> Any:
+        return types.SimpleNamespace(f=eval(f"lambda a, b: {code}", {"np": np}))
+
+    rows = "[[integers(5, 9), integers(1, 4)], [integers(1, 4), integers(5, 9)]]"
+    text = f"a = np.array({rows})\nb = np.array([integers(1, 9), integers(1, 9)])\n{line}"
+    record = Record(Block(text, ["f"], 1), "seed", 100, program(right), 1000, lambda: 0.0).make()
+    assert len(record.examples) == 100 and record.block.condition
+    solved = right.replace("np.linalg.inv(a) @ b", "np.linalg.solve(a, b)").replace("/ 7", "* (1 / 7)")
+    for code, count in ((right, 0), (solved, 0), (wrong, 100)):
+        other = program(code)
+        answers = [(ask(record.block, one.case, other, one.answers), one) for one in record.examples]
+        assert sum(not agree(got, one.answers, Rule(), one.scale, scenario=False) for got, one in answers) == count, code
+
+
 def test_labels_that_are_whole_numbers() -> None:
     """``value_counts()`` gives its index a name: it holds marks or years, and not the numbers of rows."""
     marks = pd.Series([3, 5, 3, 4], name="mark")

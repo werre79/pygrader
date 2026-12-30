@@ -317,6 +317,37 @@ def test_whole_numbers_that_a_float_cannot_hold() -> None:
     assert _wrong(factorial, "def f(n):\n    r = 1.0\n    for i in range(n, 1, -1): r *= i / 3 * 3\n    return r") == 0
 
 
+RUNNING = "def f(xs):\n    m = 0\n    for i, x in enumerate(xs, 1): m += (x - m) / i\n    return m"
+
+
+@pytest.mark.parametrize(("text", "reference", "right", "wrong"), [
+    ("xs = lists(integers(1, 12), 1, 10)\nf(xs) * len(xs) == sum(xs)", "def f(xs): return sum(xs) / len(xs)", RUNNING, "def f(xs): return round(sum(xs) / len(xs), 3)"),
+    ("xs = [integers(1, 60) / 10] * 3\nmin(xs) <= f(xs) <= max(xs)", "def f(xs): return sum(xs) / len(xs)", RUNNING, "def f(xs): return max(xs) * 1.001"),
+    ("xs = lists(integers(1, 12), 1, 10)\nsum(x - f(xs) for x in xs) == 0", "def f(xs): return sum(xs) / len(xs)", RUNNING, "def f(xs): return sum(xs) / len(xs) + 0.001"),
+    ("xs = lists(integers(1, 9), 1, 5)\nlen(xs) > 0 and all(x == 10 * y for x, y in zip(xs, f(xs)))", "def f(xs): return [x / 10 for x in xs]",
+     "def f(xs): return [0.1 * x for x in xs]", "def f(xs): return [x // 10 for x in xs]"),
+    ("xs = lists(integers(1, 9), 1, 5)\nf(xs) == {x: [x / 10, (x, x / 5)] for x in xs}", "def f(xs): return {x: [x / 10, (x, x / 5)] for x in xs}",
+     "def f(xs): return {x: [0.1 * x, (x, 0.2 * x)] for x in xs}", "def f(xs): return {x: [x / 10, (x, x / 5.001)] for x in xs}"),
+    ("n = integers(10**7, 10**9)\nf(n) * 2 == n", "def f(n): return n / 2", "def f(n): return n * 0.1 * 5", "def f(n): return float(n // 2)"),
+])
+def test_condition_about_fractions(text: str, reference: str, right: str, wrong: str) -> None:
+    """``average(xs) * len(xs) == sum(xs)``: a right program differs there in the 16th digit."""
+    record = _record(text, reference)
+    assert record.block.condition and len(record.examples) >= 50 and not record.dropped
+    assert _wrong(record, right) == 0 and _wrong(record, wrong) > 0
+
+
+def test_condition_still_asks_what_python_asks() -> None:
+    whole = _record("n = integers(10**7, 10**9)\nf(n) + 1 == n", "def f(n): return n - 1")
+    assert _wrong(whole, "def f(n): return n - 2") == len(whole.examples) and _wrong(whole, "def f(n): return n - 1.0") == 0
+    pairs = _record("n = integers(1, 9)\nf(n) == [(n, n / 7)]", "def f(n): return [(n, n / 7)]")
+    assert _wrong(pairs, "def f(n): return [[n, n / 7]]") == len(pairs.examples)
+    assert _said("n = one_of(4)\n0 < f(n) < 0.3", "def f(n): return 0.1", "def f(n): return 0.3")[1:] == ("False (f(4) = 0.3)", False)
+    assert _said("n = one_of(4)\nf(n) != 0.3 and not f(n) == 7", "def f(n): return 0.1 + 0.2", "def f(n): return 0.3")[1:] == ("False (f(4) = 0.3)", False)
+    counted = "xs = one_of([[0.3, 0.1 + 0.2, 1]])\nf(xs) == len([x for x in xs if x <= 0.3])"
+    assert _said(counted, "def f(xs): return 1", "def f(xs): return 2")[1:] == ("False (f(xs) = 2)", False)
+
+
 def test_dates_and_versions_are_not_fractions() -> None:
     returned = Rule()
     for text in ("05.11.2026", "Дата: 05.11.2026.", "3.14.2", "192.168.0.1", "(1.10.3)", "v1.10.4-rc", "о 05.11.2026р."):

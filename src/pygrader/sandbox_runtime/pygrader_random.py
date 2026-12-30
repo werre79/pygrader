@@ -540,6 +540,26 @@ class _Noted(ast.NodeTransformer):
         return note
 
 
+_ASKED = {ast.Eq: "eq", ast.NotEq: "ne", ast.Lt: "lt", ast.LtE: "le", ast.Gt: "gt", ast.GtE: "ge"}  # as ``operator`` calls them
+
+
+def _with_near(node: Any) -> Any:
+    """Has ``_Near`` compare what a condition asks about, but not what it counts: ``len([x for x in xs if x <= 0.3])``."""
+    if isinstance(node, ast.BoolOp):
+        node.values = [*map(_with_near, node.values)]
+    elif isinstance(node, (ast.GeneratorExp, ast.ListComp)):
+        node.elt = _with_near(node.elt)
+    elif isinstance(node, ast.Call) and _dotted(node.func) in ("all", "np.all") and len(node.args) == 1:
+        node.args = [_with_near(node.args[0])]
+    elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "all":  # ``(a @ x == b).all()``
+        node.func.value = _with_near(node.func.value)
+    elif isinstance(node, ast.Compare) and all(type(op) in _ASKED for op in node.ops):
+        near = _parsed(f"_near({' '.join(_ASKED[type(op)] for op in node.ops)!r})")
+        near.args += [node.left, *node.comparators]
+        return near
+    return node
+
+
 class _Lent(ast.NodeTransformer):
     """Has the data that the program gets go through ``_Lender``: ``find(_lent("xs", xs), x)``."""
 
@@ -642,7 +662,7 @@ class Block:
         self.actions = [_Line(self, action) for action in actions]
         self.questions: list[ast.expr] = []  # of a condition to the program
         if self.condition:
-            self.actions[0].compile(self, _Noted(self).visit(copy.deepcopy(self.actions[0].tree)))
+            self.actions[0].compile(self, _with_near(_Noted(self).visit(copy.deepcopy(self.actions[0].tree))))
         self.told = set().union(*(self._told(action) for action in actions), *(_compared(line.tree, self.program) for line in self.asked))
         self.live = None if live is None else self.told.union(live)
         self.touched: set[str] = set()  # data that the reference changes
@@ -1151,6 +1171,50 @@ class _Lender:
         return {name for (name, _), (value, before) in self._given.items() if _frozen(value) != before}
 
 
+class _Near:
+    """``f(xs) * len(xs) == sum(xs)`` of a condition: fractions are compared as in an answer, all the rest as Python does it."""
+
+    def __init__(self, block: Block, case: Case) -> None:
+        self._block, self._case, self._rule = block, case, Rule()
+
+    def __call__(self, names: str, *values: Any) -> Any:
+        """``values`` is one longer than ``names``: ``0 <= x < 5``."""
+        result: Any = True
+        for number, (name, a, b) in enumerate(zip(names.split(), values, values[1:], strict=False)):
+            if number and not result:
+                break
+            result = getattr(operator, name)(a, b)
+            if name not in ("eq", "le", "ge"):
+                continue
+            if _is_of_library(result) and getattr(result, "ndim", 0):
+                result = self._each(a, b, result)
+            elif not result:
+                result = self._same(a, b)
+        return result
+
+    @functools.cached_property
+    def _scale(self) -> float:
+        return scales_of(self._block, self._case)[0]
+
+    def _same(self, a: Any, b: Any) -> bool:
+        a, b = (one.item() if _is_of_library(one) and getattr(one, "ndim", 1) == 0 else one for one in (a, b))
+        if isinstance(a, (float, complex)) or isinstance(b, (float, complex)):
+            return _is_number(a) and _is_number(b) and self._rule.numbers(a, b, self._scale)
+        if type(a) is not type(b) or type(a) not in (list, tuple, dict) or len(a) != len(b):
+            return bool(a == b)
+        if type(a) is dict:
+            return a.keys() == b.keys() and all(self._same(value, b[key]) for key, value in a.items())
+        return all(map(self._same, a, b))
+
+    def _each(self, a: Any, b: Any, result: Any) -> Any:
+        """Of two arrays."""
+        with contextlib.suppress(Exception):  # texts, for example
+            distance = abs(a - b)
+            if distance.dtype.kind in "fc":
+                return result | (distance <= self._rule.near * (abs(b) + 1e-3 * self._scale))
+        return result
+
+
 def ask(block: Block, case: Case, program: Any, like: Answers | None = None) -> Answers:
     """What the program answers to an example: one answer for each step.
 
@@ -1166,7 +1230,7 @@ def ask(block: Block, case: Case, program: Any, like: Answers | None = None) -> 
         if block.script:
             return [_typed(case["steps"][0][1]["_typed"], program.__name__, out)]
         lender = _Lender(block.live)
-        space = block.space() | {"_lent": lender}
+        space = block.space() | {"_lent": lender, "_near": _Near(block, case)}
         for name in block.uses:  # only these: each of them is a question to the program
             try:
                 space[name] = getattr(program, name)
@@ -1440,7 +1504,11 @@ def _is_empty(value: Any) -> bool:
     """An empty list, array or table, or one that has such an item."""
     if type(value) in (list, tuple):
         return not value or any(map(_is_empty, value))
-    return type(value).__module__.partition(".")[0] in LIBRARIES.values() and getattr(value, "size", 1) == 0
+    return _is_of_library(value) and getattr(value, "size", 1) == 0
+
+
+def _is_of_library(value: Any) -> bool:
+    return type(value).__module__.partition(".")[0] in LIBRARIES.values()
 
 
 def _can_change(value: Any) -> bool:
@@ -1472,7 +1540,7 @@ def _inside(value: Any) -> Iterator[Any]:
 
 def _noted(block: Block, notes: dict[int, Any], space: dict[str, Any]) -> str:
     """What the program has answered while a condition was checked: ``i = 5``."""
-    data = {name: value for name, value in space.items() if name not in block.program and name not in ("__builtins__", "_lent")}
+    data = {name: value for name, value in space.items() if name not in block.program and name not in ("__builtins__", "_lent", "_near")}
     short = {  # stand in the question instead of their names: ``root(5)``
         name: _as_code(value) for name, value in data.items()
         if name[0] == "_" or type(value) in (int, float, bool, str) and not _is_big(value)
@@ -1605,7 +1673,7 @@ class Rule:
         if a == b:
             return True
         if _is_number(a):
-            return _is_nan(a) if b == EMPTY else _is_number(b) and self._numbers(a, b, scale)
+            return _is_nan(a) if b == EMPTY else _is_number(b) and self.numbers(a, b, scale)
         if a is None or isinstance(a, (str, bytes)):
             return type(a) is type(b) is str and self._alike(a, b, scale)
         if a == EMPTY:
@@ -1643,7 +1711,7 @@ class Rule:
         others, theirs = _by_label(others, theirs)
         return self.same(labels, theirs, scale) and self._any_order(columns, others, scale)
 
-    def _numbers(self, a: Any, b: Any, scale: float) -> bool:
+    def numbers(self, a: Any, b: Any, scale: float) -> bool:
         if isinstance(a, int) and isinstance(b, int):
             return abs(a - b) <= self.step
         try:
@@ -1699,7 +1767,7 @@ class Rule:
         whole = a.removeprefix("-").isdecimal(), b.removeprefix("-").isdecimal()
         if all(whole) or (any(whole) and _is_part(float(a), float(b))):
             return False  # 09:05 is not 9:5
-        return self._alike(a, b, scale) or self._numbers(float(a), float(b), scale)
+        return self._alike(a, b, scale) or self.numbers(float(a), float(b), scale)
 
     def _alike(self, a: str, b: str, scale: float) -> bool:
         """Two texts that differ only by one unit of the last digit in some numbers: ``0.12`` and ``0.13``.
@@ -1713,7 +1781,7 @@ class Rule:
             digits, numbers = len(one.partition(".")[2]), (float(one), float(other))
             alike = len(other.partition(".")[2]) == digits and abs(numbers[0] - numbers[1]) <= 1.001 * 10.0**-digits
             exact = max(len(text.lstrip("-0.").replace(".", "")) for text in (one, other)) >= 15
-            if not (alike or (exact and self._numbers(*numbers, scale))):
+            if not (alike or (exact and self.numbers(*numbers, scale))):
                 return False
         return True
 
