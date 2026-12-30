@@ -354,6 +354,47 @@ def test_a_program_with_a_keyboard_begins_anew_in_each_example(tmp_path: Path) -
     assert [[result["wrong"] for result in trial.results(one)] for one in programs] == [[0, 0]] * 7
 
 
+def test_reference_that_cuts_off_a_fraction(tmp_path: Path) -> None:
+    """``math.ceil(50 * 1.1)`` is 56 and not 55: the reference is not asked where a right program has another answer."""
+    text = """crates(integers(1, 300))
+
+coins(integers(1, 100), integers(1, 99))
+
+mark(lists(integers(1, 12), 1, 10))
+
+share(integers(1, 100), one_of(2, 4, 8, 16))
+
+half(integers(1, 300))"""
+    trial = Trial(tmp_path, text, {
+        "solution.py": """
+import math
+from tools import share
+def crates(n): return math.ceil(n * 1.1)
+def coins(uah, kop): return int((uah + kop / 100) * 100)
+def mark(xs): return int(sum(xs) / len(xs) + 0.5)
+def half(n): return int(n / 2)
+""", "tools.py": 'def share(a, b): return float(f"{a / b:.2f}")'})
+    assert [bool(check["dropped"].get("edge")) for check in trial.checks] == [True, True, True, True, False]
+    assert all(check["examples"] >= 50 and not test["wrong"] for check, test in zip(trial.checks, trial.again["random"].values(), strict=True))
+    right = """
+def crates(n): return -(-n * 11 // 10)
+def coins(uah, kop): return uah * 100 + kop
+def mark(xs): return round(sum(xs) / len(xs))
+def share(a, b): return int(a / b * 100 + 0.5) / 100
+def half(n): return n // 2
+"""
+    assert [test["wrong"] for test in trial.results(right)] == [0] * 5
+    wrong = right.replace("-(-n * 11 // 10)", "n * 11 // 10").replace("+ kop", "+ kop // 10").replace("round(", "int(").replace("+ 0.5", "")
+    assert all(test["wrong"] for test in trial.results(wrong.replace("n // 2", "(n + 1) // 2")))
+
+
+def test_program_with_a_keyboard_that_cuts_off_a_fraction(tmp_path: Path) -> None:
+    crates = "import math\nn = int(input('Яблук: '))\nprint('Ящиків:', math.ceil(n * 1.1))"
+    trial = Trial(tmp_path, "keyboard(integers(1, 300))", crates)
+    assert trial.checks[0]["dropped"].get("edge") and trial.checks[0]["examples"] >= 80 and not trial.again["random"]["0"]["wrong"]
+    assert trial.results("print('Ящиків:', -(-int(input()) * 11 // 10))")[0]["wrong"] == 0
+
+
 def test_words_that_ask_for_a_line_are_not_compared(tmp_path: Path) -> None:
     code = "def ask(text):\n    print(text)\n    return int(input())\nn = ask({!r})\nxs = [ask('Число:') for _ in range(n)]\nprint('Сума:', sum(xs))"
     trial = Trial(tmp_path, "n = integers(1, 2)\nkeyboard(n, *lists(integers(0, 2), n))", code.format("Скільки чисел?"))

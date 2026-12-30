@@ -2077,9 +2077,10 @@ class Record:
     def __init__(
         self, block: Block, seed: str, count: int, program: Any, budget_ms: float, spent_ms: Callable[[], float],
         *, room: int = MAX_RECORD, own_s: float = MAX_OWN_S, hurry: Callable[[float | None], None] = lambda _: None,
+        move: Callable[[int], None] = lambda _: None,
     ) -> None:
         self.block, self.program, self._seed, self._count = block, program, seed, count
-        self._room, self._own_s, self._hurry = room, own_s, hurry
+        self._room, self._own_s, self._hurry, self._move = room, own_s, hurry, move
         self.examples: list[Example] = []
         self.bools = False
         self.dropped: collections.Counter[str] = collections.Counter()
@@ -2278,7 +2279,7 @@ class Record:
 
     @contextlib.contextmanager
     def _moving(self, way: int) -> Iterator[None]:
-        """Meanwhile ``round`` gets a trifle bigger or smaller numbers: 0.125 is rounded in two ways."""
+        """Meanwhile ``round``, ``int`` and others get a trifle bigger or smaller numbers: 0.125 is rounded in two ways."""
         numpy, pandas = sys.modules.get("numpy"), sys.modules.get("pandas")
         places: list[tuple[Any, str]] = [(builtins, "round")]
         if numpy is not None:
@@ -2288,7 +2289,11 @@ class Record:
         with pytest.MonkeyPatch.context() as patch:
             for owner, name in places if self.moved < MAX_MOVED else ():
                 patch.setattr(owner, name, self._moved(getattr(owner, name), way, patch))
-            yield
+            self._move(way)
+            try:
+                yield
+            finally:
+                self._move(0)
 
     def _moved(self, real: Callable[..., Any], way: int, patch: pytest.MonkeyPatch) -> Callable[..., Any]:
         def moved(value: Any, *digits: Any, **named: Any) -> Any:
@@ -2591,10 +2596,12 @@ def _make(check: dict[str, Any], name: str, peer: Any, result: dict[str, Any]) -
     job = peer.job
     block = Block(check["text"], check["uses"], check["line"])
     used = sum(len(other.get("data", "")) for other in peer.results.values()) * 3 // 4
+    move = functools.partial(peer.tell, "way")
+    move(0)
     program = _loaded(name, check["uses"])
     record = Record(
         block, job["seed"], job["count"], program, job["budget_ms"], lambda: peer.student_ms,
-        room=MAX_RECORD - used, own_s=MAX_OWN_S / len(job["only"]), hurry=peer.hurry,
+        room=MAX_RECORD - used, own_s=MAX_OWN_S / len(job["only"]), hurry=peer.hurry, move=move,
     )
     try:
         record.make()

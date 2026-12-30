@@ -15,6 +15,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 import pygrader_arrays
+import pygrader_edges as edges
 import pygrader_libraries
 import pygrader_tables
 import pytest
@@ -192,6 +193,22 @@ def test_condition_about_arrays(line: str, right: str, wrong: str) -> None:
         other = program(code)
         answers = [(ask(record.block, one.case, other, one.answers), one) for one in record.examples]
         assert sum(not agree(got, one.answers, Rule(), one.scale, scenario=False) for got, one in answers) == count, code
+
+
+@pytest.mark.parametrize(("code", "dropped"), [
+    *((code, True) for code in (
+        "np.floor(a * 1.1 / 1.1)", "np.ceil(a * 1.1 / 1.1)", "np.trunc(a * 1.1 / 1.1)", "np.fix(a * 0.29 / 0.29)", "np.rint(a / 8)", "(a * 1.1 / 1.1).astype(int)",
+        "(a * 1.1 / 1.1).astype(dtype='int64')", "np.floor(pd.Series(a * 1.1 / 1.1))", "[int(x) for x in a * 1.1 / 1.1]",
+        "math.floor(np.float64(a[0] * 1.1 / 1.1))",
+    )),
+    *((code, False) for code in ("np.floor(a / 2)", "(a / 2).astype(int)", "(a / 7).astype(float)", "np.ceil(a)", "pd.Series(a / 2).astype(str)", "f'{a} {a[0]:.0f}'")),
+])
+def test_where_the_reference_rounds_arrays(code: str, dropped: bool) -> None:
+    text = "f(np.array([integers(1, 100) for _ in range(3)]))"
+    program = types.ModuleType("solution")
+    exec(edges.compiled(f"import math\nimport numpy as np\nimport pandas as pd\ndef f(a): return {code}", "solution.py"), vars(program))  # noqa: S102
+    record = Record(Block(text, ["f"], 1), "seed", 100, program, 1000, lambda: 0.0, move=edges.move).make()
+    assert bool(record.dropped["edge"]) is dropped and record.dropped.total() == record.dropped["edge"] and len(record.examples) >= 40
 
 
 def test_labels_that_are_whole_numbers() -> None:

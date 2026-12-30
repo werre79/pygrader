@@ -7,9 +7,10 @@ place of the submission's objects, ``pygrader_replaced.py`` repeats for the subm
 replaces, ``pygrader_libraries.py`` loads what the task allows, ``pygrader_arrays.py`` and
 ``pygrader_tables.py`` add the types of numpy and pandas to the format, and ``pygrader_answers.py``
 finds arrays that numpy would call equal to anything. ``pygrader_random.py`` makes random data and
-compares what the submission answers with what the reference did. They are mounted into the containers
-as plain files and never imported here, so they may use only the standard library (the judge also
-pytest, and the files about arrays, tables and answers what their first lines say).
+compares what the submission answers with what the reference did, and ``pygrader_edges.py`` finds for it
+the numbers that the reference rounds. They are mounted into the containers as plain files and never
+imported here, so they may use only the standard library (the judge also pytest, and the files about
+arrays, tables and answers what their first lines say).
 """
 
 from __future__ import annotations
@@ -32,6 +33,7 @@ RUNTIME_FILES = (
     "pygrader_proxies.py",
     "pygrader_replaced.py",
     "pygrader_random.py",
+    "pygrader_edges.py",
     "pygrader_judge.py",
     "pygrader_student.py",
 )

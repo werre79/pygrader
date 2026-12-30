@@ -30,6 +30,7 @@ import typing
 from collections.abc import Callable, Iterator
 from typing import Any
 
+import pygrader_edges as edges
 import pygrader_libraries as libraries
 import pygrader_wire as wire
 
@@ -583,6 +584,9 @@ class StudentSide(wire.Codec):
             return _public_names(target)
         if query == "dir":
             return dir(target)
+        if query == "way":  # only in a trial run
+            edges.watch(SUBMISSION_DIR)
+            return edges.move(value)
         if query == "seed":
             return sys.modules[name].seed(value)  # ``random`` or ``numpy.random``
         raise wire.ProtocolError(f"unknown request {query!r}")

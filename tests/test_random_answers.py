@@ -18,6 +18,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+import pygrader_edges as edges
 import pygrader_random
 import pytest
 from pygrader_proxies import StudentGoneError
@@ -43,9 +44,9 @@ from pygrader_random import (
 from pygrader_wire import ProtocolError
 
 
-def _program(code: str) -> types.ModuleType:
+def _program(code: str, *, reference: bool = False) -> types.ModuleType:
     module = types.ModuleType("solution")
-    exec(code, vars(module))  # noqa: S102 - the programs of these tests
+    exec(edges.compiled(code, "solution.py") if reference else code, vars(module))  # noqa: S102 - the programs of these tests
     return module
 
 
@@ -54,8 +55,8 @@ def _uses(program: types.ModuleType, text: str) -> list[str]:
 
 
 def _record(text: str, code: str, *, count: int = 100, budget_ms: float = 1000, spent_ms: Any = lambda: 0.0, seed: str = "task 1") -> Record:
-    program = _program(code)
-    return Record(Block(text, _uses(program, text), 1), seed, count, program, budget_ms, spent_ms).make()
+    program = _program(code, reference=True)
+    return Record(Block(text, _uses(program, text), 1), seed, count, program, budget_ms, spent_ms, move=edges.move).make()
 
 
 def _said(text: str, reference: str, program: str) -> tuple[str, str, bool]:
@@ -346,6 +347,44 @@ def test_condition_still_asks_what_python_asks() -> None:
     assert _said("n = one_of(4)\nf(n) != 0.3 and not f(n) == 7", "def f(n): return 0.1 + 0.2", "def f(n): return 0.3")[1:] == ("False (f(4) = 0.3)", False)
     counted = "xs = one_of([[0.3, 0.1 + 0.2, 1]])\nf(xs) == len([x for x in xs if x <= 0.3])"
     assert _said(counted, "def f(xs): return 1", "def f(xs): return 2")[1:] == ("False (f(xs) = 2)", False)
+
+
+HALVES = "f(integers(1, 100), one_of(2, 4, 8, 16))"
+
+
+@pytest.mark.parametrize(("line", "reference", "dropped"), [
+    *((HALVES, f"def f(a, b): return float({text})", 22) for text in (
+        "f'{a / b:.2f}'", "f'{a / b:>{b}.2f}'", "'%.2f' % (a / b)", "'%d %.2f' % (a, a / b) if b < 0 else '%s%.2f' % ('', a / b)", "'{:.2f}'.format(a / b)",
+        "'{x:.2f}'.format(x=a / b)", "'{:.2f}'.format(*[a / b])", "format(a / b, '.2f')", "Decimal(a / b).quantize(Decimal('0.01'), ROUND_HALF_UP)",
+        "(Decimal(a) / b).quantize(Decimal('0.01'))", "int(a / b * 100 + 0.5) / 100", "math.floor(0.5 + a / b * 100) / 100", "math.ceil(a / b * 100 - 0.5) / 100",
+    )),
+    ("f(integers(1, 100))", "def f(n): return int(n * 0.29 / 0.29)", 6),
+    ("f(integers(1, 100))", "def f(n): return math.trunc(n * 1.1 / 1.1)", 4),
+    ("f(integers(1, 100))", "def f(n): return floor(n * 1.1 / 1.1)", 4),
+    *((line, f"def f(a, b=1): return {text}", 0) for line, text in (  # these numbers every program has
+        (HALVES, "int(a / b)"), (HALVES, "math.ceil(a / b)"), (HALVES, "f'{a / b}'"), (HALVES, "'%s' % (a / b)"), (HALVES, "'{}'.format(a / b)"), (HALVES, "f'{a / b:.2f}'"),
+        (HALVES, "str((Decimal(a) / b).quantize(Decimal('0.01'), 'ROUND_DOWN'))"), (HALVES, "str((Decimal(a) / 4).quantize(Decimal('0.01'), ROUND_FLOOR))"),
+        (HALVES, "int(str(a) + '0') + int('ff', 16) + int(*[7])"), (HALVES, "f'{a:05d} {b!r:>9} {None}' + '%s' % [b]"),
+    )),
+])
+def test_where_the_reference_rounds(line: str, reference: str, dropped: int) -> None:
+    """Such a number is asked about once more, a trifle bigger and smaller. A half may go up or down."""
+    code = f"import math\nfrom math import floor\nfrom decimal import *\n{reference}"
+    record = _record(line, code)
+    assert record.dropped["edge"] == dropped == record.dropped.total() and record.examples
+    assert _wrong(record, code) == 0 and edges.edge(0.5, True) == 0.5
+
+
+def test_numbers_are_as_they_were_after_a_failure() -> None:
+    ways: list[int] = []
+    record = Record(Block("f(integers(0, 9))", ["f"], 1), "seed", 10, _program("def f(n): return n"), 1000, lambda: 0.0, move=ways.append)
+    with pytest.raises(ZeroDivisionError), record._moving(-1):
+        assert ways == [-1] and 1 / 0
+    assert ways == [-1, 0]
+
+
+def test_a_reference_with_a_long_sum() -> None:
+    assert _program(f"def f(n): return {'+'.join(['int(n / 2)'] * 900)}", reference=True).f(4) == 1800
 
 
 def test_dates_and_versions_are_not_fractions() -> None:
