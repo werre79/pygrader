@@ -6,6 +6,8 @@ Runs inside the image, see ``test_libraries_integration.py``. The two programs a
 from __future__ import annotations
 
 import os
+import subprocess
+import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -56,7 +58,10 @@ def test_same_data_for_every_program(tmp_path: Path) -> None:
 
 
 def test_planted_folder_is_not_read(tmp_path: Path) -> None:
-    """The library keeps its tables in the folder where it runs, if nobody tells it another place."""
+    """The library keeps its tables in the folder where it runs, if nobody tells it another place.
+
+    The second program makes this folder when it is loaded, the third one has brought it in its archive.
+    """
     plant = """
 import gzip, json, os, unicodedata
 folder = os.path.join(".hypothesis", "unicode_data", unicodedata.unidata_version)
@@ -65,7 +70,9 @@ for name in ("charmap", "codec-utf-8", "codec-v2-utf-8"):
     with gzip.open(os.path.join(folder, f"{name}.json.gz"), "wb") as file:
         file.write(json.dumps([["Ll", [[97, 98]]], ["Lu", [[65, 66]]]]).encode())
 """
-    said = _data(tmp_path, SEEN.format(values="st.text()"), [TOP_K, plant + TOP_K])
+    (tmp_path / "program2").mkdir()
+    subprocess.run([sys.executable, "-c", plant], cwd=tmp_path / "program2", check=True)
+    said = _data(tmp_path, SEEN.format(values="st.text()"), [TOP_K, plant + TOP_K, TOP_K])
     assert len(set(said)) == 1 and "100 examples" in said[0], said
 
 

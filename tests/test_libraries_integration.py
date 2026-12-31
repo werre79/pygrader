@@ -203,6 +203,11 @@ def test_data():
     assert "100 examples" in said and "charmap.json.gz" in said and "False []" in said, said
     assert said.replace("[]", "['.hypothesis']") == said_again
 
+    brought = write_files(tmp_path / "c", {"solution.py": right, ".hypothesis/unicode_data/1/charmap.json.gz": "x"})
+    third, error = run_sandboxed_pytest(brought, tests, limits, image, **options)
+    assert error is None and isinstance(third, VisibleSuiteResult)
+    assert [case.message for case in third.cases] == [size_again.message, data_again.message]
+
 
 @pytest.mark.parametrize("file", sorted(path.stem for path in IN_IMAGE.glob("test_*.py")))
 def test_in_image(file: str) -> None:

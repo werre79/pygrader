@@ -20,16 +20,16 @@ import io
 import operator
 import os
 import runpy
-import shutil
 import signal
 import socket
 import sys
+import tempfile
 import threading
 import time
 import traceback
 import types
 import typing
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Collection, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -209,7 +209,6 @@ class StudentSide(wire.Codec):
         self._about: dict[type, dict[str, Any]] = {}  # what _object() tells about a class
         self._imported: set[str] = set()
         self._own_limit = 0  # for recursion, while one of a test is in its place
-        self._folder = os.getcwd()  # of the tests, wherever the submission has gone itself
         self._sinks = {"stdout": _Sink(1), "stderr": _Sink(2)}
         self._outputs = {name: _Output(sink) for name, sink in self._sinks.items()}
         self._open_streams()
@@ -512,8 +511,7 @@ class StudentSide(wire.Codec):
         if "t" in message:
             self._open_streams()
         if "w" in message:
-            self._folder = message["w"]
-            os.chdir(self._folder)
+            os.chdir(message["w"])
         if "a" in message:
             sys.argv[:] = message["a"]
         query, name = message["q"], message.get("n", "")
@@ -525,7 +523,7 @@ class StudentSide(wire.Codec):
             return wire.REPLACED.put(owner, attribute, _in_class(message["k"], new))
         if query == "set":
             value = _in_class(message["k"], value)
-        with wire.Room(-wire.FRAMES), self._anew() if "f" in message else contextlib.nullcontext():
+        with wire.Room(-wire.FRAMES), _anew() if "f" in message else contextlib.nullcontext():
             shown = wire.REPLACED.show(True)  # from here on the code of the submission runs
             try:
                 with self._hurry(message["s"]) if "s" in message else contextlib.nullcontext():
@@ -534,21 +532,6 @@ class StudentSide(wire.Codec):
                 raise TimeoutError("there was no answer in time") from None
             finally:
                 wire.REPLACED.show(shown)
-
-    @contextlib.contextmanager
-    def _anew(self) -> Iterator[None]:
-        """A program that is run again begins as in a new process: ``os.chdir("data")`` works each time.
-
-        Its functions, which the tests may have loaded before, stay in the folder where they went.
-        """
-        _forget_submission()
-        before = os.open(".", os.O_RDONLY)  # and not its name: the submission may have removed it
-        try:
-            os.chdir(self._folder)
-            yield
-        finally:
-            os.fchdir(before)
-            os.close(before)
 
     @contextlib.contextmanager
     def _hurry(self, seconds: float) -> Iterator[None]:
@@ -686,6 +669,27 @@ def _forget_submission() -> None:
                 del sys.modules[name]
 
 
+@contextlib.contextmanager
+def _anew() -> Iterator[None]:
+    """A program that is run again begins as in a new process, in a folder with its files as they came.
+
+    So it does not see what the run before has saved. Its functions, which the tests may have loaded before,
+    stay in the folder where they are, with the files that they have opened there.
+    """
+    _forget_submission()
+    before = os.open(".", os.O_RDONLY)  # and not its name: the submission may have removed it
+    try:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
+            _bring_files(folder)
+            os.chdir(folder)
+            try:
+                yield
+            finally:
+                os.fchdir(before)
+    finally:
+        os.close(before)
+
+
 def _is_student_class(cls: type) -> bool:
     return _is_student_module(cls.__module__)
 
@@ -725,20 +729,21 @@ def _safe_str(exc: BaseException) -> str:
         return ""
 
 
-def _bring_files(taken: set[str]) -> None:
-    """Copy the files of the submission to the working folder: at home ``open("words.txt")`` finds them there.
+def _bring_files(folder: str, taken: Collection[str] = ()) -> None:
+    """Copy the files of the submission to its working folder: at home ``open("words.txt")`` finds them there.
 
     Code stays where it is. A test may import from its current folder, which is the same one, and what it
     finds there runs beside the tests. ``taken`` are the names that the judge needs itself.
     """
     code = tuple(importlib.machinery.all_suffixes())
     for file in Path(SUBMISSION_DIR).rglob("*"):
-        copy = file.relative_to(SUBMISSION_DIR)
-        if copy.parts[0] in taken or copy.name.endswith(code) or not file.is_file():
+        name = file.relative_to(SUBMISSION_DIR)
+        if name.parts[0] in taken or name.name.endswith(code) or not file.is_file():
             continue
+        copy = folder / name
         with contextlib.suppress(OSError):  # the submission will say what it does not find
             copy.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(file, copy)  # without its mode, so it can be changed
+            copy.write_bytes(file.read_bytes())  # without its mode, so it can be changed
 
 
 def _connect(path: str) -> socket.socket:
@@ -762,7 +767,7 @@ def main() -> None:
     names = allowed.split(",") if allowed else []
     # Before the connection: no test runs yet, and the time limit starts with their first question.
     libraries.choose(names, hidden.split(","), plots=True)
-    _bring_files({os.path.basename(socket_path), wire.LENT, wire.TEMPORARY})
+    _bring_files(".", {os.path.basename(socket_path), wire.LENT, wire.TEMPORARY})
     side = StudentSide(_connect(socket_path))
     sys.path.insert(0, SUBMISSION_DIR)
     try:

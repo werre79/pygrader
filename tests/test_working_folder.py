@@ -187,6 +187,84 @@ def test_a_program_that_goes_to_a_folder_is_run_again(tmp_path: Path, text: str)
     assert wrong == []
 
 
+IN_MEMORY = """
+if __name__ == "__main__":
+    names = []
+    for _ in range(int(input())):
+        names.append(input())
+    print(len(names))
+"""
+SAVING = """
+import json, os
+if __name__ == "__main__":
+    names = json.load(open("contacts.json")) if os.path.exists("contacts.json") else []
+    for _ in range(int(input())):
+        names.append(input())
+    json.dump(names, open("contacts.json", "w"))
+    print(len(names))
+"""
+STATEFUL = {
+    "makes a file": {"solution.py": SAVING},
+    "changes a file that came with it": {"solution.py": SAVING, "contacts.json": "[]"},
+    "makes a folder": {"solution.py": IN_MEMORY.replace("    names = []", "    import os; os.mkdir('out'); names = []")},
+    "renames and removes": {"solution.py": """
+import os
+if __name__ == "__main__":
+    os.rename("empty.txt", "names.txt")
+    os.remove("data/old.txt")
+    os.rmdir("data")
+    for _ in range(int(input())):
+        print(input(), file=open("names.txt", "a"))
+    print(len(open("names.txt").readlines()))
+""", "empty.txt": "", "data/old.txt": "x"},
+    "has its own open()": {"solution.py": """
+import builtins
+opened = builtins.open
+builtins.open = lambda name, mode="r", **_: opened(name, mode, encoding="utf-8")
+""" + SAVING, "contacts.json": "[]"},
+    "leaves the file open": {"solution.py": SAVING.replace('json.dump(names, open("contacts.json", "w"))', 'left = open("contacts.json", "w"); json.dump(names, left)')},
+}  # fmt: skip
+
+
+def test_each_run_at_the_keyboard_has_the_files_as_they_came(tmp_path: Path) -> None:
+    """At home a program is started once for one input: an example must not see what the one before has saved."""
+    text = "n = integers(1, 3)\nkeyboard(n, *lists(one_of('Ann', 'Bob', 'Eve'), n))"
+    trial = Trial(tmp_path, text, IN_MEMORY)
+    wrong = {name: result["got"] for name, program in STATEFUL.items() for result in trial.results(program) if result["wrong"]}
+    assert wrong == {} and trial.checks[0]["examples"] == 3 + 9 + 27
+
+
+def test_a_reference_that_changes_its_file(tmp_path: Path) -> None:
+    """It answers the same each time, so its examples can be recorded."""
+    came = {"contacts.json": '["Dan"]'}
+    text = "n = integers(1, 3)\nkeyboard(n, *lists(one_of('Ann', 'Bob', 'Eve'), n))"
+    trial = Trial(tmp_path, text, {"solution.py": SAVING, **came})
+    assert trial.checks[0]["examples"] == 3 + 9 + 27 and trial.checks[0]["dropped"] == {}
+    only_reads = SAVING.replace('json.dump(names, open("contacts.json", "w"))', "pass")
+    assert [result["wrong"] for result in trial.results({"solution.py": only_reads, **came})] == [0]
+
+
+@pytest.mark.parametrize("order", [1, -1], ids=["function first", "keyboard first"])
+def test_functions_keep_their_files_when_the_program_is_run_again(tmp_path: Path, order: int) -> None:
+    """What was opened while the program was loaded, a database for example, stays where it is."""
+    text = "\n\n".join(["price(integers(0, 9))", "keyboard(integers(0, 9))", "price(integers(10, 19))"][::order])
+    reference = "def price(n): return n * 2\nif __name__ == '__main__': print(price(int(input())))"
+    shop = """
+import os, sqlite3
+shop = sqlite3.connect("shop.db")
+shop.execute("create table if not exists asked (n)")
+def price(n):
+    shop.execute("insert into asked values (?)", (n,))
+    shop.commit()
+    assert os.path.exists("shop.db")
+    return shop.execute("select n * 2 from asked order by rowid desc").fetchone()[0]
+if __name__ == '__main__':
+    print(price(int(input())))
+    assert shop.execute("select count(*) from asked").fetchone() == (1,)
+"""
+    assert [result["wrong"] for result in Trial(tmp_path, text, reference).results(shop)] == [0, 0, 0]
+
+
 def test_as_in_plain_pytest(tmp_path: Path) -> None:
     """Something left from a run at home is there too: the price of the same behaviour."""
     program = {"solution.py": """
