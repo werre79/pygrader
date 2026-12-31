@@ -1334,7 +1334,7 @@ def _pieces(given: Sequence[Answers]) -> list[list[list[str]]]:
 def _take_prompts(pieces: list[list[list[str]]]) -> list[str]:
     """Take away what is printed before the program reads, the same in all examples: ``print("n = ")``, a title."""
     asked = []
-    for number in range(max(map(len, pieces)) - 1):
+    for number in range(max(map(len, pieces), default=1) - 1):  # no pieces when no example is left
         here, same = [piece[number] for piece in pieces if number < len(piece) - 1], 0
         while all(len(lines) > same for lines in here) and len({lines[-1 - same] for lines in here}) == 1:
             same += 1

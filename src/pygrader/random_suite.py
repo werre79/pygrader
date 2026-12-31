@@ -261,6 +261,8 @@ def _no_examples(result: Mapping[str, Any]) -> str:
         return "жодного прикладу: опис не дає даних. Перевірте межі: в integers(5, 1) немає жодного числа"
     reason = max(result["dropped"], key=result["dropped"].get).partition(":")[0]
     what, advice = _what_is_wrong(reason, result), DROPPED[reason][1]
+    if reason == "refused" and result["typed"]:  # raises(...) is for functions
+        advice = "Опишіть у keyboard(...) кожен рядок, який він читає, і саме в такому вигляді"
     text = f"{what}: {result['refusal']}" if reason in ("refused", "object") else what
     return f"жодного прикладу: {text}. {advice}"
 

@@ -253,6 +253,8 @@ def _refused(task: ResolvedTask, settings: Settings) -> list[RandomCheckResult]:
     ("def f(x): pass", "f(integers(0, 9))", "нічого не повернув"),
     ("def f(xs): return xs[0] * 10 // 1", "xs = [one_of(0.3, 0.7), 1]\nxs.sort()\nf(xs)", "жодного прикладу: відповідь «на межі», наприклад f([0.3, 1]). Її вирішує похибка округлення"),
     ("import os\ndef f(x): os._exit(1)", "f(integers(0, 9))", "еталон завершився"),
+    ("print(int(input()) + int(input()))", "keyboard(integers(0, 9))", "відмовився: EOFError: EOF when reading a line. Опишіть у keyboard(...) кожен рядок, який він читає"),
+    ("n = int(input('n = '))", "keyboard(integers(0, 9))", "жодного прикладу: еталон нічого не повернув, не змінив і не надрукував"),
 ])  # fmt: skip
 def test_what_the_reference_cannot(settings: Settings, pairs: LocalPairs, reference: str, text: str, words: str) -> None:
     [check] = _refused(_version(settings, text, reference, timeout_s=1), settings)
