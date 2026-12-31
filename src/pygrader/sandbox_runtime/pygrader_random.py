@@ -2725,7 +2725,7 @@ def _make(check: dict[str, Any], name: str, peer: Any, result: dict[str, Any]) -
     used = sum(len(other.get("data", "")) for other in peer.results.values()) * 3 // 4
     move = functools.partial(peer.tell, "way")
     move(0)
-    program = _loaded(name, check["uses"])
+    program, peer.borrowed = _loaded(name, check["uses"]), ""
     record = Record(
         block, job["seed"], job["count"], program, job["budget_ms"], lambda: peer.student_ms,
         room=MAX_RECORD - used, own_s=MAX_OWN_S / len(job["only"]), hurry=peer.hurry, move=move,
@@ -2735,6 +2735,8 @@ def _make(check: dict[str, Any], name: str, peer: Any, result: dict[str, Any]) -
     except StudentGoneError:
         result["broke_on"] = _example(block, record.current)
         raise
+    if peer.borrowed:
+        raise LineError(block.last_line, f"файл «{peer.borrowed}» прийшов разом з еталоном, у студента його може не бути")
     if record.stopped == "big":
         result["stopped"] = "big"
         pytest.fail("the examples are too big", pytrace=False)

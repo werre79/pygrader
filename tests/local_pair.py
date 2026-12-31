@@ -158,12 +158,12 @@ def everywhere(
     return trial
 
 
-def plain_pytest(submission: Path, suite: Path) -> dict[str, str]:
-    """Outcomes when pytest imports the submission directly, as teachers run it themselves."""
+def plain_pytest(submission: Path, suite: Path, cwd: Path | None = None) -> dict[str, str]:
+    """Outcomes when pytest imports the submission directly, as teachers run it themselves, in this folder."""
     run = subprocess.run(
         [sys.executable, "-m", "pytest", "-q", "-rA", "--tb=no", "-p", "no:cacheprovider", str(suite)],
         env=os.environ | {"PYTHONPATH": str(submission), "PYTHONDONTWRITEBYTECODE": "1"},
-        cwd=suite,
+        cwd=cwd or suite,
         capture_output=True,
         text=True,
         check=False,

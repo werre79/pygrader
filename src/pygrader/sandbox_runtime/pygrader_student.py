@@ -14,11 +14,13 @@ import contextlib
 import copy
 import functools
 import importlib
+import importlib.machinery
 import inspect
 import io
 import operator
 import os
 import runpy
+import shutil
 import signal
 import socket
 import sys
@@ -28,6 +30,7 @@ import traceback
 import types
 import typing
 from collections.abc import Callable, Iterator
+from pathlib import Path
 from typing import Any
 
 import pygrader_edges as edges
@@ -206,6 +209,7 @@ class StudentSide(wire.Codec):
         self._about: dict[type, dict[str, Any]] = {}  # what _object() tells about a class
         self._imported: set[str] = set()
         self._own_limit = 0  # for recursion, while one of a test is in its place
+        self._folder = os.getcwd()  # of the tests, wherever the submission has gone itself
         self._sinks = {"stdout": _Sink(1), "stderr": _Sink(2)}
         self._outputs = {name: _Output(sink) for name, sink in self._sinks.items()}
         self._open_streams()
@@ -507,10 +511,9 @@ class StudentSide(wire.Codec):
         value = self.unpack(message)
         if "t" in message:
             self._open_streams()
-        if "f" in message:
-            _forget_submission()
         if "w" in message:
-            os.chdir(message["w"])
+            self._folder = message["w"]
+            os.chdir(self._folder)
         if "a" in message:
             sys.argv[:] = message["a"]
         query, name = message["q"], message.get("n", "")
@@ -522,7 +525,7 @@ class StudentSide(wire.Codec):
             return wire.REPLACED.put(owner, attribute, _in_class(message["k"], new))
         if query == "set":
             value = _in_class(message["k"], value)
-        with wire.Room(-wire.FRAMES):
+        with wire.Room(-wire.FRAMES), self._anew() if "f" in message else contextlib.nullcontext():
             shown = wire.REPLACED.show(True)  # from here on the code of the submission runs
             try:
                 with self._hurry(message["s"]) if "s" in message else contextlib.nullcontext():
@@ -531,6 +534,21 @@ class StudentSide(wire.Codec):
                 raise TimeoutError("there was no answer in time") from None
             finally:
                 wire.REPLACED.show(shown)
+
+    @contextlib.contextmanager
+    def _anew(self) -> Iterator[None]:
+        """A program that is run again begins as in a new process: ``os.chdir("data")`` works each time.
+
+        Its functions, which the tests may have loaded before, stay in the folder where they went.
+        """
+        _forget_submission()
+        before = os.open(".", os.O_RDONLY)  # and not its name: the submission may have removed it
+        try:
+            os.chdir(self._folder)
+            yield
+        finally:
+            os.fchdir(before)
+            os.close(before)
 
     @contextlib.contextmanager
     def _hurry(self, seconds: float) -> Iterator[None]:
@@ -707,6 +725,22 @@ def _safe_str(exc: BaseException) -> str:
         return ""
 
 
+def _bring_files(taken: set[str]) -> None:
+    """Copy the files of the submission to the working folder: at home ``open("words.txt")`` finds them there.
+
+    Code stays where it is. A test may import from its current folder, which is the same one, and what it
+    finds there runs beside the tests. ``taken`` are the names that the judge needs itself.
+    """
+    code = tuple(importlib.machinery.all_suffixes())
+    for file in Path(SUBMISSION_DIR).rglob("*"):
+        copy = file.relative_to(SUBMISSION_DIR)
+        if copy.parts[0] in taken or copy.name.endswith(code) or not file.is_file():
+            continue
+        with contextlib.suppress(OSError):  # the submission will say what it does not find
+            copy.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(file, copy)  # without its mode, so it can be changed
+
+
 def _connect(path: str) -> socket.socket:
     deadline = time.monotonic() + CONNECT_TIMEOUT_S
     while True:
@@ -726,8 +760,9 @@ def main() -> None:
     socket_path, SUBMISSION_DIR, allowed, hidden = sys.argv[1:5]
     del sys.argv[1:]  # they are not arguments for the submission
     names = allowed.split(",") if allowed else []
-    # Before the connection: the time limit starts with the first question of the tests.
+    # Before the connection: no test runs yet, and the time limit starts with their first question.
     libraries.choose(names, hidden.split(","), plots=True)
+    _bring_files({os.path.basename(socket_path), wire.LENT, wire.TEMPORARY})
     side = StudentSide(_connect(socket_path))
     sys.path.insert(0, SUBMISSION_DIR)
     try:

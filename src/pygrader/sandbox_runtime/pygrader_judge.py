@@ -28,8 +28,8 @@ import tempfile
 import threading
 import types
 import weakref
-from collections.abc import Callable
-from itertools import chain  # by name: a test may replace ``itertools.chain``
+from collections.abc import Callable, Iterator
+from itertools import chain, islice  # by name: a test may replace ``itertools.chain``
 from pathlib import Path, PosixPath
 from typing import Any, NoReturn
 
@@ -90,6 +90,8 @@ def _check_opened_files(tests_dir: Path, files: str) -> None:
         if any(says.startswith(folder) != leads.startswith(folder) for folder in folders):
             os.close(opened)
             raise PermissionError(errno.EACCES, "This path leads to a file in another place", str(path))
+        if not flags & (os.O_WRONLY | os.O_RDWR):
+            PEER.notice(path)
         return opened
 
     @functools.wraps(original)
@@ -120,7 +122,7 @@ class StudentPeer(Places):
     ) -> None:
         super().__init__(contract)
         self._tests_dir = tests_dir
-        self._lent = Path(files) / "suite"
+        self._lent = Path(files) / wire.LENT
         self._sock = sock
         self._lock = threading.RLock()  # tests may call the submission from several threads
         self._left_s = self._budget_s = budget_s
@@ -152,6 +154,10 @@ class StudentPeer(Places):
         self.job: dict[str, Any] = {}  # the checks with random data, see ``pygrader_random.run``
         self.results: dict[str, dict[str, Any]] = {}
         self._unsent = False  # the submission has something that cannot be written as data
+        # In the trial run: the files that came with the reference, as they were, and the last that a test borrowed.
+        self._brought = {str(file): _state(file) for file in Path(files).rglob("*") if file.is_file()} if self._record else {}
+        self.borrowed = ""
+        self._early_foul: str | None = None  # while the tests are loaded: it is of all of them
         # The submission gets the same folder, arguments and limit for recursion when a test changes them.
         self._cwd, self._argv = os.getcwd(), list(sys.argv)
         self._limit = self._usual_limit = wire.getrecursionlimit()
@@ -169,7 +175,7 @@ class StudentPeer(Places):
         return self._busy == threading.get_ident()
 
     def start_test(self, name: str) -> None:
-        self.foul, self._new_test = None, True
+        self.foul, self._new_test = self._early_foul, True
         if self._unsent:
             # Perhaps a change of a list that the last test has. Every answer would tell about it, and
             # fail, until that test is no longer in memory.
@@ -182,6 +188,25 @@ class StudentPeer(Places):
         self._came.clear()
         self._learned.clear()
         self._printed.clear()
+
+    def notice(self, name: Any) -> None:
+        """In the trial run: a test opens this file or gives its name. A student may not have one that came with the reference."""
+        place, same = "", False
+        with contextlib.suppress(Exception):  # the test has removed the file, or its own folder
+            place = os.path.abspath(os.fsdecode(name))
+            same = place in self._brought and _state(place) == self._brought[place]
+        if same:
+            self.borrowed = os.path.basename(place)
+            self.foul = (
+                f"Файл «{self.borrowed}» прийшов разом з еталоном, у студента його може не бути. Покладіть його поруч"
+                f" із тестами й відкривайте через Path(__file__).parent, або нехай тест створить його сам."
+            )
+            if self.collecting:
+                self._early_foul = self.foul
+
+    def _notice_all(self, *values: Any) -> None:
+        for text in _texts(values) if self._brought else ():
+            self.notice(text)
 
     def start_example(self) -> None:
         """One test of random data asks about a hundred examples: each is like a test for what the submission prints."""
@@ -730,12 +755,16 @@ class StudentPeer(Places):
         if query == "call":
             args, named = value
             value = tuple(map(self._lend, args)), tuple((name, self._lend(arg)) for name, arg in named)
+            self._notice_all(*value[0], *(arg for _name, arg in value[1]))
+        else:
+            self._notice_all(value)
         cwd = _current_dir()
         if cwd not in (None, self._cwd):
             self._cwd = cwd
             header["w"] = self._lend(cwd)
         if sys.argv != self._argv:
             self._argv = list(sys.argv)
+            self._notice_all(self._argv)
             header["a"] = [self._lend(str(arg)) for arg in sys.argv]
         if self._new_test:
             self._new_test, header["t"] = False, 1
@@ -844,6 +873,7 @@ class StudentPeer(Places):
                         raise wire.ProtocolError("unknown question")
                 finally:
                     wire.REPLACED.show(False)
+            self._notice_all(result)
             return self.message(result)
         except StopIteration:
             return self.message(stop=1)
@@ -874,6 +904,23 @@ def _current_dir() -> str | None:
         return os.getcwd()
     except FileNotFoundError:
         return None  # the test has removed it
+
+
+def _texts(value: Any, depth: int = 6) -> Iterator[str | PosixPath]:
+    """Every path and every line of text in plain data, as far as somebody would write it in a test."""
+    if type(value) is PosixPath:
+        yield value
+    elif type(value) is str:
+        yield from value.splitlines()[:100]  # what is typed in has several
+    elif type(value) in (list, tuple, set, dict) and depth:
+        for item in islice(value.values() if type(value) is dict else value, 100):
+            yield from _texts(item, depth - 1)
+
+
+def _state(file: Path | str) -> tuple[int, ...]:
+    """Another one after a change."""
+    about = os.stat(file)
+    return about.st_ino, about.st_size, about.st_mtime_ns
 
 
 def _is_text(value: object) -> bool:
@@ -1110,7 +1157,7 @@ def main() -> None:
             "no:cacheprovider",
             "--continue-on-collection-errors",
             f"--rootdir={tests_dir}",
-            f"--basetemp={config['files']}/pytest",
+            f"--basetemp={config['files']}/{wire.TEMPORARY}",
         ],
         plugins=[plugin],
     )

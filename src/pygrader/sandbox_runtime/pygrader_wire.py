@@ -37,6 +37,8 @@ MIN_PACKED = 16  # so many numbers of a library in one list go as an array
 MAX_CONTAINERS = 500_000
 MAX_DEPTH = 64
 MAX_NAMEDTUPLE_FIELDS = 64
+LENT = "suite"  # in the shared folder: copies of the files of the tests
+TEMPORARY = "pytest"  # and there: ``tmp_path``
 FRAMES = 1000  # of the stack, for one exchange: a value of MAX_DEPTH takes about half of them
 FREE_FRAMES = 5  # of an exchange do not count for the code it calls; with more, endless recursion would not end
 

@@ -1,8 +1,9 @@
 """Runs the task's tests and the submission in two hardened containers.
 
 The judge container has the tests and writes the report. The student container has the submission.
-They share nothing but a small in-memory volume, which holds the socket they talk over and the
-files a test exchanges with the submission. The report file is all they can change on the host.
+They share nothing but a small in-memory volume, the working folder of both. It holds the socket they
+talk over, the files a test exchanges with the submission, and copies of the submission's own files
+except its code. The report file is all they can change on the host.
 """
 
 from __future__ import annotations
